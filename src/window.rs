@@ -357,6 +357,10 @@ struct PendingTerminalChange {
 
 /// The slot of a terminal shown in a pane in place of its own (`<pane>#swap`).
 const SWAP: &str = "#swap";
+/// The slot of a view mod shown in a terminal pane in place of its terminal (`<pane>#view`).
+const VIEW: &str = "#view";
+/// Default view mod used by `pane.view` when `mod` is omitted.
+const DEFAULT_PANE_VIEW_MOD: &str = "idea-chat";
 
 /// The share of the script VM's heap ceiling past which a mod edit starts a
 /// new VM instead of reloading into the old one (`files_changed`).
@@ -460,6 +464,9 @@ pub struct AppWindow {
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
+    /// Terminal panes showing an in-place view mod (pane → instance), e.g. a Chat
+    /// view over a live terminal. Not saved; the terminal stays attached underneath.
+    pane_views: HashMap<String, Instance>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -603,6 +610,7 @@ impl AppWindow {
             agent: None,
             agent_focused: None,
             swapped: HashMap::new(),
+            pane_views: HashMap::new(),
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -1505,7 +1513,9 @@ impl AppWindow {
                     mods.push(pane_header_mod(n, name, props));
                 }
                 visit(n, &mut terms, &mut mods);
-                if let Some(a) = self.swapped.get(&n.id) {
+                if let Some(view) = self.pane_views.get(&n.id) {
+                    mods.push(pane_view_mod(n, view));
+                } else if let Some(a) = self.swapped.get(&n.id) {
                     terms.push((format!("{}{SWAP}", n.id), a.clone()));
                 }
             }
@@ -1563,6 +1573,10 @@ impl AppWindow {
                 if let Some(Content::Mod { name, props }) = n.content() {
                     out.insert(n.id.clone(), inst(name, props));
                 }
+                if let Some(view) = self.pane_views.get(&n.id) {
+                    let (slot, i) = pane_view_mod(n, view);
+                    out.insert(slot, i);
+                }
                 if let Some((name, props)) = &header
                     && n.is_pane()
                 {
@@ -1590,7 +1604,8 @@ impl AppWindow {
     /// tab) and overlays stay.
     fn drop_layout_copies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let gone: Vec<_> = self.copies.keys().filter(|s| {
-            self.model.tab_of(s).is_none() && !self.overlays.iter().any(|o| o.slot == **s || o.layout.as_ref().is_some_and(|l| l.find(s).is_some()))
+            let pane = s.strip_suffix(VIEW).unwrap_or(s);
+            self.model.tab_of(pane).is_none() && !self.overlays.iter().any(|o| o.slot == **s || o.layout.as_ref().is_some_and(|l| l.find(s).is_some()))
         }).cloned().collect();
         for slot in gone {
             self.remove_copy(&slot, window, cx);
@@ -1747,8 +1762,13 @@ impl AppWindow {
         self.model.order_spaces();
         let (model, live) = (&self.model, &self.live);
         self.swapped.retain(|p, a| model.address_of(p).is_some() && live.contains_key(a));
+        self.pane_views.retain(|p, _| model.address_of(p).is_some());
         let (mut terms, mods_visible) = self.visible();
-        let covered: HashSet<&str> = terms.iter().filter_map(|(slot, _)| slot.strip_suffix(SWAP)).collect();
+        let covered: HashSet<&str> = terms
+            .iter()
+            .filter_map(|(slot, _)| slot.strip_suffix(SWAP))
+            .chain(self.pane_views.keys().map(String::as_str))
+            .collect();
         let mut displayed: HashSet<String> = terms.iter().filter(|(slot, _)| !covered.contains(slot.as_str())).map(|(slot, _)| slot.clone()).collect();
         // Agent blocks reuse their agent's pane view even when its tab isn't shown.
         if self.shows_agent()
@@ -1882,7 +1902,15 @@ impl AppWindow {
             // A mod pane takes the keyboard on a click; until then the window holds
             // it, so another tab's terminal can't keep it (and pull its tab back).
             if no_dialog {
-                focused.and_then(|p| self.pane_focus(&p, cx)).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+                if let Some(p) = focused.as_deref().filter(|p| self.pane_views.contains_key(*p) && self.focusable(p)) {
+                    if self.focused_block.as_deref() != Some(p) {
+                        self.focused_block = Some(p.to_owned());
+                        self.focus.focus(window, cx);
+                        self.hand_keyboard();
+                    }
+                } else {
+                    focused.and_then(|p| self.pane_focus(&p, cx)).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+                }
             }
         } else if revealed {
             self.refocus_pane(window, cx);
@@ -1967,8 +1995,12 @@ impl AppWindow {
         dialog.or(shown).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
     }
 
-    /// The terminal view a pane shows: the swapped-in one, else its own.
+    /// The terminal view a pane shows: None when covered by an in-place view mod,
+    /// else the swapped-in one, else its own.
     fn pane_term(&self, pane: &str) -> Option<&Term> {
+        if self.pane_views.contains_key(pane) {
+            return None;
+        }
         self.swapped.get(pane).and_then(|_| self.terms.get(&format!("{pane}{SWAP}"))).or_else(|| self.terms.get(pane))
     }
 
@@ -2036,13 +2068,17 @@ impl AppWindow {
 
     /// Gives the focused pane the keyboard, unless something other than the
     /// window holds it: a dialog, a mod block, an input.
-    fn refocus_pane(&self, window: &mut Window, cx: &mut App) {
+    fn refocus_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = self.overlays.iter().any(|o| o.kind.modal_keys());
         let window_holds_keys = window.focused(cx).is_none() || self.focus.is_focused(window);
         if dialog || self.focused_block.is_some() || !window_holds_keys {
             return;
         }
-        if let Some(f) = self.focused_pane.as_ref().and_then(|p| self.pane_focus(p, cx)) {
+        if let Some(p) = self.focused_pane.clone().filter(|p| self.pane_views.contains_key(p) && self.focusable(p)) {
+            self.focused_block = Some(p);
+            self.focus.focus(window, cx);
+            self.hand_keyboard();
+        } else if let Some(f) = self.focused_pane.as_ref().and_then(|p| self.pane_focus(p, cx)) {
             f.focus(window, cx);
         }
     }
@@ -2177,6 +2213,7 @@ impl AppWindow {
                         "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
                         "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": self.program(addr),
                         "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
+                        "view": self.pane_views.get(&p.id).map(|v| v.name.as_str()),
                     }));
                     let Some(status) = m.status(addr) else { continue };
                     agents.push(json!({
@@ -2196,11 +2233,12 @@ impl AppWindow {
             if let Some(block) = block {
                 let address = block.terminal()?;
                 return Some(json!({ "space": p.id, "tab": ctx.id, "pane": null, "terminal": address,
-                    "shown": null, "agent": self.shown_agent(), "cwd": self.cwds.get(address) }));
+                    "shown": null, "view": null, "agent": self.shown_agent(), "cwd": self.cwds.get(address) }));
             }
             let pane = ctx.focused_pane()?;
             let cwd = (if self.shows_agent() { self.shown_agent() } else { m.address_of(&pane) }).and_then(|a| self.cwds.get(&a).cloned());
             Some(json!({ "space": p.id, "tab": ctx.id, "terminal": m.address_of(&pane), "shown": self.swapped.get(&pane),
+                "view": self.pane_views.get(&pane).map(|v| v.name.as_str()),
                 "pane": pane, "agent": self.shown_agent(), "cwd": cwd }))
         });
         let machines = self.documents.iter().map(|(name, slot)| json!({
@@ -3586,11 +3624,14 @@ impl AppWindow {
                 }
                 let pane = Self::owned(a, "pane").or_else(|| Self::arg(a, "terminal").and_then(|t| self.model.pane_of(t)));
                 let Some(p) = pane.filter(|p| self.model.tab_of(p).is_some()) else { return self.fail("no such pane") };
+                self.swapped.remove(&p);
+                self.agent = self.model.address_of(&p);
+                if self.pane_views.get(&p).and_then(|v| self.view_mod(&v.name)).is_some_and(|f| f.hint.focusable) {
+                    return self.focus_block(&p, window, cx);
+                }
                 self.focused_block = None;
                 self.model.focus_pane(&p);
                 self.focused_pane = None;
-                self.agent = self.model.address_of(&p);
-                self.swapped.remove(&p);
             }
             "pane.go" => {
                 let dir = Self::arg(a, "direction").unwrap_or_default();
@@ -3608,6 +3649,7 @@ impl AppWindow {
                 if let Err(e) = self.resize_pane(&pane, &dir, amount) {
                     return self.fail(e);
                 }
+                self.hidden_fit = Default::default();
                 self.save();
             }
             "pane.swap" => {
@@ -3625,6 +3667,71 @@ impl AppWindow {
                 };
                 if let Err(e) = r {
                     return self.fail(e);
+                }
+            }
+            "pane.view" => {
+                if a.get("mode").is_some_and(|v| !v.is_string() && !v.is_null()) {
+                    return self.fail("pane.view mode must be a string");
+                }
+                if a.get("mod").is_some_and(|v| !v.is_string() && !v.is_null()) {
+                    return self.fail("pane.view mod must be a string");
+                }
+                let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) else {
+                    return self.fail("no pane to switch view");
+                };
+                if self.model.tab_of(&pane).is_none() {
+                    return self.fail(format!("no pane {pane:?}"));
+                }
+                if self.model.address_of(&pane).is_none() {
+                    return self.fail("pane.view only applies to terminal panes");
+                }
+                let mode = Self::arg(a, "mode");
+                if let Some(m) = mode && !matches!(m, "terminal" | "chat") {
+                    return self.fail(format!("pane.view mode must be \"terminal\" or \"chat\", not {m:?}"));
+                }
+                let mod_arg = Self::owned(a, "mod").filter(|m| !m.is_empty());
+                let props = match a.get("props") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => return self.fail("pane.view props must be an object"),
+                };
+                let want_mod = match mode {
+                    Some("terminal") => None,
+                    Some("chat") => Some(mod_arg.unwrap_or_else(|| DEFAULT_PANE_VIEW_MOD.to_owned())),
+                    None => match self.pane_views.get(&pane) {
+                        Some(cur) if mod_arg.as_deref().is_none_or(|m| m == cur.name) => None,
+                        _ => Some(mod_arg.unwrap_or_else(|| DEFAULT_PANE_VIEW_MOD.to_owned())),
+                    },
+                    Some(_) => unreachable!(),
+                };
+                let on_screen = self.model.active_tab().is_some_and(|t| t.shown().find(&pane).is_some());
+                self.hidden_fit = Default::default();
+                match want_mod {
+                    Some(name) => {
+                        if self.view_mod(&name).is_none() {
+                            return self.fail(format!("no mod {name:?} in mods/"));
+                        }
+                        self.swapped.remove(&pane);
+                        self.pane_views.insert(pane.clone(), Instance { name: name.clone(), props });
+                        if on_screen {
+                            if self.view_mod(&name).is_some_and(|f| f.hint.focusable) {
+                                return self.focus_block(&pane, window, cx);
+                            }
+                            self.focused_block = None;
+                            self.model.focus_pane(&pane);
+                            self.focused_pane = None;
+                        }
+                    }
+                    None => {
+                        self.pane_views.remove(&pane);
+                        if self.focused_block.as_deref() == Some(pane.as_str()) {
+                            self.focused_block = None;
+                        }
+                        if on_screen {
+                            self.model.focus_pane(&pane);
+                            self.focused_pane = None;
+                        }
+                    }
                 }
             }
             // ---- terminals
@@ -3703,6 +3810,10 @@ impl AppWindow {
                 let pane = Self::owned(a, "pane").or_else(|| self.model.focused_pane());
                 let target = Self::arg(a, "terminal").filter(|t| self.live.contains_key(*t)).map(str::to_owned);
                 if let Some(p) = pane {
+                    self.pane_views.remove(&p);
+                    if self.focused_block.as_deref() == Some(p.as_str()) {
+                        self.focused_block = None;
+                    }
                     match target {
                         // One with a pane of its own is shown there.
                         Some(t) if let Some(own) = self.model.pane_of(&t) => {
@@ -4123,23 +4234,32 @@ impl AppWindow {
         }
     }
 
+    /// The mod copy owning a layout block, mod pane, or in-place pane view slot.
+    fn block_copy(&self, id: &str) -> Option<&Copy> {
+        if self.pane_views.contains_key(id) {
+            self.copies.get(&pane_view_slot(id))
+        } else {
+            self.copies.get(id)
+        }
+    }
+
     /// Its copy gets `focus` from `nextCommand()`.
     fn hand_keyboard(&self) {
-        if let Some(copy) = self.focused_block.as_ref().and_then(|b| self.copies.get(b)) {
+        if let Some(copy) = self.focused_block.as_deref().and_then(|b| self.block_copy(b)) {
             mods::send_command_to(copy.id, "focus");
         }
     }
 
-    /// A mod block on screen: in the layout, or a mod pane of the shown tab.
+    /// A mod block on screen: in the layout, a mod pane, or an in-place pane view of the shown tab.
     fn mod_block_shown(&self, id: &str) -> bool {
-        self.copies.contains_key(id)
+        self.block_copy(id).is_some()
             && (self.shown_chrome().visible_blocks().iter().any(|n| n.id == id && matches!(n.content(), Some(Content::Mod { .. })))
                 || self.model.active_tab().is_some_and(|t| t.shown().visible_blocks().iter().any(|n| n.id == id)))
     }
 
     /// Its mod.json says `"focusable": true` (`go` asks only of visible blocks).
     fn focusable(&self, id: &str) -> bool {
-        self.copies.get(id).and_then(|c| self.view_mod(&c.inst.name)).is_some_and(|f| f.hint.focusable)
+        self.block_copy(id).and_then(|c| self.view_mod(&c.inst.name)).is_some_and(|f| f.hint.focusable)
     }
 
     /// Moves the divider nearest a pane along `dir`'s axis, as a mouse drag would.
@@ -4497,6 +4617,7 @@ impl AppWindow {
                 "space": self.model.active,
                 "tab": self.model.active_tab().map(|c| c.id.clone()),
                 "focused_pane": self.focused_pane,
+                "pane_views": self.pane_views.iter().map(|(p, v)| (p.clone(), json!(v.name))).collect::<serde_json::Map<_, _>>(),
                 "layout": self.layout_name,
                 "agent": self.shown_agent(),
                 "floats": self.float_status(),
@@ -5096,29 +5217,34 @@ impl AppWindow {
 
     fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         match content {
-            Content::Terminal { .. } => match self.pane_term(&n.id) {
-                Some(t) => {
-                    let id = n.id.clone();
-                    div()
-                        .size_full()
-                        .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                            // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
-                            if this.focused_pane.as_deref() != Some(id.as_str())
-                                && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
-                            {
-                                this.model.focus_pane(&id);
-                                this.focused_pane = Some(id.clone());
-                                this.synced_model_pane = this.model.focused_pane();
-                                this.publish(cx);
-                                this.save();
-                                cx.notify();
-                            }
-                        }))
-                        .child(shown_terminal(&t.view, cx))
-                        .into_any_element()
+            Content::Terminal { .. } => {
+                if self.pane_views.contains_key(&n.id) {
+                    return self.render_slot(&pane_view_slot(&n.id), cx);
                 }
-                None => div().into_any_element(),
-            },
+                match self.pane_term(&n.id) {
+                    Some(t) => {
+                        let id = n.id.clone();
+                        div()
+                            .size_full()
+                            .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                                // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
+                                if this.focused_pane.as_deref() != Some(id.as_str())
+                                    && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
+                                {
+                                    this.model.focus_pane(&id);
+                                    this.focused_pane = Some(id.clone());
+                                    this.synced_model_pane = this.model.focused_pane();
+                                    this.publish(cx);
+                                    this.save();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(shown_terminal(&t.view, cx))
+                            .into_any_element()
+                    }
+                    None => div().into_any_element(),
+                }
+            }
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
                 Some(addr) => match self.agent_view(&n.id, &addr) {
@@ -5180,19 +5306,24 @@ impl AppWindow {
 
     fn render_slot(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
         let in_overlay = slot.starts_with("overlay:") || self.overlays.iter().any(|o| o.layout.as_ref().is_some_and(|l| l.find(slot).is_some()));
-        // A mod that is a pane in a tab: a click makes it the focused pane, and the
-        // keyboard is its own (an editor, a board), like a terminal's.
-        let in_pane = self.model.tab_of(slot).is_some();
+        // A mod that is a pane in a tab (or an in-place pane view): a click makes it
+        // the focused pane, and the keyboard is its own (an editor, a chat view), like a terminal's.
+        let pane_id = slot.strip_suffix(VIEW).unwrap_or(slot);
+        let in_pane = self.model.tab_of(pane_id).is_some();
         match self.copies.get(slot) {
             Some(Copy { root: Some(root), inst, .. }) => div()
                 .size_full()
                 .key_context(key_context("Mod", "mod", &inst.name))
                 .when(in_pane, |d| {
-                    let id = slot.to_owned();
-                    d.on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                    let id = pane_id.to_owned();
+                    d.on_any_mouse_down(cx.listener(move |this, _, window, cx| {
                         if this.focused_pane.as_deref() != Some(id.as_str()) {
                             this.model.focus_pane(&id);
                             this.focused_pane = Some(id.clone());
+                            this.synced_model_pane = this.model.focused_pane();
+                            if this.terms.values().any(|t| t.focus.is_focused(window)) {
+                                this.focus.focus(window, cx);
+                            }
                             this.publish(cx);
                             this.save();
                             cx.notify();
@@ -5865,7 +5996,7 @@ fn swap_by(args: &Value) -> Result<SwapBy<'_>, String> {
 
 fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
-        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
+        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "pane.view" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
@@ -5929,6 +6060,18 @@ fn float_mod(id: &str, name: &str, props: &Value) -> (String, Instance) {
     let mut props = if props.is_object() { props.clone() } else { json!({}) };
     props["float"] = json!(id);
     (floats::slot(id), Instance { name: name.to_owned(), props })
+}
+
+fn pane_view_slot(pane: &str) -> String {
+    format!("{pane}{VIEW}")
+}
+
+/// An in-place pane view's slot and copy, told which pane and live terminal it covers.
+fn pane_view_mod(n: &Node, view: &Instance) -> (String, Instance) {
+    let mut props = if view.props.is_object() { view.props.clone() } else { json!({}) };
+    props["pane"] = json!(n.id);
+    props["terminal"] = json!(n.terminal());
+    (pane_view_slot(&n.id), Instance { name: view.name.clone(), props })
 }
 
 /// A pane header's slot and copy, told which pane it sits on (a mod pane has no terminal).
@@ -6260,6 +6403,7 @@ impl Render for AppWindow {
             self.publish(cx);
         }
         if let Some(id) = clicked
+            && !self.pane_views.contains_key(&id)
             && self.focused_pane.as_deref() != Some(id.as_str())
             && (self.model.tab_of(&id).is_some() || terminal_block(self.shown_chrome(), Some(&id)).is_some())
         {
@@ -9991,11 +10135,11 @@ export default class Probe extends View { render() { return div().child("probe")
     #[test]
     fn composition_commands_never_default_to_a_source_pane() {
         use serde_json::json;
-        for name in ["pane.split", "pane.close", "pane.zoom", "pane.go", "pane.swap", "terminal.show"] {
+        for name in ["pane.split", "pane.close", "pane.zoom", "pane.go", "pane.swap", "pane.view", "terminal.show"] {
             assert!(super::needs_model_pane(name, &json!({})), "{name}");
             assert!(super::needs_model_pane(name, &json!({"pane": null})), "{name}");
         }
-        for name in ["pane.split", "pane.close", "pane.zoom", "pane.swap", "terminal.show"] {
+        for name in ["pane.split", "pane.close", "pane.zoom", "pane.swap", "pane.view", "terminal.show"] {
             assert!(!super::needs_model_pane(name, &json!({"pane": "explicit-pane"})), "{name}");
         }
         assert!(super::needs_model_pane("pane.go", &json!({"pane": "explicit-pane"})));
@@ -10317,5 +10461,204 @@ export default class Probe extends View { render() { return div().child("probe")
             "popup lost its left margin: left = {:?}",
             bounds.left(),
         );
+    }
+
+    #[test]
+    fn panes_toggle_in_place_view_without_dropping_terminal() {
+        in_own_process("pane_view_in_place_toggle");
+    }
+
+    #[gpui::test]
+    fn pane_view_in_place_toggle(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("pane_view_in_place_toggle") {
+            return;
+        }
+        let chat_js = r#"import { View, div } from "gpui-kit";
+import { Textarea, TextareaState } from "gpui-base";
+import { nextCommand, props, setShared } from "herdr";
+
+export default class ChatProbe extends View {
+  init(_, cx) {
+    this.focusCount = 0;
+    this.field = TextareaState.new({ placeholder: "chat", rows: 1 });
+    setShared("chat.props", props());
+    this.field.on("focus", () => {
+      this.focusCount += 1;
+      setShared("chat.focused", true);
+      setShared("chat.focus_count", this.focusCount);
+    });
+    this.field.on("blur", () => setShared("chat.blurred", true));
+    this.field.on("submit", (e) => {
+      if (e?.shift) return;
+      let text = this.field.value();
+      const pos = this.field.selected_range()?.start ?? text.length;
+      if (pos > 0 && text[pos - 1] === "\n") {
+        text = text.slice(0, pos - 1) + text.slice(pos);
+      }
+      this.field.set_value("");
+      setShared("chat.submitted", text);
+      setShared("chat.after_submit", this.field.value());
+    });
+    cx.spawn(async () => {
+      for (;;) {
+        if (await nextCommand() === "focus") this.field.focus();
+      }
+    });
+  }
+  render() {
+    return div()
+      .size_full()
+      .on_key_down((event, cx) => {
+        if (event.key === "escape") {
+          this.field.blur();
+          cx.stop_propagation();
+        }
+      })
+      .child(Textarea.new(this.field).w_full());
+  }
+}
+"#;
+        let (view, cx) = open_window(cx, "chat-probe", chat_js, json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        std::fs::write(
+            crate::mods::app_dir().join("mods/chat-probe/mod.json"),
+            r#"{ "place": "none", "focusable": true }"#,
+        ).unwrap();
+
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+                cx.run_until_parked();
+            }
+        };
+
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.update(cx, |this, cx| {
+                this.sync_folders(window, cx);
+                let mut tab = crate::model::Tab::new("tb1", "one", "p1", "t1");
+                tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+                this.model.add_space("sp1", "work", "/tmp", tab);
+                this.model.add_tab("sp1", crate::model::Tab::new("tb2", "two", "p3", "t3"));
+                this.model.select_tab("tb1");
+                this.live.insert("t1".into(), json!({ "address": "t1", "state": "live" }));
+                this.live.insert("t2".into(), json!({ "address": "t2", "state": "live" }));
+                this.live.insert("t3".into(), json!({ "address": "t3", "state": "live" }));
+                this.live.insert("t_sub".into(), json!({ "address": "t_sub", "state": "live" }));
+                this.documents.entry(String::new()).or_default().available = true;
+                this.sync(window, cx);
+            });
+        });
+        settle(cx);
+
+        // Input validation & error paths.
+        view.update_in(cx, |this, window, cx| {
+            assert!(this.run_as("pane.view", json!({ "pane": "p1", "mode": "bogus" }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("pane.view", json!({ "pane": "p1", "mode": 123 }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("pane.view", json!({ "pane": "p1", "props": "bad" }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("pane.view", json!({ "pane": "nope", "mode": "chat", "mod": "chat-probe" }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("pane.view", json!({ "pane": "p1", "mode": "chat", "mod": "missing-mod" }), false, window, cx).get("error").is_some());
+        });
+
+        // Entering Chat view clears swapped, keeps self.terms["p1"] alive, hides pane_term,
+        // mounts p1#view with { pane, terminal }, leaves mirror::Document unchanged, and focuses input.
+        let before_doc = view.read_with(cx, |this, _| crate::mirror::Document::capture(&this.model, None));
+        view.update_in(cx, |this, window, cx| {
+            this.swapped.insert("p1".into(), "t_sub".into());
+            let r = this.run_as("pane.view", json!({ "pane": "p1", "mode": "chat", "mod": "chat-probe" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert!(!this.swapped.contains_key("p1"), "chat view clears swapped");
+            assert!(this.terms.contains_key("p1"), "underlying terminal stays attached");
+            assert!(this.pane_term("p1").is_none(), "pane_term returns None while covered");
+            assert!(this.copies.contains_key("p1#view"), "in-place view copy mounted");
+            assert_eq!(this.pane_views.get("p1").map(|v| v.name.as_str()), Some("chat-probe"));
+            assert_eq!(crate::mirror::Document::capture(&this.model, None), before_doc, "mirror schema untouched");
+            let status = this.control(json!({ "status": true }), window, cx);
+            assert_eq!(status["pane_views"]["p1"], "chat-probe");
+        });
+        settle(cx);
+
+        assert_eq!(crate::mods::shared("chat.props"), Some(json!({ "pane": "p1", "terminal": "t1" })));
+        assert_eq!(crate::mods::shared("chat.focused"), Some(json!(true)));
+        let first_focus = crate::mods::shared("chat.focus_count").and_then(|v| v.as_u64()).unwrap_or(0);
+        assert!(first_focus >= 1);
+
+        // Typing into the in-place Chat textarea (including mid-line Enter) strips the inserted newline cleanly.
+        cx.simulate_keystrokes("h i left enter");
+        settle(cx);
+        assert_eq!(crate::mods::shared("chat.submitted"), Some(json!("hi")));
+        assert_eq!(crate::mods::shared("chat.after_submit"), Some(json!("")));
+
+        // Switching to another tab and back preserves pane_views, retains p1#view, and restores Chat focus.
+        view.update_in(cx, |this, window, cx| {
+            assert!(this.run_as("tab.select", json!({ "id": "tb2" }), false, window, cx).get("error").is_none());
+            assert!(this.pane_views.contains_key("p1"), "tab switch preserves pane_views");
+            assert!(this.copies.contains_key("p1#view"), "tab switch retains view copy");
+        });
+        settle(cx);
+        view.update_in(cx, |this, window, cx| {
+            assert!(this.run_as("tab.select", json!({ "id": "tb1" }), false, window, cx).get("error").is_none());
+            assert!(this.pane_views.contains_key("p1"));
+            assert!(this.copies.contains_key("p1#view"));
+        });
+        settle(cx);
+        assert!(
+            crate::mods::shared("chat.focus_count").and_then(|v| v.as_u64()).unwrap_or(0) > first_focus,
+            "returning to a tab with a covered Chat pane restores Chat textarea focus"
+        );
+        cx.simulate_keystrokes("o k enter");
+        settle(cx);
+        assert_eq!(crate::mods::shared("chat.submitted"), Some(json!("ok")));
+
+        // Escape blurs the textarea without breaking pane_views.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(crate::mods::shared("chat.blurred"), Some(json!(true)));
+
+        // pane.zoom, pane.swap, pane.split (mod beside covered pane), pane.focus, toggle back, terminal.show, and pane.close.
+        view.update_in(cx, |this, window, cx| {
+            assert!(this.run_as("pane.zoom", json!({ "pane": "p1" }), false, window, cx).get("error").is_none());
+            assert!(this.pane_views.contains_key("p1"), "pane.zoom preserves pane.view");
+            assert!(this.run_as("pane.zoom", json!({ "pane": "p1" }), false, window, cx).get("error").is_none());
+
+            assert!(this.run_as("pane.swap", json!({ "pane": "p1", "target": "p2" }), false, window, cx).get("error").is_none());
+            assert!(this.pane_views.contains_key("p1"), "pane.swap keeps pane.view attached to p1");
+            assert!(this.copies.contains_key("p1#view"), "pane.swap keeps p1#view copy");
+            assert!(this.run_as("pane.swap", json!({ "pane": "p1", "target": "p2" }), false, window, cx).get("error").is_none());
+
+            let split_r = this.run_as("pane.split", json!({ "direction": "down", "pane": "p1", "mod": "chat-probe" }), false, window, cx);
+            assert!(split_r.get("error").is_none(), "{split_r}");
+            assert!(this.pane_views.contains_key("p1"), "pane.split beside covered pane preserves pane.view");
+
+            let r = this.run_as("pane.focus", json!({ "pane": "p1" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert!(this.pane_views.contains_key("p1"), "pane.focus preserves pane.view");
+
+            // Toggle without explicit mode switches back to terminal.
+            let r = this.run_as("pane.view", json!({ "pane": "p1" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert!(!this.pane_views.contains_key("p1"));
+            assert!(!this.copies.contains_key("p1#view"));
+            assert!(this.pane_term("p1").is_some(), "terminal restored");
+
+            // Re-enter Chat view, then terminal.show clears it.
+            assert!(this.run_as("pane.view", json!({ "pane": "p1", "mode": "chat", "mod": "chat-probe" }), false, window, cx).get("error").is_none());
+            assert!(this.pane_views.contains_key("p1"));
+            assert!(this.run_as("terminal.show", json!({ "pane": "p1", "terminal": "t_sub" }), false, window, cx).get("error").is_none());
+            assert!(!this.pane_views.contains_key("p1"), "terminal.show clears pane_views");
+
+            // Re-enter Chat view on p2, then close p2 via pane.close -> pruned cleanly.
+            assert!(this.run_as("pane.view", json!({ "pane": "p2", "mode": "chat", "mod": "chat-probe" }), false, window, cx).get("error").is_none());
+            assert!(this.copies.contains_key("p2#view"));
+            let close_r = this.run_as("pane.close", json!({ "pane": "p2" }), false, window, cx);
+            assert!(close_r.get("error").is_none(), "{close_r}");
+            assert!(!this.pane_views.contains_key("p2"));
+            assert!(!this.copies.contains_key("p2#view"));
+        });
     }
 }
