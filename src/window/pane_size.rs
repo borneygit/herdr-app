@@ -304,8 +304,12 @@ impl AppWindow {
         }
         let scale = window.scale_factor();
         let active = self.model.active_tab().map(|t| t.id.clone());
-        for tab in self.model.tabs().filter(|t| Some(&t.id) != active.as_ref()) {
+        for tab in self.model.tabs() {
+            let is_active = Some(&tab.id) == active.as_ref();
             for pane in tab.shown().panes() {
+                if is_active && !self.pane_views.contains_key(&pane.id) {
+                    continue;
+                }
                 if let Some(t) = self.terms.get(&pane.id)
                     && let Some((cols, rows)) = self.shown_size(tab, &pane.id, window)
                 {
