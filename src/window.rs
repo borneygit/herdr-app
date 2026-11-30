@@ -2748,21 +2748,39 @@ impl AppWindow {
                     this.adopt(verified);
                     this.sync(window, cx);
                     this.flush_documents(false, window, cx);
+                    this.reconcile(window, cx);
                 }
             });
         }).detach();
     }
 
+    /// Puts live terminals where their labels say, without changing what's
+    /// shown. A space or tab the app doesn't know is made under the label's
+    /// id, unnamed (called Herdr's way).
     fn adopt(&mut self, verified: Vec<Adoption>) {
-        adopt_layouts(&mut self.model, verified, |addr| {
-            // Its live folder may not be read yet: the core's record has it.
-            let rec = self.live.get(addr);
-            self.cwds
-                .get(addr)
-                .cloned()
-                .or_else(|| rec.and_then(|r| r.get("foreground").and_then(|f| f.get("cwd")).or_else(|| r.get("cwd"))).and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| mods::home().to_string_lossy().into_owned())
-        });
+        let live = &self.live;
+        let cwds = &self.cwds;
+        adopt_layouts(
+            &mut self.model,
+            verified,
+            |terminal| live.get(terminal).and_then(|r| r.get("parent")).and_then(Value::as_str),
+            |addr| {
+                // Its live folder may not be read yet: the core's record has it.
+                let rec = live.get(addr);
+                cwds.get(addr)
+                    .cloned()
+                    .or_else(|| {
+                        rec.and_then(|r| {
+                            r.get("foreground")
+                                .and_then(|f| f.get("cwd"))
+                                .or_else(|| r.get("cwd"))
+                        })
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| mods::home().to_string_lossy().into_owned())
+            },
+        );
     }
 
     /// Reads each terminal's live folder, and its repo and branch for mods.
@@ -6264,12 +6282,29 @@ fn running_argv(rec: &serde_json::Map<String, Value>) -> Option<&Value> {
 
 type Adoption = (String, String, Option<String>);
 
-fn adopt_layouts(model: &mut Model, mut verified: Vec<Adoption>, mut folder: impl FnMut(&str) -> String) {
-    // Each split uses the last pane. Apply a machine's batch in address order,
-    // so the same terminals produce the same document on every screen.
+fn adopt_layouts<'a>(
+    model: &mut Model,
+    mut verified: Vec<Adoption>,
+    parent_of: impl Fn(&str) -> Option<&'a str>,
+    mut folder: impl FnMut(&str) -> String,
+) {
+    // Apply a machine's batch in stable address order, landing same-tab parents
+    // before their children, so the same terminals produce the same document on every screen.
     verified.sort_unstable();
-    for (addr, space, tab) in verified {
-        adopt_layout(model, &addr, &space, tab.as_deref(), || folder(&addr));
+    let empty = HashSet::new();
+    let mut remaining = verified;
+    while !remaining.is_empty() {
+        let ready = ready_orphans(&remaining, &empty, &parent_of);
+        let ready_addrs: HashSet<&str> = ready.iter().map(|(a, _, _)| a.as_str()).collect();
+        let next = remaining
+            .iter()
+            .filter(|(a, _, _)| !ready_addrs.contains(a.as_str()))
+            .cloned()
+            .collect();
+        for (addr, space, tab) in ready {
+            adopt_layout(model, &addr, &space, tab.as_deref(), &parent_of, || folder(&addr));
+        }
+        remaining = next;
     }
 }
 
@@ -6291,7 +6326,69 @@ fn adoption_id(model: &Model, prefix: &str, address: &str) -> String {
     id
 }
 
-fn adopt_layout(model: &mut Model, addr: &str, space: &str, ctx: Option<&str>, folder: impl FnOnce() -> String) {
+/// Filters adoptable orphans so a parent in the same tab (or currently being
+/// adopted without a pane yet) lands before its children. Falls back to the
+/// full list if a cyclic parent chain would otherwise stall all orphans.
+fn ready_orphans<'a>(
+    orphans: &[(String, String, Option<String>)],
+    in_flight: &HashSet<&str>,
+    parent_of: impl Fn(&str) -> Option<&'a str>,
+) -> Vec<(String, String, Option<String>)> {
+    let mut ready = Vec::with_capacity(orphans.len());
+    let mut waiting_on_in_flight = false;
+    for item @ (addr, space, tab) in orphans {
+        let Some(parent) = tab.as_ref().and_then(|_| parent_of(addr)).filter(|p| !p.is_empty())
+        else {
+            ready.push(item.clone());
+            continue;
+        };
+        if in_flight.contains(parent) {
+            waiting_on_in_flight = true;
+            continue;
+        }
+        if orphans.iter().any(|(a, s, t)| a == parent && s == space && t == tab) {
+            continue;
+        }
+        ready.push(item.clone());
+    }
+    if ready.is_empty() && !orphans.is_empty() && !waiting_on_in_flight {
+        return orphans.to_vec();
+    }
+    ready
+}
+
+/// Chooses the split target and axis when adopting `addr` into an existing tab:
+/// a child splits right of its parent (`Axis::Row`) when first in the tab, and
+/// stacks below its last sibling (`Axis::Column`) when siblings already exist.
+fn adoption_split_target<'a>(
+    tab: &Tab,
+    addr: &str,
+    parent_of: &impl Fn(&str) -> Option<&'a str>,
+) -> Option<(String, Axis)> {
+    let panes = tab.root.panes();
+    if let Some(parent) = parent_of(addr).filter(|p| !p.is_empty()) {
+        if let Some(sibling) = panes
+            .iter()
+            .rev()
+            .find(|pane| pane.terminal().and_then(parent_of) == Some(parent))
+        {
+            return Some((sibling.id.clone(), Axis::Column));
+        }
+        if let Some(anchor) = panes.iter().find(|pane| pane.terminal() == Some(parent)) {
+            return Some((anchor.id.clone(), Axis::Row));
+        }
+    }
+    panes.last().map(|pane| (pane.id.clone(), Axis::Row))
+}
+
+fn adopt_layout<'a>(
+    model: &mut Model,
+    addr: &str,
+    space: &str,
+    ctx: Option<&str>,
+    parent_of: impl Fn(&str) -> Option<&'a str>,
+    folder: impl FnOnce() -> String,
+) {
     if model.pane_of(addr).is_some() { return; }
 
     let pane = adoption_id(model, "p", addr);
@@ -6301,9 +6398,11 @@ fn adopt_layout(model: &mut Model, addr: &str, space: &str, ctx: Option<&str>, f
         model.add_space(space, "", &folder(), Tab::new(&ctx_id, "", &pane, addr));
         model.space_mut(space).unwrap().machine = addr.split_once('/').map(|(m, _)| m.to_owned());
         model.active = active.or_else(|| Some(space.to_owned()));
-    } else if let Some(target) = model.tab(&ctx_id).and_then(|tab| tab.root.panes().last().map(|pane| pane.id.clone())) {
+    } else if let Some((target, axis)) =
+        model.tab(&ctx_id).and_then(|tab| adoption_split_target(tab, addr, &parent_of))
+    {
         let container = adoption_id(model, "s", addr);
-        model.tab_mut(&ctx_id).unwrap().root.split(&target, Axis::Row, model::pane(&pane, addr), container);
+        model.tab_mut(&ctx_id).unwrap().root.split(&target, axis, model::pane(&pane, addr), container);
     } else {
         model.add_tab_unselected(space, Tab::new(&ctx_id, "", &pane, addr));
     }
@@ -10271,11 +10370,11 @@ export default class Probe extends View { render() { return div().child("probe")
             let mut remote = Model::default();
             let local_results = ["t1", "t2"].map(|addr| (addr.into(), "space".into(), tab.map(str::to_owned)));
             let remote_results = ["server/t2", "server/t1"].map(|addr| (addr.into(), "server/space".into(), tab.map(|_| "server/tab".into())));
-            super::adopt_layouts(&mut local, local_results.into(), |_| "/work".into());
-            super::adopt_layouts(&mut remote, remote_results.into(), |_| "/work".into());
+            super::adopt_layouts(&mut local, local_results.into(), |_| None, |_| "/work".into());
+            super::adopt_layouts(&mut remote, remote_results.into(), |_| None, |_| "/work".into());
             let expected = Document::capture(&local, None);
             assert_eq!(expected, Document::capture(&remote, Some("server")));
-            super::adopt_layout(&mut local, "t2", "space", tab, || "/work".into());
+            super::adopt_layout(&mut local, "t2", "space", tab, |_| None, || "/work".into());
             assert_eq!(expected, Document::capture(&local, None));
         }
     }
@@ -10292,7 +10391,7 @@ export default class Probe extends View { render() { return div().child("probe")
         models[0].tab_mut("tab").unwrap().zoomed = Some("p1".into());
         models[0].tab_mut("tab").unwrap().before = vec!["previous".into()];
         for model in &mut models {
-            super::adopt_layout(model, "t2", "space", Some("tab"), || "/work".into());
+            super::adopt_layout(model, "t2", "space", Some("tab"), |_| None, || "/work".into());
         }
         assert_eq!(Document::capture(&models[0], None), Document::capture(&models[1], None));
         let tab = models[0].tab("tab").unwrap();
@@ -10308,21 +10407,21 @@ export default class Probe extends View { render() { return div().child("probe")
         let mut tab = Tab::new("tab", "", "p1", "t1");
         tab.root = Node::container("tab", Axis::Column, vec![model::pane("p1", "t1")]);
         model.add_space("space", "", "/work", tab);
-        super::adopt_layout(&mut model, "t2", "space", Some("tab"), || "/work".into());
+        super::adopt_layout(&mut model, "t2", "space", Some("tab"), |_| None, || "/work".into());
         let container = super::adoption_id(&Model::default(), "s", "t2");
         assert!(model.tab("tab").unwrap().root.find(&container).is_some());
-        super::adopt_layout(&mut model, "t3", "space", Some("tab"), || "/work".into());
+        super::adopt_layout(&mut model, "t3", "space", Some("tab"), |_| None, || "/work".into());
         let pane = model.pane_of("t2").unwrap();
         model.remove_pane(&pane);
         assert!(model.tab("tab").unwrap().root.find(&container).is_some());
         let mut tab = Tab::new("other", "", "p4", "t4");
         tab.root = Node::container("other", Axis::Column, vec![model::pane("p4", "t4")]);
         model.add_tab("space", tab);
-        super::adopt_layout(&mut model, "t2", "space", Some("other"), || "/work".into());
+        super::adopt_layout(&mut model, "t2", "space", Some("other"), |_| None, || "/work".into());
         assert!(model.tab("tab").unwrap().root.find(&container).is_some());
         assert!(model.tab("other").unwrap().root.find(&format!("{container}:1")).is_some());
         let expected = crate::mirror::Document::capture(&model, None);
-        super::adopt_layout(&mut model, "t2", "space", Some("other"), || "/work".into());
+        super::adopt_layout(&mut model, "t2", "space", Some("other"), |_| None, || "/work".into());
         assert_eq!(expected, crate::mirror::Document::capture(&model, None));
     }
 
@@ -10340,7 +10439,7 @@ export default class Probe extends View { render() { return div().child("probe")
             assert!(last.select_tab("three"));
 
             for model in [&mut first, &mut last] {
-                super::adopt_layout(model, "t4", "space", label, || "/work".into());
+                super::adopt_layout(model, "t4", "space", label, |_| None, || "/work".into());
                 let space = model.space("space").unwrap();
                 let tabs = space.tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>();
                 assert_eq!(tabs, ["one", "two", "three", label.unwrap_or("adopt:tb:t4")]);
@@ -10351,6 +10450,140 @@ export default class Probe extends View { render() { return div().child("probe")
             assert_eq!(last.space("space").unwrap().active.as_deref(), Some("three"));
             assert_eq!(Document::capture(&first, None), Document::capture(&last, None));
         }
+    }
+
+    #[test]
+    fn child_adoption_splits_right_of_parent_and_stacks_siblings_vertically() {
+        use std::collections::HashMap;
+        use crate::{layout::{Axis, Size}, mirror::Document, model::{Model, Tab}};
+
+        let parents = HashMap::from([
+            ("w1", "pi"),
+            ("w2", "pi"),
+            ("w3", "pi"),
+            ("w4", "pi"),
+            ("grand", "w1"),
+            ("server/w1", "server/pi"),
+            ("server/w2", "server/pi"),
+            ("server/w3", "server/pi"),
+        ]);
+        let parent_of = |t: &str| parents.get(t).copied();
+
+        // 1. First worker splits right of parent even when another pane sits after parent.
+        let mut model = Model::default();
+        model.add_space("space", "", "/work", Tab::new("tab", "", "p1", "pi"));
+        assert!(model.split("p1", Axis::Row, "p_shell", "shell"));
+        super::adopt_layout(&mut model, "w1", "space", Some("tab"), parent_of, || "/work".into());
+        let root = &model.tab("tab").unwrap().root;
+        assert_eq!(root.axis(), Some(Axis::Row));
+        let top_terms: Vec<_> = root.children().iter().map(|n| n.terminal()).collect();
+        assert_eq!(top_terms, [Some("pi"), Some("w1"), Some("shell")]);
+
+        // 2. 2nd & 3rd workers stack in a flat Column on the right of pi.
+        let mut local = Model::default();
+        let mut remote = Model::default();
+        super::adopt_layout(&mut local, "pi", "space", Some("tab"), parent_of, || "/work".into());
+        super::adopt_layout(&mut remote, "server/pi", "server/space", Some("server/tab"), parent_of, || "/work".into());
+        for (l, r) in [("w1", "server/w1"), ("w2", "server/w2"), ("w3", "server/w3")] {
+            super::adopt_layout(&mut local, l, "space", Some("tab"), parent_of, || "/work".into());
+            super::adopt_layout(&mut remote, r, "server/space", Some("server/tab"), parent_of, || "/work".into());
+        }
+        assert_eq!(Document::capture(&local, None), Document::capture(&remote, Some("server")));
+
+        let root = &local.tab("tab").unwrap().root;
+        assert_eq!(root.axis(), Some(Axis::Row));
+        assert_eq!(root.children().len(), 2);
+        assert_eq!(root.children()[0].terminal(), Some("pi"));
+        assert_eq!(root.children()[0].size, Some(Size::Weight { weight: 0.5 }));
+        let right = &root.children()[1];
+        assert_eq!(right.axis(), Some(Axis::Column));
+        assert_eq!(right.size, Some(Size::Weight { weight: 0.5 }));
+        let stacked: Vec<_> = right.children().iter().map(|n| n.terminal()).collect();
+        assert_eq!(stacked, [Some("w1"), Some("w2"), Some("w3")]);
+        assert_eq!(right.children()[0].size, None);
+        assert_eq!(right.children()[1].size, Some(Size::Weight { weight: 0.5 }));
+        assert_eq!(right.children()[2].size, Some(Size::Weight { weight: 0.5 }));
+
+        // 3. Closing w1 collapses a 2-worker column and a new sibling stacks under the survivor;
+        //    closing all workers resets so the next worker splits right of pi again.
+        let p_w1 = local.pane_of("w1").unwrap();
+        let p_w2 = local.pane_of("w2").unwrap();
+        local.remove_pane(&p_w1);
+        local.remove_pane(&p_w2);
+        let root = &local.tab("tab").unwrap().root;
+        assert_eq!(root.axis(), Some(Axis::Row));
+        assert_eq!(root.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(), [Some("pi"), Some("w3")]);
+
+        super::adopt_layout(&mut local, "w4", "space", Some("tab"), parent_of, || "/work".into());
+        let right = &local.tab("tab").unwrap().root.children()[1];
+        assert_eq!(right.axis(), Some(Axis::Column));
+        assert_eq!(right.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(), [Some("w3"), Some("w4")]);
+
+        for addr in ["w3", "w4"] {
+            let p = local.pane_of(addr).unwrap();
+            local.remove_pane(&p);
+        }
+        super::adopt_layout(&mut local, "w1", "space", Some("tab"), parent_of, || "/work".into());
+        assert_eq!(
+            local.tab("tab").unwrap().root.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(),
+            [Some("pi"), Some("w1")]
+        );
+
+        // 4. Grandchild splits right of its direct parent (w1), and cross-tab parent falls back to last pane.
+        super::adopt_layout(&mut local, "grand", "space", Some("tab"), parent_of, || "/work".into());
+        assert_eq!(
+            local.tab("tab").unwrap().root.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(),
+            [Some("pi"), Some("w1"), Some("grand")]
+        );
+
+        local.add_tab_unselected("space", Tab::new("other", "", "p_other", "other_term"));
+        super::adopt_layout(&mut local, "w2", "space", Some("other"), parent_of, || "/work".into());
+        assert_eq!(
+            local.tab("other").unwrap().root.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(),
+            [Some("other_term"), Some("w2")]
+        );
+    }
+
+    #[test]
+    fn ready_orphans_adopts_same_tab_parents_before_children() {
+        use std::collections::{HashMap, HashSet};
+
+        let parents = HashMap::from([
+            ("child", "parent"),
+            ("grand", "child"),
+            ("cyc_a", "cyc_b"),
+            ("cyc_b", "cyc_a"),
+            ("cross", "parent"),
+            ("headless_child", "headless_parent"),
+        ]);
+        let parent_of = |t: &str| parents.get(t).copied();
+        let entry = |a: &str, tab: Option<&str>| (a.to_owned(), "sp".to_owned(), tab.map(str::to_owned));
+
+        // Child listed before parent in the same tab: only parent is ready first.
+        let batch = vec![entry("child", Some("tb")), entry("grand", Some("tb")), entry("parent", Some("tb"))];
+        let ready = super::ready_orphans(&batch, &HashSet::new(), parent_of);
+        assert_eq!(ready, vec![entry("parent", Some("tb"))]);
+
+        // While parent is in-flight, child waits; cross-tab / auto-tab / headless-parent children do not stall.
+        let in_flight = HashSet::from(["parent"]);
+        let mixed = vec![
+            entry("child", Some("tb")),
+            entry("cross", Some("other")),
+            entry("child", None),
+            entry("headless_child", Some("tb")),
+        ];
+        let ready = super::ready_orphans(&mixed, &in_flight, parent_of);
+        // "cross" shares in-flight "parent" so waits briefly until parent finishes; auto-tab and headless-parent proceed immediately.
+        assert_eq!(ready, vec![entry("child", None), entry("headless_child", Some("tb"))]);
+
+        // Waiting solely on an in-flight parent yields empty rather than racing the parent.
+        let waiting = super::ready_orphans(&[entry("child", Some("tb"))], &in_flight, parent_of);
+        assert!(waiting.is_empty());
+
+        // Cyclic parent pointers never deadlock adoption.
+        let cycle = vec![entry("cyc_a", Some("tb")), entry("cyc_b", Some("tb"))];
+        let ready = super::ready_orphans(&cycle, &HashSet::new(), parent_of);
+        assert_eq!(ready, cycle);
     }
 
     #[test]
