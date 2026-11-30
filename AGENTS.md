@@ -118,3 +118,25 @@ What’s New and to the notes under Settings → Updates.
 
 Never stop, signal, or restart someone else's app or core. Use an isolated
 app home and core session for testing.
+
+## Agent skills
+
+<!-- agent-skills:start -->
+### Issue tracker
+
+This project uses GitHub Issues on `borneygit/herdr-app`. Before creating or reading a spec or ticket, recording progress, closing work, or verifying acceptance, read `docs/agents/issue-tracker.md` and follow its project contract. If it is missing, stop and ask the user to run the project-aware `/setup-matt-pocock-skills`.
+
+### Triage labels
+
+Read `docs/agents/triage-labels.md` before changing a ticket's status.
+
+### Domain docs
+
+Read `docs/agents/domain.md` before using `GLOSSARY.md` or ADRs in `docs/adr/`. These paths and `.scratch/` take precedence over upstream skill defaults.
+
+Use the project-aware `/setup-matt-pocock-skills` for refreshing this configuration. The upstream setup overwrites `docs/agents/`.
+<!-- agent-skills:end -->
+
+<!-- home-pointer:start -->
+本项目属于一个 home 工作区：领域文档和公共规则见 `../AGENTS.md`。路径不存在时忽略本段。
+<!-- home-pointer:end -->
