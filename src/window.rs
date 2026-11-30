@@ -6,6 +6,7 @@
 
 use crate::hc::Core;
 mod corners;
+mod dock_badge;
 mod floats;
 mod movable;
 mod pane_drag;
@@ -574,6 +575,7 @@ pub struct AppWindow {
     place_write: Option<Task<()>>,
     /// Tells mods when the window stops or starts being shown (`window().visible`).
     _visibility: Option<Subscription>,
+    dock_badge: dock_badge::DockBadge,
 }
 
 impl AppWindow {
@@ -686,6 +688,7 @@ impl AppWindow {
             _place: None,
             place_write: None,
             _visibility: None,
+            dock_badge: dock_badge::DockBadge::default(),
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
@@ -1095,6 +1098,7 @@ impl AppWindow {
             self.refresh_mods(cx);
             window.refresh();
         }
+        self.sync_dock_badge(); // custom/main: settings also arbitrate badge ownership.
     }
 
     fn read_config(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
@@ -2132,6 +2136,7 @@ impl AppWindow {
     }
 
     fn publish_model(&mut self, cx: &mut Context<Self>) {
+        self.sync_dock_badge(); // custom/main: keep attention current even without rendering.
         self.sync_terminal_padding(cx);
         let m = &self.model;
         let home = home();
@@ -4450,7 +4455,7 @@ impl AppWindow {
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
-            Request::SetBadge(text) => crate::badge::set(text.as_deref()),
+            Request::SetBadge(text) => self.dock_badge.apply_mod(text),
             Request::Refresh => self.refresh_mods(cx),
             Request::Control { cmd, reply } => {
                 let _ = reply.send(self.control(cmd, window, cx));
@@ -9164,6 +9169,7 @@ export default class Probe extends View {
     }
 
     include!("window/pane_size_tests.rs");
+    include!("window/dock_badge_tests.rs");
 
     /// What a `{"command":"tab.move","args":{"by":-1}}` key runs.
     #[test]

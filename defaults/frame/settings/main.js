@@ -965,7 +965,7 @@ export default class Settings extends View {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
     const file = (f) => (f ? f.split(/[\\/]/).pop() : "Herdr's sound");
-    return this.group(t, "Sounds", [
+    const soundCard = this.group(t, "Sounds", [
       this.row(
           t,
           "Play sounds",
@@ -975,6 +975,23 @@ export default class Settings extends View {
       this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked"))),
       this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done"))),
     ], "Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3.");
+    if (window()?.platform !== "macos") return soundCard;
+    const dockBadge = this.person.dock_badge !== false;
+    return v_flex().w_full().gap(26)
+      .child(soundCard)
+      .child(this.group(t, "Dock badge", [
+        this.row(
+          t,
+          "Show agent count",
+          "Show the number of agents that need you or finished while you weren't looking on the Dock icon.",
+          this.toggle(t, "st-dock-badge", dockBadge, (_e, cx) =>
+            this.change((p) => {
+              if (dockBadge) p.dock_badge = false;
+              else delete p.dock_badge;
+            }, cx),
+          ),
+        ),
+      ]));
   }
 
   // Updates --------------------------------------------------------------

@@ -1381,6 +1381,28 @@ fn option_key_settings_are_only_shown_on_macos(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn dock_badge_alert_settings_are_macos_only_and_follow_person(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for platform in ["linux", "windows", "macos"] {
+        for enabled in [true, false] {
+            let mut props = props();
+            props["section"] = json!("alerts");
+            let mut values = fixture(true, props, updates("current", "current"));
+            values.insert("window".into(), json!({"platform":platform}));
+            let setup = if enabled { "this.person = {};" } else { "this.person = {dock_badge: false};" };
+            let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(setup)).unwrap();
+            assert!(tree.contains("st-sounds"), "{platform}: {tree}");
+            let toggle = tree.lines().find(|line| line.contains("st-dock-badge"));
+            assert_eq!(toggle.is_some(), platform == "macos", "{platform}: {tree}");
+            if let Some(toggle) = toggle {
+                assert_eq!(toggle.contains("justify_end"), enabled, "{toggle}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn settings_sections_and_updates(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let start = Instant::now();
