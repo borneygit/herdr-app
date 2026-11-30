@@ -960,6 +960,10 @@ What's about the user, never a look:
   goes there when clicked. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
+- `dock_badge` defaults to `true`: on macOS, the Dock badge counts agents
+  that need you (`blocked`) and finished agents you haven't viewed (`done`).
+  Settings > Alerts changes it live. Set it to `false` to clear the app's
+  badge and let mods control `setBadge` instead. Other platforms ignore it.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
@@ -1493,7 +1497,9 @@ All of it is in `herdr.d.ts`. In short:
   title changes, not on every render.
 - App icon badge: `setBadge(text)` puts `text` on the app's Dock icon (macOS; other platforms
   ignore it), e.g. `setBadge(blocked ? String(blocked) : null)`. The last call wins; `null` or `""`
-  clears it.
+  clears it. On macOS, `dock_badge` enabled (the default) gives the app exclusive
+  control and ignores mod `setBadge` calls. Set `dock_badge` to `false` in
+  settings.json to restore mod control.
 - `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
   sees it; setting re-renders all), `nextCommand()` (key commands for this

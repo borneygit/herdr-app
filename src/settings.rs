@@ -370,6 +370,9 @@ pub struct Person {
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
     pub zoom: f32,
     pub sounds: Sounds,
+    /// Lets the app own the Dock badge; false leaves it to mods.
+    #[serde(skip_serializing_if = "is_true")]
+    pub dock_badge: bool,
     /// The herdr-core to use, when it isn't where Herdr looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -486,6 +489,7 @@ impl Default for Person {
         Person {
             zoom: 1.0,
             sounds: Sounds::default(),
+            dock_badge: true,
             core: None,
             wsl: None,
             font: None,
@@ -558,6 +562,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wsl: Option<String>,
     pub sounds: Sounds,
+    pub dock_badge: bool,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -608,6 +613,7 @@ impl Default for Settings {
             option_as_alt: OptionAsAlt::Auto,
             wsl: crate::wsl::active().map(str::to_owned),
             sounds: Sounds::default(),
+            dock_badge: true,
         }
     }
 }
@@ -649,6 +655,7 @@ impl Settings {
             terminal_padding: look.terminal_padding.unwrap_or(d.terminal_padding),
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
+            dock_badge: person.dock_badge,
             clipboard_write: person.clipboard_write,
             copy_on_select: person.copy_on_select,
             minimum_contrast: person.minimum_contrast,
@@ -1318,6 +1325,26 @@ mod tests {
     }
 
     #[test]
+    fn dock_badge_defaults_on_and_roundtrips() {
+        let default: Person = serde_json::from_str("{}").unwrap();
+        assert!(default.dock_badge);
+        assert!(Settings::default().dock_badge);
+        assert!(serde_json::to_value(&default).unwrap().get("dock_badge").is_none());
+        for enabled in [false, true] {
+            let person: Person = serde_json::from_value(serde_json::json!({"dock_badge": enabled})).unwrap();
+            let saved = serde_json::to_value(&person).unwrap();
+            let restored: Person = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(restored.dock_badge, enabled);
+            assert_eq!(saved.get("dock_badge"), (!enabled).then_some(&serde_json::Value::Bool(false)));
+            let composed = Settings::compose(&restored, &crate::layout::Look::default(), true);
+            assert_eq!(composed.dock_badge, enabled);
+            let effective = serde_json::to_value(composed).unwrap();
+            assert_eq!(effective["dock_badge"], enabled);
+            assert_eq!(serde_json::from_value::<Settings>(effective).unwrap().dock_badge, enabled);
+        }
+    }
+
+    #[test]
     fn shipped_looks_and_theme_clicks_have_the_same_precedence() {
         use crate::layout::{Node, ThemeChoice};
         let person = Person { font_size: Some(19.0), theme: Some(ThemeChoice::One("moss".into())), ..Person::default() };
@@ -1342,7 +1369,7 @@ mod tests {
     /// settings.json key.
     #[test]
     fn the_guide_explains_every_setting() {
-        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, updates: UpdateMode::Off, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
+        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, dock_badge: false, appearance: Appearance::Light, updates: UpdateMode::Off, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
         let keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
         let guide = include_str!("../defaults/AGENTS.md");
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();
