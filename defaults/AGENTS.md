@@ -960,6 +960,10 @@ What's about the user, never a look:
   including the Play buttons in Settings > Alerts.
 - `notifications`: `"in_app"` (default) shows app and agent notifications as
   toasts. `"system"` sends them to the OS. Change this live in Settings > Alerts.
+- `dock_badge` defaults to `true`: on macOS, the Dock badge counts agents
+  that need you (`blocked`) and finished agents you haven't viewed (`done`).
+  Settings > Alerts changes it live. Set it to `false` to clear the app's
+  badge and let mods control `setBadge` instead. Other platforms ignore it.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
@@ -1496,7 +1500,9 @@ All of it is in `herdr.d.ts`. In short:
   title changes, not on every render.
 - App icon badge: `setBadge(text)` puts `text` on the app's Dock icon (macOS; other platforms
   ignore it), e.g. `setBadge(blocked ? String(blocked) : null)`. The last call wins; `null` or `""`
-  clears it.
+  clears it. On macOS, `dock_badge` enabled (the default) gives the app exclusive
+  control and ignores mod `setBadge` calls. Set `dock_badge` to `false` in
+  settings.json to restore mod control.
 - System notifications: `systemNotify({ tag, title, body })` posts a native notification
   (Notification Center on macOS) as Herdr. A newer one from this mod with the same `tag`
   replaces the older one; other mods' tags never clash with yours. `withdrawSystemNotification(tag)`

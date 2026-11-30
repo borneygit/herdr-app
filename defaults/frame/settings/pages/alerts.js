@@ -7,6 +7,7 @@ export const alertsPage = {
   alerts(t) {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
+    const dockBadge = this.person.dock_badge !== false;
     const file = (f) => (f ? div().font_family(MONO).child(f.split(/[\\/]/).pop()) : "Herdr's sound");
     return v_flex().w_full().gap(26)
       .child(this.group(t, "Sounds", [
@@ -41,6 +42,18 @@ export const alertsPage = {
             : "See how a notification shows outside Herdr.",
           this.button(t, "st-test-notification", "Send", () => run("app.test_notification")),
         ),
-      ]));
+      ]))
+      .when(window()?.platform === "macos", (el) => el.child(this.group(t, "Dock badge", [
+        this.row(
+          t,
+          "Show agent count",
+          "Show the number of agents that need you or finished while you weren't looking on the Dock icon.",
+          this.toggle(t, "st-dock-badge", dockBadge, (_e, cx) => this.change((person) => {
+            if (dockBadge) person.dock_badge = false;
+            else delete person.dock_badge;
+          }, cx, "dock_badge")),
+          "dock_badge",
+        ),
+      ])));
   },
 };
