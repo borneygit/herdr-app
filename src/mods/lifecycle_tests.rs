@@ -738,6 +738,62 @@ export default class extends View {
 }
 
 #[gpui::test]
+fn javascript_shared_reads_browser_snapshots_and_rejects_reserved_writes(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let fixture = Fixture::new(r#"
+import { View, div } from "gpui-kit";
+import { shared, setShared } from "herdr";
+import { note } from "fixture";
+export default class extends View {
+  init() {
+    note(JSON.stringify(shared("browser.capabilities")));
+    note(JSON.stringify(shared("browser.state.docs")));
+    for (const key of ["browser.capabilities", "browser.state.docs"]) {
+      try { setShared(key, { changed: true }); note("accepted"); }
+      catch (error) { note(String(error)); }
+    }
+  }
+  render() { return div(); }
+}"#);
+    let shared_path = fixture.0.join("shared.json");
+    let saved = br#"{"browser.capabilities":{"supported":true}}"#;
+    std::fs::write(&shared_path, saved).unwrap();
+    SHARED.with_borrow_mut(|slot| *slot = Some(SharedStore::load(shared_path.clone())));
+    EPHEMERAL.with_borrow_mut(|values| {
+        values.insert("browser.capabilities".into(), json!({"supported": false}));
+        values.insert("browser.state.docs".into(), json!({"id": "docs", "title": "Docs"}));
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let calls = seen.clone();
+    herdr_shell::policy::set_default(Policy::new()
+        .with_host_module(module(Instance { name: "shared-test".into(), props: Value::Null }, 0)).unwrap()
+        .with_host_module(HostModule::new("fixture").function("note", move |a| {
+            calls.borrow_mut().push(a.string(0)?.to_owned());
+            Ok(HostValue::Null)
+        })).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    assert_eq!(*seen.borrow(), [
+        r#"{"supported":false}"#,
+        r#"{"id":"docs","title":"Docs"}"#,
+        "Error: `herdr.setShared`: browser.capabilities is set by the app",
+        "Error: `herdr.setShared`: browser.state.docs is set by the app",
+    ]);
+    assert_eq!(std::fs::read(&shared_path).unwrap(), saved);
+    EPHEMERAL.with_borrow_mut(|values| {
+        values.remove("browser.capabilities");
+        values.remove("browser.state.docs");
+    });
+    SHARED.with_borrow_mut(|slot| {
+        if let Some(store) = slot {
+            store.finish();
+        }
+        *slot = None;
+    });
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+}
+
+#[gpui::test]
 fn close_is_once_and_awaits_its_promise(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let fixture = Fixture::new(r#"

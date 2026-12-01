@@ -115,6 +115,14 @@ pub const COMMANDS: &[Command] = &[
     cmd("window.close", &[], "Close the window (on Linux, quits)."),
     cmd("window.minimize", &[], "Minimize the window."),
     cmd("window.maximize", &[], "Maximize the window, or back."),
+    cmd("browser.attach", &[req("id"), req("slot"), opt("url"), opt("insets")], "Create or rebind a browser to a layout slot (url defaults to about:blank; insets are {top,right,bottom,left})."),
+    cmd("browser.navigate", &[req("id"), req("url")], "Navigate an attached browser to a URL."),
+    cmd("browser.back", &[req("id")], "Go back in an attached browser."),
+    cmd("browser.forward", &[req("id")], "Go forward in an attached browser."),
+    cmd("browser.reload", &[req("id")], "Reload an attached browser."),
+    cmd("browser.stop", &[req("id")], "Stop an attached browser load."),
+    cmd("browser.focus", &[req("id")], "Focus an attached browser."),
+    cmd("browser.destroy", &[req("id")], "Destroy an attached browser."),
 ];
 
 pub fn find(name: &str) -> Option<&'static Command> {

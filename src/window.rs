@@ -11,6 +11,9 @@ mod floats;
 mod movable;
 mod pane_drag;
 mod pane_size;
+mod browser;
+#[cfg(test)]
+mod browser_tests;
 mod titlebar;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
@@ -475,6 +478,7 @@ struct LaunchView {
 
 pub struct AppWindow {
     core: Arc<Core>,
+    browser: crate::browser::BrowserManager,
     runtime: Option<Rc<ShellRuntime>>,
     restarting_mods: bool,
     load_recovery: Option<Instant>,
@@ -629,8 +633,10 @@ impl AppWindow {
         }
         mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let (browser, browser_events) = browser::platform_manager();
         let mut w = AppWindow {
             core,
+            browser,
             runtime,
             restarting_mods: false,
             load_recovery: None,
@@ -754,6 +760,7 @@ impl AppWindow {
                 return false;
             }
             let _ = closing.update(cx, |this, cx| {
+                this.close_browsers();
                 this.drain_documents(window, cx);
                 this.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
             });
@@ -763,6 +770,7 @@ impl AppWindow {
         settings::install_themes();
         crate::programs::install_icons();
         install_layouts();
+        w.start_browser_events(browser_events, window, cx);
         let missing = w.load_initial_layout(window, cx);
         #[cfg(target_os = "macos")]
         crate::macos::refresh_menus(cx);
@@ -3593,6 +3601,9 @@ impl AppWindow {
             Err(error) => return json!({"error": error}),
         }
         self.reply = None;
+        if name.starts_with("browser.") {
+            return self.run_browser(name, &args, cx);
+        }
         self.dispatch(name, &args, person, window, cx);
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))

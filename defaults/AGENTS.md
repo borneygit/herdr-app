@@ -773,6 +773,15 @@ Target IDs (`id`, `pane`, `space`, `terminal`) must be strings. Other non-null
 types are rejected before a current-target default applies; null means omitted.
 The main ones:
 
+- Browser views are transient host-owned instances. `browser.attach {id, slot, url?, insets?}`
+  creates or rebinds one (`url` defaults to `about:blank`; `insets` is
+  `{top,right,bottom,left}`); use `browser.navigate {id, url}`,
+  `browser.back {id}`, `browser.forward {id}`, `browser.reload {id}`,
+  `browser.stop {id}`, `browser.focus {id}` and `browser.destroy {id}` for its
+  lifecycle. Read `shared("browser.capabilities")` and
+  `shared("browser.state.<id>")` for snapshots; in `herdr-app check`, capabilities
+  may be `null` because no window host is running.
+
 - Spaces: `space.new {name?, folder?, tab?, argv?, task?, machine?, focus?}`
   (machine: another machine from `hc machine ls`; omitted: the focused space's
   machine for keys and clicks, this computer for scripts; `""`: this computer.
