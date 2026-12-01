@@ -20,6 +20,10 @@ prints the built-in command list even without an open window. Do not launch bare
 signal or restart the person's app or core. A window closing does not kill
 its terminals.
 
+Browser views use the transient `browser.*` commands listed by `herdr-app commands`.
+Their host-owned snapshots are available to mods through `shared("browser.capabilities")`
+and `shared("browser.state.<id>")`; check mode may return `null` for capabilities.
+
 `app.check_updates` checks for newer releases. Settings reports "Up to date"
 only after a successful check; on failure, check the connection and retry.
 Package-managed cores are checked but updated through their package manager.

@@ -559,6 +559,11 @@ pub enum Request {
 
 static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REFRESH_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 thread_local! {
     static FINAL_KILLS: RefCell<Option<(std::sync::Arc<crate::hc::Core>, std::time::Instant)>> = const { RefCell::new(None) };
 }
@@ -592,7 +597,38 @@ pub fn agent_order(available: Vec<String>) -> Vec<String> {
 }
 
 pub fn shared(key: &str) -> Option<Value> {
-    with_shared(|s| s.values.get(key).cloned())
+    if host_owned_shared(key) {
+        return EPHEMERAL.with_borrow(|values| values.get(key).cloned());
+    }
+    with_shared(|store| store.values.get(key).cloned())
+}
+
+fn host_owned_shared(key: &str) -> bool {
+    key == "browser.capabilities" || key.starts_with("browser.state.")
+}
+
+/// Publishes a batch without opening SharedStore or starting its disk writer.
+/// None removes a key; one changed batch requests at most one mod refresh.
+pub fn set_ephemeral_many(entries: impl IntoIterator<Item = (String, Option<Value>)>) -> bool {
+    let changed = EPHEMERAL.with_borrow_mut(|values| {
+        let mut changed = false;
+        for (key, value) in entries {
+            debug_assert!(host_owned_shared(&key));
+            match value {
+                Some(value) if values.get(&key) != Some(&value) => {
+                    values.insert(key, value);
+                    changed = true;
+                }
+                None => changed |= values.remove(&key).is_some(),
+                _ => {}
+            }
+        }
+        changed
+    });
+    if changed {
+        request(Request::Refresh);
+    }
+    changed
 }
 
 /// Sets a value every mod can read (persisted in shared.json); mods re-render.
@@ -696,6 +732,10 @@ pub fn request_sender() -> Option<async_channel::Sender<Request>> {
 }
 
 pub fn request(r: Request) {
+    #[cfg(test)]
+    if matches!(&r, Request::Refresh) {
+        TEST_REFRESH_REQUESTS.with(|count| count.set(count.get() + 1));
+    }
     if let Some(tx) = REQUESTS.get() {
         let _ = tx.try_send(r);
     }
@@ -708,6 +748,7 @@ thread_local! {
     static PANE_VIEWS: RefCell<HashMap<String, gpui::WeakEntity<crate::terminal::TerminalView>>> = RefCell::new(HashMap::new());
     static AGENT_ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static SHARED: RefCell<Option<SharedStore>> = const { RefCell::new(None) };
+    static EPHEMERAL: RefCell<serde_json::Map<String, Value>> = RefCell::new(serde_json::Map::new());
     /// Where key commands for each loaded copy go: (copy, mod, sender).
     static COMMANDS: RefCell<Vec<(u64, String, async_channel::Sender<String>)>> = const { RefCell::new(Vec::new()) };
     /// The copies on screen: only they get commands (a hidden copy kept alive must
@@ -1596,11 +1637,14 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         })
         .function("props", move |_| Ok(to_host(&props)))
         .function("shared", |a| {
-            let k = a.string(0)?;
-            Ok(with_shared(|s| s.values.get(k).map(to_host).unwrap_or(HostValue::Null)))
+            Ok(shared(a.string(0)?).as_ref().map(to_host).unwrap_or(HostValue::Null))
         })
         .function("setShared", |a| {
-            set_shared(a.string(0)?.to_owned(), from_host(a.value(1)?));
+            let key = a.string(0)?;
+            if host_owned_shared(key) {
+                return Err(HostError::new(format!("{key} is set by the app")));
+            }
+            set_shared(key.to_owned(), from_host(a.value(1)?));
             Ok(HostValue::Null)
         })
         .cancellable_async_function("watchFolder", HostValue::Array(vec![]), |a| {
@@ -2261,6 +2305,73 @@ mod tests {
         assert_eq!(next[0]["installed"], true);
         assert_eq!(next[1]["key"], "claude-alt");
         assert_eq!(next[1]["installed"], true);
+    }
+
+    #[test]
+    fn browser_host_owned_shared_keys_ignore_saved_values() {
+        SHARED.with_borrow_mut(|slot| *slot = Some(SharedStore {
+            values: serde_json::from_value(json!({
+                "browser.capabilities": {"supported": true},
+                "browser.state.old": {"url": "file:///old"},
+                "browser.preferences": {"zoom": 2}
+            })).unwrap(),
+            path: PathBuf::new(), writable: false, writer: None,
+        }));
+        assert_eq!(shared("browser.capabilities"), None);
+        assert_eq!(shared("browser.state.old"), None);
+        assert_eq!(shared("browser.preferences"), Some(json!({"zoom": 2})));
+        SHARED.with_borrow_mut(|slot| *slot = None);
+    }
+
+    #[test]
+    fn ephemeral_batch_refreshes_once_and_deletes_only_existing_keys() {
+        install_policy();
+        TEST_REFRESH_REQUESTS.with(|count| count.set(0));
+        assert!(set_ephemeral_many([
+            ("browser.capabilities".into(), Some(json!({"supported": false}))),
+            ("browser.state.docs".into(), Some(json!({"id": "docs"}))),
+        ]));
+        assert_eq!(TEST_REFRESH_REQUESTS.with(std::cell::Cell::get), 1);
+        assert!(!set_ephemeral_many([(
+            "browser.capabilities".into(),
+            Some(json!({"supported": false})),
+        )]));
+        assert_eq!(TEST_REFRESH_REQUESTS.with(std::cell::Cell::get), 1);
+        assert!(set_ephemeral_many([("browser.state.docs".into(), None)]));
+        assert_eq!(TEST_REFRESH_REQUESTS.with(std::cell::Cell::get), 2);
+        assert!(!set_ephemeral_many([("browser.state.docs".into(), None)]));
+        assert_eq!(TEST_REFRESH_REQUESTS.with(std::cell::Cell::get), 2);
+        EPHEMERAL.with_borrow_mut(serde_json::Map::clear);
+    }
+
+    #[test]
+    fn ephemeral_non_host_keys_never_mask_persisted_shared_values() {
+        SHARED.with_borrow_mut(|slot| *slot = Some(SharedStore {
+            values: serde_json::from_value(json!({"user.preference": "saved"})).unwrap(),
+            path: PathBuf::new(),
+            writable: false,
+            writer: None,
+        }));
+        EPHEMERAL.with_borrow_mut(|values| {
+            values.insert("user.preference".into(), json!("transient"));
+        });
+        assert_eq!(shared("user.preference"), Some(json!("saved")));
+        EPHEMERAL.with_borrow_mut(|values| {
+            values.remove("user.preference");
+        });
+        SHARED.with_borrow_mut(|slot| *slot = None);
+    }
+
+    #[test]
+    fn check_mode_browser_capabilities_are_null_without_disk_writes() {
+        let path = app_dir().join("shared.json");
+        let before = std::fs::read(&path).ok();
+        install_check_policy();
+        assert_eq!(shared("browser.capabilities"), None);
+        finish_shared();
+        assert_eq!(std::fs::read(&path).ok(), before);
+        CHECKING.with(|checking| checking.set(false));
+        SHARED.with_borrow_mut(|slot| *slot = None);
     }
 
     #[test]
