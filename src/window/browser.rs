@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::browser::{BrowserEvent, BrowserManager, CAPABILITIES_KEY};
+use std::collections::HashSet;
 
 /// Creates the platform browser manager and its callback receiver.
 pub(super) fn platform_manager() -> (BrowserManager, async_channel::Receiver<BrowserEvent>) {
@@ -13,8 +14,79 @@ pub(super) fn platform_manager() -> (BrowserManager, async_channel::Receiver<Bro
 }
 
 impl AppWindow {
-    fn publish_browser(&mut self, updates: Vec<(String, Option<Value>)>, _cx: &mut Context<Self>) {
+    /// Measures a browser slot in window-content coordinates during prepaint.
+    pub(super) fn browser_measure_canvas(
+        slot: &str,
+        browser_bounds: Rc<RefCell<BTreeMap<String, crate::browser::BrowserRect>>>,
+    ) -> Canvas<()> {
+        let slot = slot.to_owned();
+        canvas(
+            move |rect, _, _| {
+                browser_bounds.borrow_mut().insert(
+                    slot,
+                    crate::browser::BrowserRect {
+                        x: f64::from(rect.origin.x.as_f32()),
+                        y: f64::from(rect.origin.y.as_f32()),
+                        width: f64::from(rect.size.width.as_f32()),
+                        height: f64::from(rect.size.height.as_f32()),
+                    },
+                );
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// Reconciles browser geometry and visibility after the current frame prepaint.
+    pub(super) fn reconcile_browser_frame(&mut self, window: &mut Window) {
+        let bounds = self.browser_bounds.borrow().clone();
+        let overlay_visible = self
+            .overlays
+            .iter()
+            .any(|overlay| overlay.kind != OverlayKind::Toast);
+        let (updates, errors) =
+            self.browser
+                .reconcile_frame(&bounds, window.is_visible(), overlay_visible);
         mods::set_ephemeral_many(updates);
+        for error in errors {
+            tracing::warn!("{error}");
+        }
+    }
+
+    /// Removes browser instances whose slots are no longer owned by the layout.
+    pub(super) fn reconcile_browser_owned(
+        &mut self,
+        owned: &std::collections::HashMap<String, Instance>,
+    ) {
+        self.reconcile_browser_owned_with_replacements(owned, &HashSet::new());
+    }
+
+    pub(super) fn reconcile_browser_owned_with_replacements(
+        &mut self,
+        owned: &std::collections::HashMap<String, Instance>,
+        replaced: &HashSet<String>,
+    ) {
+        let owned: HashSet<String> = owned.keys().cloned().collect();
+        let (updates, errors) = self
+            .browser
+            .reconcile_owned_with_replacements(&owned, replaced);
+        mods::set_ephemeral_many(updates);
+        for error in errors {
+            tracing::warn!("{error}");
+        }
+    }
+
+    /// Removes browser instances whose mod copies were replaced in place.
+    pub(super) fn destroy_browser_slots(&mut self, slots: impl IntoIterator<Item = String>) {
+        let slots: HashSet<String> = slots.into_iter().collect();
+        let (updates, errors) = self.browser.destroy_slots(&slots);
+        mods::set_ephemeral_many(updates);
+        for error in errors {
+            tracing::warn!("{error}");
+        }
     }
 
     /// Publishes browser capabilities and drains host events into transient mod state.
@@ -24,13 +96,10 @@ impl AppWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.publish_browser(
-            vec![(
-                CAPABILITIES_KEY.into(),
-                Some(self.browser.capabilities()),
-            )],
-            cx,
-        );
+        mods::set_ephemeral_many(vec![(
+            CAPABILITIES_KEY.into(),
+            Some(self.browser.capabilities()),
+        )]);
         self._tasks.push(cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = receiver.recv().await {
                 let mut events = vec![first];
@@ -38,9 +107,9 @@ impl AppWindow {
                     events.push(event);
                 }
                 if this
-                    .update_in(cx, |this, _, cx| {
+                    .update_in(cx, |this, _, _cx| {
                         let updates = this.browser.apply_events(events);
-                        this.publish_browser(updates, cx);
+                        mods::set_ephemeral_many(updates);
                     })
                     .is_err()
                 {
@@ -59,7 +128,8 @@ impl AppWindow {
     ) -> Value {
         match self.browser.command(name, args) {
             Ok(updates) => {
-                self.publish_browser(updates, cx);
+                mods::set_ephemeral_many(updates);
+                cx.notify();
                 json!({ "ok": true })
             }
             Err(error) => json!({ "error": error }),
@@ -74,7 +144,6 @@ impl AppWindow {
             tracing::warn!("{error}");
         }
     }
-
 }
 
 impl Drop for AppWindow {

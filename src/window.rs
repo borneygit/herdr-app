@@ -501,6 +501,7 @@ pub struct AppWindow {
     /// View placements and link enrollments already offered to a layout.
     seen: BTreeSet<String>,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    browser_bounds: Rc<RefCell<BTreeMap<String, crate::browser::BrowserRect>>>,
     hidden_fit: pane_size::HiddenFit,
     drag: Option<Drag>,
     written_layout: String,
@@ -641,6 +642,7 @@ impl AppWindow {
             link_tasks: HashMap::new(),
             seen,
             bounds: Default::default(),
+            browser_bounds: Default::default(),
             hidden_fit: Default::default(),
             drag: None,
             written_layout: String::new(),
@@ -716,6 +718,7 @@ impl AppWindow {
             if mods::publish_window(this.window_json(window)) {
                 this.refresh_snapshot_mods(cx);
             }
+            this.reconcile_browser_frame(window);
         }));
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -1473,9 +1476,19 @@ impl AppWindow {
     fn visible(&self) -> (Vec<(String, String)>, Vec<(String, Instance)>) {
         let mut terms = Vec::new();
         let mut mods = Vec::new();
-        let visit = |n: &Node, terms: &mut Vec<(String, String)>, mods: &mut Vec<(String, Instance)>| match n.content() {
-            Some(Content::Terminal { terminal }) => terms.push((n.id.clone(), terminal.clone())),
-            Some(Content::Mod { name, props }) => mods.push((n.id.clone(), Instance { name: name.clone(), props: props.clone() })),
+        let visit = |node: &Node,
+                     terms: &mut Vec<(String, String)>,
+                     mods: &mut Vec<(String, Instance)>,
+                     inject_pane: bool| match node.content() {
+            Some(Content::Terminal { terminal }) => terms.push((node.id.clone(), terminal.clone())),
+            Some(Content::Mod { name, props }) => {
+                let instance = if inject_pane {
+                    pane_mod(node, name, props)
+                } else {
+                    Instance { name: name.clone(), props: props.clone(), storage_props: None }
+                };
+                mods.push((node.id.clone(), instance));
+            }
             _ => {}
         };
         let stacks = |root: &Node, mods: &mut Vec<(String, Instance)>| {
@@ -1483,12 +1496,14 @@ impl AppWindow {
                 if let Kind::Stack { header: Some(h), .. } = &n.kind
                     && let HeaderContent::Mod { name, props } = &h.content
                 {
-                    mods.push((format!("{}#header", n.id), Instance { name: name.clone(), props: props.clone() }));
+                    mods.push((format!("{}#header", n.id), Instance {
+                        name: name.clone(), props: props.clone(), storage_props: None,
+                    }));
                 }
             }
         };
         for n in self.shown_chrome().visible_blocks() {
-            visit(n, &mut terms, &mut mods);
+            visit(n, &mut terms, &mut mods, false);
             // An agent block with an agent outside every tab gets its own view.
             if matches!(n.content(), Some(Content::Agent { .. }))
                 && let Some(addr) = self.shown_agent()
@@ -1520,7 +1535,7 @@ impl AppWindow {
                 {
                     mods.push(pane_header_mod(n, name, props));
                 }
-                visit(n, &mut terms, &mut mods);
+                visit(n, &mut terms, &mut mods, true);
                 if let Some(view) = self.pane_views.get(&n.id) {
                     mods.push(pane_view_mod(n, view));
                 } else if let Some(a) = self.swapped.get(&n.id) {
@@ -1534,7 +1549,7 @@ impl AppWindow {
             }
             if let Some(l) = &o.layout {
                 for n in l.visible_blocks() {
-                    visit(n, &mut terms, &mut mods);
+                    visit(n, &mut terms, &mut mods, false);
                 }
             }
         }
@@ -1546,7 +1561,9 @@ impl AppWindow {
     /// tab (zoomed or not shown), and the overlays.
     fn owned_mods(&self) -> HashMap<String, Instance> {
         let mut out = HashMap::new();
-        let inst = |name: &String, props: &Value| Instance { name: name.clone(), props: props.clone() };
+        let inst = |name: &String, props: &Value| Instance {
+            name: name.clone(), props: props.clone(), storage_props: None,
+        };
         for n in self.chrome.walk() {
             if let Some(Content::Mod { name, props }) = n.content() {
                 out.insert(n.id.clone(), inst(name, props));
@@ -1579,7 +1596,7 @@ impl AppWindow {
         for c in self.model.tabs() {
             for n in c.root.walk() {
                 if let Some(Content::Mod { name, props }) = n.content() {
-                    out.insert(n.id.clone(), inst(name, props));
+                    out.insert(n.id.clone(), pane_mod(n, name, props));
                 }
                 if let Some(view) = self.pane_views.get(&n.id) {
                     let (slot, i) = pane_view_mod(n, view);
@@ -1611,10 +1628,18 @@ impl AppWindow {
     /// Another layout: its mods start fresh. Pane mods (they belong to their
     /// tab) and overlays stay.
     fn drop_layout_copies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gone: Vec<_> = self.copies.keys().filter(|s| {
-            let pane = s.strip_suffix(VIEW).unwrap_or(s);
-            self.model.tab_of(pane).is_none() && !self.overlays.iter().any(|o| o.slot == **s || o.layout.as_ref().is_some_and(|l| l.find(s).is_some()))
-        }).cloned().collect();
+        let old_owned = self.owned_mods();
+        let mut old_slots: HashSet<String> = old_owned.keys().cloned().collect();
+        old_slots.extend(self.copies.keys().cloned());
+        let gone: Vec<_> = old_slots.into_iter().filter(|slot| {
+            let pane = slot.strip_suffix(VIEW).unwrap_or(slot);
+            let overlay = self.overlays.iter().any(|overlay| {
+                overlay.slot == **slot
+                    || overlay.layout.as_ref().is_some_and(|layout| layout.find(slot).is_some())
+            });
+            self.model.tab_of(pane).is_none() && !overlay
+        }).collect();
+        self.destroy_browser_slots(gone.iter().cloned());
         for slot in gone {
             self.remove_copy(&slot, window, cx);
         }
@@ -1846,7 +1871,11 @@ impl AppWindow {
         // inactive stack child, a hidden column, a pane in another tab), so it
         // keeps its place; only shown slots start a copy. Gone or changed: dropped.
         let owned = self.owned_mods();
-        let gone: Vec<_> = self.copies.iter().filter(|(slot, copy)| owned.get(*slot).is_none_or(|inst| *inst != copy.inst)).map(|(slot, _)| slot.clone()).collect();
+        let gone: HashSet<String> = self.copies.iter()
+            .filter(|(slot, copy)| owned.get(*slot).is_none_or(|inst| *inst != copy.inst))
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        self.reconcile_browser_owned_with_replacements(&owned, &gone);
         for slot in gone {
             self.remove_copy(&slot, window, cx);
         }
@@ -3723,7 +3752,9 @@ impl AppWindow {
                             return self.fail(format!("no mod {name:?} in mods/"));
                         }
                         self.swapped.remove(&pane);
-                        self.pane_views.insert(pane.clone(), Instance { name: name.clone(), props });
+                        self.pane_views.insert(pane.clone(), Instance {
+                            name: name.clone(), props, storage_props: None,
+                        });
                         if on_screen {
                             if self.view_mod(&name).is_some_and(|f| f.hint.focusable) {
                                 return self.focus_block(&pane, window, cx);
@@ -4445,7 +4476,7 @@ impl AppWindow {
             focus.focus(window, cx);
         }
         if layout.is_none() {
-            let copy = self.load(Instance { name, props }, window, cx);
+            let copy = self.load(Instance { name, props, storage_props: None }, window, cx);
             // Popups (menus) are as tall as what's in them; `height` is the most.
             if fit
                 && let Some(root) = &copy.root
@@ -4542,6 +4573,8 @@ impl AppWindow {
             if o.layout.is_some() {
                 self.sync(window, cx);
             } else {
+                let owned = self.owned_mods();
+                self.reconcile_browser_owned(&owned);
                 self.publish_shown_copies();
             }
             // The keyboard never ends up nowhere: back to a dialog still open,
@@ -5321,6 +5354,8 @@ impl AppWindow {
         // the focused pane, and the keyboard is its own (an editor, a chat view), like a terminal's.
         let pane_id = slot.strip_suffix(VIEW).unwrap_or(slot);
         let in_pane = self.model.tab_of(pane_id).is_some();
+        let measure = self.browser.has_slot(slot)
+            .then(|| Self::browser_measure_canvas(slot, self.browser_bounds.clone()));
         match self.copies.get(slot) {
             Some(Copy { root: Some(root), inst, .. }) => div()
                 .size_full()
@@ -5353,18 +5388,35 @@ impl AppWindow {
                 // Not cached here: ShellRoot caches the mod's view itself and draws its
                 // spinners over it, waking only itself (GPUI rebuilds all under a cached
                 // view that changed, so a spinner step would rebuild the mod).
-                .map(|d| if in_overlay { d.h_auto().min_h_0().flex().flex_col().child(root.clone()) } else { d.child(root.clone()) })
+                .map(|container| {
+                    let container = if in_overlay {
+                        container.h_auto().min_h_0().flex().flex_col().child(root.clone())
+                    } else {
+                        container.child(root.clone())
+                    };
+                    container.when_some(measure, |container, measure| container.child(measure))
+                })
                 .into_any_element(),
             Some(Copy { error, inst, .. }) => div()
-                .id(SharedString::from(format!("err-{slot}")))
                 .size_full()
-                .p_2()
-                .text_xs()
-                .text_color(c("blocked"))
-                .overflow_y_scroll()
-                .child(format!("{} did not load:\n\n{}\n\nFix the files; Herdr retries on save.", inst.name, error.as_deref().unwrap_or("?")))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("err-body-{slot}")))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .text_xs()
+                        .text_color(c("blocked"))
+                        .child(format!(
+                            "{} did not load:\n\n{}\n\nFix the files; Herdr retries on save.",
+                            inst.name, error.as_deref().unwrap_or("?"),
+                        )),
+                )
+                .when_some(measure, |d, measure| d.child(measure))
                 .into_any_element(),
-            None => div().into_any_element(),
+            None => div().size_full()
+                .when_some(measure, |container, measure| container.child(measure))
+                .into_any_element(),
         }
     }
 
@@ -6070,11 +6122,26 @@ fn num_in(v: &Value, k: &str) -> f32 {
 fn float_mod(id: &str, name: &str, props: &Value) -> (String, Instance) {
     let mut props = if props.is_object() { props.clone() } else { json!({}) };
     props["float"] = json!(id);
-    (floats::slot(id), Instance { name: name.to_owned(), props })
+    (floats::slot(id), Instance { name: name.to_owned(), props, storage_props: None })
 }
 
 fn pane_view_slot(pane: &str) -> String {
     format!("{pane}{VIEW}")
+}
+
+/// A tab's pane mod receives its pane id unless the author supplied one.
+fn pane_mod(node: &Node, name: &str, props: &Value) -> Instance {
+    let storage_props = props.clone();
+    let props = match props {
+        Value::Object(object) => {
+            let mut props = object.clone();
+            props.entry("pane".to_owned()).or_insert_with(|| json!(node.id));
+            Value::Object(props)
+        }
+        Value::Null => json!({"pane": node.id}),
+        _ => props.clone(),
+    };
+    Instance { name: name.to_owned(), props, storage_props: Some(storage_props) }
 }
 
 /// An in-place pane view's slot and copy, told which pane and live terminal it covers.
@@ -6082,7 +6149,7 @@ fn pane_view_mod(n: &Node, view: &Instance) -> (String, Instance) {
     let mut props = if view.props.is_object() { view.props.clone() } else { json!({}) };
     props["pane"] = json!(n.id);
     props["terminal"] = json!(n.terminal());
-    (pane_view_slot(&n.id), Instance { name: view.name.clone(), props })
+    (pane_view_slot(&n.id), Instance { name: view.name.clone(), props, storage_props: None })
 }
 
 /// A pane header's slot and copy, told which pane it sits on (a mod pane has no terminal).
@@ -6090,7 +6157,7 @@ fn pane_header_mod(n: &Node, name: &str, props: &Value) -> (String, Instance) {
     let mut props = if props.is_object() { props.clone() } else { json!({}) };
     props["pane"] = json!(n.id);
     props["terminal"] = json!(n.terminal());
-    (format!("{}#frame", n.id), Instance { name: name.to_owned(), props })
+    (format!("{}#frame", n.id), Instance { name: name.to_owned(), props, storage_props: None })
 }
 
 /// Every node shown on screen (hidden ones and inactive stack children skipped).
@@ -6396,6 +6463,7 @@ impl Render for AppWindow {
         crate::bench::count(&crate::bench::WINDOW);
         let _timed = crate::bench::timed(&crate::bench::WINDOW_US);
         crate::bench::frame_start();
+        self.browser_bounds.borrow_mut().clear();
         crate::terminal::next_frame();
         window.set_rem_size(px(settings::ui_font_size()));
         // A terminal the person clicked into becomes the focused pane.
@@ -6450,7 +6518,11 @@ impl Render for AppWindow {
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
+        let app = cx.entity().downgrade();
         div()
+            .on_children_prepainted(move |_, window, cx| {
+                let _ = app.update(cx, |this, _cx| this.reconcile_browser_frame(window));
+            })
             .id("herdr")
             .track_focus(&self.focus)
             // `layout:<name>` key sections apply while that layout shows.
@@ -6598,6 +6670,23 @@ mod tests {
 
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn pane_mod_injects_only_missing_object_or_null_props() {
+        let node: super::Node = serde_json::from_value(json!({
+            "id":"pane-1", "type":"block", "content":{"mod":"demo"}
+        })).unwrap();
+        let null_props = super::pane_mod(&node, "demo", &Value::Null);
+        assert_eq!(null_props.props, json!({"pane":"pane-1"}));
+        assert_eq!(null_props.storage_props, Some(Value::Null));
+        let object_props = super::pane_mod(&node, "demo", &json!({"theme":"dark"}));
+        assert_eq!(object_props.props, json!({"theme":"dark", "pane":"pane-1"}));
+        assert_eq!(object_props.storage_props, Some(json!({"theme":"dark"})));
+        let explicit_props = super::pane_mod(&node, "demo", &json!({"pane":"explicit"}));
+        assert_eq!(explicit_props.props, json!({"pane":"explicit"}));
+        assert_eq!(super::pane_mod(&node, "demo", &json!("props")).props, json!("props"));
+    }
 
     #[test]
     fn close_only_walks_hidden_children_on_older_cores() {

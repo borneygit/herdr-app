@@ -81,17 +81,17 @@ pub fn write_workspace() -> std::io::Result<()> {
     for (legacy, destination, keys) in [
         (
             "spaces",
-            Instance { name: "sheet-side".into(), props: json!({"part": "spaces"}) },
+            Instance { name: "sheet-side".into(), props: json!({"part": "spaces"}), storage_props: None },
             &[("machines.reconnecting", "machines.reconnecting"), ("machines.folded", "machines.folded")][..],
         ),
         (
             "tabs",
-            Instance { name: "sheet-tabs".into(), props: Value::Null },
+            Instance { name: "sheet-tabs".into(), props: Value::Null, storage_props: None },
             &[("panels", "panels")][..],
         ),
         (
             "agents",
-            Instance { name: "sheet-side".into(), props: json!({"part": "agents"}) },
+            Instance { name: "sheet-side".into(), props: json!({"part": "agents"}), storage_props: None },
             &[("pins", "agents.pendingPins"), ("changed", "agents.changed")][..],
         ),
     ] {
@@ -1070,11 +1070,18 @@ pub fn new_overlay_id() -> String {
 pub struct Instance {
     pub name: String,
     pub props: Value,
+    /// Authored props used for persistence identity; runtime props may add pane context.
+    pub storage_props: Option<Value>,
 }
 
 impl Instance {
+    fn authored_props(&self) -> &Value {
+        self.storage_props.as_ref().unwrap_or(&self.props)
+    }
+
     pub fn key(&self) -> String {
-        if self.props.is_null() { self.name.clone() } else { format!("{}{}", self.name, self.props) }
+        let props = self.authored_props();
+        if props.is_null() { self.name.clone() } else { format!("{}{}", self.name, props) }
     }
 }
 
@@ -1743,7 +1750,9 @@ pub fn install_check_policy() {
 pub fn install_policy() -> async_channel::Receiver<Request> {
     herdr_shell::policy::update_default(|p| {
         p.with_capabilities(capabilities())
-            .with_host_module(module(Instance { name: String::new(), props: Value::Null }, 0))
+            .with_host_module(module(Instance {
+                name: String::new(), props: Value::Null, storage_props: None,
+            }, 0))
             .expect("herdr module is valid")
     });
     let (tx, rx) = async_channel::unbounded();
@@ -1780,15 +1789,17 @@ fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
 }
 
 fn mod_store_path(home: &Path, inst: &Instance) -> PathBuf {
-    let file = if inst.props.is_null() {
-        "store.json".to_owned()
-    } else {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        inst.props.to_string().hash(&mut h);
-        format!("store-{:016x}.json", h.finish())
-    };
-    home.join("data").join(&inst.name).join(file)
+    home.join("data").join(&inst.name).join(storage_file(inst.authored_props()))
+}
+
+fn storage_file(props: &Value) -> String {
+    if props.is_null() {
+        return "store.json".to_owned();
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    props.to_string().hash(&mut hasher);
+    format!("store-{:016x}.json", hasher.finish())
 }
 
 pub fn handle_link(
@@ -1799,7 +1810,9 @@ pub fn handle_link(
     cx: &mut App,
 ) -> impl std::future::Future<Output = anyhow::Result<String>> + use<> {
     use std::{future::{Future, poll_fn}, pin::pin, task::Poll};
-    let (_, policy) = mod_policy(&Instance { name: name.to_owned(), props: Value::Null });
+    let (_, policy) = mod_policy(&Instance {
+        name: name.to_owned(), props: Value::Null, storage_props: None,
+    });
     let call = herdr_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx);
     let timeout = cx.background_executor().timer(Duration::from_secs(30));
     async move {
@@ -2248,7 +2261,7 @@ mod tests {
     #[test]
     fn loading_copies_reclaims_closed_command_channels_without_dispatch() {
         std::thread::spawn(|| {
-            let inst = Instance { name: "test".into(), props: Value::Null };
+            let inst = Instance { name: "test".into(), props: Value::Null, storage_props: None };
             let live = module(inst.clone(), 1);
             for copy in 2..102 {
                 drop(module(inst.clone(), copy));
@@ -2259,6 +2272,26 @@ mod tests {
             COMMANDS.with_borrow(|commands| assert_eq!(commands.len(), 1));
             drop(last);
         }).join().unwrap();
+    }
+
+    #[test]
+    fn pane_runtime_props_keep_authored_storage_identity() {
+        let authored = json!({"folder": "docs"});
+        let runtime = json!({"folder": "docs", "pane": "p1"});
+        let pane = Instance {
+            name: "files".into(),
+            props: runtime,
+            storage_props: Some(authored.clone()),
+        };
+        assert_eq!(pane.key(), format!("files{}", authored));
+        assert_eq!(storage_file(pane.authored_props()), storage_file(&authored));
+        let null_pane = Instance {
+            name: "files".into(),
+            props: json!({"pane": "p1"}),
+            storage_props: Some(Value::Null),
+        };
+        assert_eq!(null_pane.key(), "files");
+        assert_eq!(storage_file(null_pane.authored_props()), "store.json");
     }
 
     #[test]
@@ -2539,7 +2572,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("herdr-legacy-store-size-{}", std::process::id()));
         std::fs::create_dir_all(root.join("data/tabs")).unwrap();
         let source = root.join("data/tabs/store.json");
-        let destination = Instance { name: "sheet-tabs".into(), props: Value::Null };
+        let destination = Instance { name: "sheet-tabs".into(), props: Value::Null, storage_props: None };
         let path = mod_store_path(&root, &destination);
         let seed = || import_shipped_store(&root, "tabs", &destination, &[("panels", "panels")]);
 

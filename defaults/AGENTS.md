@@ -136,7 +136,10 @@ the highlighted line shows where it will land.
   viewer, a board, a git panel): `pane.split {direction, mod, props}`. A
   mod pane splits, zooms, closes and gets a header like any pane, keeps
   the keyboard when clicked, and is saved with its tab; its `props` tell
-  it what to show (a file, a folder). Closing a terminal pane ends its
+  it what to show (a file, a folder). For a tab mod pane, omitted or `null`
+  props, and object props without `pane`, receive `props().pane` at runtime;
+  explicit `pane` stays unchanged, while model persistence and localStorage
+  identity continue to use the authored props. Closing a terminal pane ends its
   terminal, and a program exiting closes its pane, even if Herdr was closed.
   Terminal panes are kept by their machine's core (`keep: true`). A lost
   terminal (core crash, reboot, logout) gets a shell in its last folder,
@@ -780,7 +783,10 @@ The main ones:
   `browser.stop {id}`, `browser.focus {id}` and `browser.destroy {id}` for its
   lifecycle. Read `shared("browser.capabilities")` and
   `shared("browser.state.<id>")` for snapshots; in `herdr-app check`, capabilities
-  may be `null` because no window host is running.
+  may be `null` because no window host is running. A view hides automatically
+  when its slot is not rendered (`slot-hidden`), a non-Toast overlay is open
+  (`overlay`), or the window is hidden (`window-hidden`), and is destroyed when
+  its slot leaves the window by closing a pane/tab or switching layouts.
 
 - Spaces: `space.new {name?, folder?, tab?, argv?, task?, machine?, focus?}`
   (machine: another machine from `hc machine ls`; omitted: the focused space's
