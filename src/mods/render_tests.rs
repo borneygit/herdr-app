@@ -234,11 +234,20 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
         module = module.async_function(name, move |a| {
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
-                "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
+                "readTextFile"
+                    if first == "/fixture/app/settings.json"
+                        || first == "/fixture/missing-hooks/settings.json"
+                        || first == "/fixture/.ssh/config" =>
+                {
+                    Some(Value::Null)
+                }
                 "writeTextFile" if first == "/fixture/app/settings.json" => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
-                    .and_then(|p| p.strip_prefix("/fixture/app/layouts/"))
+                    .and_then(|p| {
+                        p.strip_prefix("/fixture/app/layouts/")
+                            .or_else(|| p.strip_prefix("/fixture/missing-hooks/layouts/"))
+                    })
                     .and_then(|p| p.strip_suffix(".json"))
                     .filter(|n| crate::window::shipped_layouts().contains(n))
                     .map(|_| json!("{}")),
@@ -254,6 +263,28 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 }
                 "exec" if first == "wsl.exe" && a.get(1).map(from_host) == Some(json!(["--list", "--quiet"])) => {
                     Some(json!({"code":0,"stdout":"Ubuntu\nDebian\ndocker-desktop\n","stderr":""}))
+                }
+                "exec"
+                    if first == "node"
+                        && a.get(1).map(from_host)
+                            == Some(json!(["/fixture/app/integrations/hook-manager.mjs", "status", "--json"])) =>
+                {
+                    Some(json!({
+                        "code": 0,
+                        "stdout": "{\"agents\":[{\"id\":\"pi\",\"name\":\"Pi\",\"description\":\"Installs Pi extension\",\"detected\":true,\"enabled\":true,\"legacyDetected\":true,\"note\":null,\"error\":null},{\"id\":\"claude\",\"name\":\"Claude Code\",\"description\":\"Adds SessionStart hook\",\"detected\":true,\"enabled\":true,\"legacyDetected\":false,\"note\":null,\"error\":null},{\"id\":\"codex\",\"name\":\"Codex\",\"description\":\"Adds SessionStart hook\",\"detected\":true,\"enabled\":false,\"legacyDetected\":false,\"note\":\"Codex may prompt to trust hooks once.\",\"error\":null},{\"id\":\"antigravity\",\"name\":\"Antigravity\",\"description\":\"Adds SessionStart/PreInvocation hooks\",\"detected\":false,\"enabled\":false,\"legacyDetected\":false,\"note\":null,\"error\":null}]}",
+                        "stderr": ""
+                    }))
+                }
+                "exec"
+                    if first == "node"
+                        && a.get(1).map(from_host)
+                            == Some(json!(["/fixture/missing-hooks/integrations/hook-manager.mjs", "status", "--json"])) =>
+                {
+                    Some(json!({
+                        "code": 1,
+                        "stdout": "",
+                        "stderr": "Error: Cannot find module '/fixture/missing-hooks/integrations/hook-manager.mjs'"
+                    }))
                 }
                 "exec"
                     if first == "git"
@@ -1407,7 +1438,7 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let start = Instant::now();
     let staged = Staged::new();
-    for section in ["look", "alerts", "privacy", "updates"] {
+    for section in ["look", "hooks", "alerts", "privacy", "updates"] {
         let mut p = props();
         p["section"] = json!(section);
         describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
@@ -1447,6 +1478,38 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         assert!(tree.contains(if checking { "Checking" } else if succeeded { "Up to date" } else { "Check your connection" }), "check status missing: {tree}");
     }
     eprintln!("27 settings cases, each twice: {:?}", start.elapsed());
+}
+
+#[gpui::test]
+fn settings_hooks_section_states(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    // 1. Loaded state with all 4 agents, Codex trust note, and legacy cleanup card.
+    let mut p = props();
+    p["section"] = json!("hooks");
+    let loaded_setup = r#"
+      this.hookState = [
+        { id: "pi", name: "Pi", description: "Pi hook", detected: true, enabled: true, legacyDetected: true, note: null, error: null },
+        { id: "claude", name: "Claude Code", description: "Claude hook", detected: true, enabled: true, legacyDetected: false, note: null, error: null },
+        { id: "codex", name: "Codex", description: "Codex hook", detected: true, enabled: false, legacyDetected: false, note: "Codex may prompt to trust hooks once.", error: null },
+        { id: "antigravity", name: "Antigravity", description: "Agy hook", detected: false, enabled: false, legacyDetected: false, note: null, error: null },
+      ];
+    "#;
+    let tree = describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), Some(loaded_setup)).unwrap();
+    for needle in ["Session binding hooks", "st-hook-pi", "st-hook-claude", "st-hook-codex", "st-hook-antigravity", "st-hooks-cleanup", "Codex may prompt to trust hooks once."] {
+        assert!(tree.contains(needle), "missing {needle} in hooks settings tree: {tree}");
+    }
+
+    // 2. Missing hook-manager.mjs error state (also exercises missing-hooks exec stub).
+    let mut p_err = props();
+    p_err["section"] = json!("hooks");
+    let mut values = fixture(true, p_err, updates("current", "current"));
+    values.insert("appHome".into(), json!("/fixture/missing-hooks"));
+    let err_setup = r#"this.hookState = null; this.hookError = "Hook manager not installed (/fixture/missing-hooks/integrations/hook-manager.mjs).";"#;
+    let err_tree = describe_with_values(cx, &staged, "frame/settings", values, Some(err_setup)).unwrap();
+    assert!(err_tree.contains("Unable to load agent hooks"), "{err_tree}");
+    assert!(err_tree.contains("st-hooks-retry"), "{err_tree}");
 }
 
 #[gpui::test]
