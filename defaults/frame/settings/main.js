@@ -6,6 +6,7 @@ import { store } from "./store.js";
 import { lookPage } from "./pages/look.js";
 import { keyboardPage } from "./pages/keyboard.js";
 import { herdEnabled, herdPage } from "./pages/herd.js";
+import { hooksPage } from "./pages/hooks.js";
 import { alertsPage } from "./pages/alerts.js";
 import { updatesPage } from "./pages/updates.js";
 import { privacyPage } from "./pages/privacy.js";
@@ -14,6 +15,7 @@ const sections = () => [
   { id: "look", title: "Look", icon: "palette" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
   { id: "machines", title: herdEnabled() ? "Your herd" : "Machines", icon: "server" },
+  { id: "hooks", title: "Hooks", icon: "hooks" },
   { id: "alerts", title: "Alerts", icon: "bell" },
   { id: "updates", title: "Updates", icon: "refresh" },
   { id: "privacy", title: "Privacy", icon: "shield" },
@@ -28,6 +30,12 @@ export default class Settings extends View {
     this.picking = null;
     this.initLook();
     this.initHerd();
+    this.nodeBin = null;
+    this.hookState = null;
+    this.hookLoading = false;
+    this.hookError = null;
+    this.hookBusy = {};
+    this.hookNotice = null;
     this.selectSection(props()?.section ?? "look", cx);
     cx.spawn(async (cx) => {
       for (;;) {
@@ -64,6 +72,7 @@ export default class Settings extends View {
       this.rootScroll = ScrollHandle.new();
       if (section === "machines") this.enterHerd(cx);
     }
+    if (section === "hooks") cx.spawn(async (cx) => { await this.loadHooks(); cx.notify(); });
     this.focus(cx);
     cx.notify();
   }
@@ -202,4 +211,4 @@ export default class Settings extends View {
   }
 }
 
-Object.assign(Settings.prototype, ui, store, lookPage, keyboardPage, herdPage, alertsPage, updatesPage, privacyPage);
+Object.assign(Settings.prototype, ui, store, lookPage, keyboardPage, herdPage, hooksPage, alertsPage, updatesPage, privacyPage);
