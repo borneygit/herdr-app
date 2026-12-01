@@ -1,6 +1,7 @@
 //! Platform-independent browser lifecycle; native hosts only report events.
 
 mod args;
+mod geometry;
 mod host;
 mod manager;
 mod unsupported;

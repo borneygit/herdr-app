@@ -59,7 +59,6 @@ pub(crate) struct BrowserInsets {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)] // The layout reconciler will supply overlay/window visibility.
 pub(crate) enum HiddenReason {
     Overlay,
     SlotHidden,
@@ -115,7 +114,6 @@ pub(crate) trait BrowserHost {
     fn forward(&mut self, id: &str) -> Result<(), String>;
     fn reload(&mut self, id: &str) -> Result<(), String>;
     fn stop(&mut self, id: &str) -> Result<(), String>;
-    #[allow(dead_code)] // Frame reconciliation belongs to the next ticket.
     fn sync_frame(&mut self, id: &str, rect: BrowserRect, visible: bool) -> Result<(), String>;
     fn focus(&mut self, id: &str) -> Result<(), String>;
     #[allow(dead_code)] // Native hosts may not need a blur operation until focus routing uses it.
