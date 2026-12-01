@@ -3,13 +3,14 @@
 use super::AppWindow;
 use crate::{
     browser::{
+        BrowserEvent, BrowserManager, BrowserPageState, BrowserRect,
         fake::{Call, FakeBrowserHost},
-        BrowserEvent, BrowserManager, BrowserPageState,
     },
     mods,
 };
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::{cell::Cell, rc::Rc};
 
 #[::core::prelude::v1::test]
 fn browser_commands_and_events_in_isolation() {
@@ -39,11 +40,8 @@ fn open_window(cx: &mut TestAppContext) -> (Entity<AppWindow>, &mut VisualTestCo
     let home = mods::app_dir();
     mods::write_workspace().unwrap();
     std::fs::create_dir_all(home.join("layouts")).unwrap();
-    std::fs::write(
-        home.join("layouts/test.json"),
-        r#"{"id":"test","type":"row","children":[]}"#,
-    )
-    .unwrap();
+    std::fs::write(home.join("layouts/test.json"), layout("slot").to_string()).unwrap();
+    write_mods();
     let saved = br#"{ "layout":"test", "frame.welcomed":"test", "sentinel":true,
         "browser.capabilities":{"supported":true}, "browser.state.docs":{"url":"file:///old"} }"#
         .to_vec();
@@ -54,6 +52,41 @@ fn open_window(cx: &mut TestAppContext) -> (Entity<AppWindow>, &mut VisualTestCo
         AppWindow::with_file_events(crate::hc::offline(), requests, None, window, cx)
     });
     (view, cx, saved)
+}
+
+fn layout(name: &str) -> Value {
+    json!({"id":"test", "type":"row", "padding":10, "titlebar":"none", "toast":"slot",
+    "children":[
+        {"id":"main", "type":"block", "size":{"px":120}, "content":{"mod":name}},
+        {"id":"other", "type":"block", "size":{"px":80}, "content":{"mod":"slot"}},
+        {"id":"hidden", "type":"block", "hidden":true, "content":{"mod":name}},
+        {"id":"context", "type":"block", "content":{"tab":"active"}}
+    ]})
+}
+
+fn write_mods() {
+    let main = r#"
+        import { View, div } from "gpui-kit";
+        import { props } from "herdr";
+        export default class Probe extends View {
+            init(_, cx) {
+                localStorage.setItem("props", JSON.stringify(props()));
+                cx.spawn(async () => { await localStorage.flush(); });
+            }
+            render() { return div().size_full(); }
+        }
+    "#;
+    for name in ["slot", "replacement", "probe"] {
+        let folder = mods::app_dir().join("mods").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mod.json"), r#"{"place":"none"}"#).unwrap();
+        std::fs::write(folder.join("main.js"), main).unwrap();
+    }
+    std::fs::write(
+        mods::app_dir().join("layouts/second.json"),
+        layout("replacement").to_string(),
+    )
+    .unwrap();
 }
 
 impl AppWindow {
@@ -73,6 +106,9 @@ impl AppWindow {
 
 fn run(view: &Entity<AppWindow>, cx: &mut VisualTestContext, name: &str, args: Value) -> Value {
     view.update_in(cx, |this, window, cx| {
+        if this.model.active_space().is_some() {
+            this.documents.entry(String::new()).or_default().available = true;
+        }
         this.run_as(name, args, false, window, cx)
     })
 }
@@ -106,18 +142,7 @@ fn assert_unsupported(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
 }
 
 fn assert_commands(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &FakeBrowserHost) {
-    assert_eq!(
-        run(view, cx, "browser.attach", json!({"id": "bad.id", "slot": "main"})),
-        json!({"error": "id must match [A-Za-z0-9_-]{1,64}"})
-    );
-    assert_eq!(
-        run(view, cx, "browser.attach", json!({"id": "docs"})),
-        json!({"error": "browser.attach needs slot"})
-    );
-    assert_eq!(
-        run(view, cx, "browser.navigate", json!({"id": "unknown", "url": "about:blank"})),
-        json!({"error": "unknown browser id \"unknown\""})
-    );
+    assert_invalid_commands(view, cx);
     assert_ok(
         view,
         cx,
@@ -141,7 +166,42 @@ fn assert_commands(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &
     for name in ["back", "forward", "reload", "stop", "focus"] {
         assert_ok(view, cx, &format!("browser.{name}"), json!({"id": "docs"}));
     }
-    let calls = host.calls.borrow();
+    assert_command_calls(host);
+}
+
+fn assert_invalid_commands(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
+    assert_eq!(
+        run(
+            view,
+            cx,
+            "browser.attach",
+            json!({"id": "bad.id", "slot": "main"})
+        ),
+        json!({"error": "id must match [A-Za-z0-9_-]{1,64}"})
+    );
+    assert_eq!(
+        run(view, cx, "browser.attach", json!({"id": "docs"})),
+        json!({"error": "browser.attach needs slot"})
+    );
+    assert_eq!(
+        run(
+            view,
+            cx,
+            "browser.navigate",
+            json!({"id": "unknown", "url": "about:blank"})
+        ),
+        json!({"error": "unknown browser id \"unknown\""})
+    );
+}
+
+fn assert_command_calls(host: &FakeBrowserHost) {
+    let calls: Vec<_> = host
+        .calls
+        .borrow()
+        .iter()
+        .filter(|call| !matches!(call, Call::SyncFrame(..)))
+        .cloned()
+        .collect();
     assert_eq!(calls.len(), 11);
     assert_eq!(
         calls[0],
@@ -183,6 +243,7 @@ fn event(generation: u64, title: &str) -> BrowserEvent {
 }
 
 fn assert_events(cx: &mut VisualTestContext, host: &FakeBrowserHost) {
+    draw(cx);
     host.emit(event(1, "first"));
     host.emit(event(1, "final"));
     assert_eq!(mods::shared("browser.state.docs").unwrap()["title"], "");
@@ -192,7 +253,7 @@ fn assert_events(cx: &mut VisualTestContext, host: &FakeBrowserHost) {
         Some(json!({
             "id":"docs", "slot":"main", "url":"file:///tmp/doc.html", "title":"final",
             "loading":true, "canGoBack":true, "canGoForward":true,
-            "error":"navigation failed", "visible":false, "hiddenReason":"slot-hidden"
+            "error":"navigation failed", "visible":true, "hiddenReason":null
         }))
     );
     let mut recovered = event(1, "loaded");
@@ -229,6 +290,476 @@ fn assert_reuse(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &Fak
     );
 }
 
+fn assert_frame_lifecycle(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    host: &FakeBrowserHost,
+) {
+    cx.simulate_resize(gpui::size(gpui::px(800.), gpui::px(600.)));
+    draw(cx);
+    host.calls.borrow_mut().clear();
+    attach(
+        view,
+        cx,
+        json!({"id":"docs", "slot":"main",
+        "insets":{"top":3, "left":4, "right":5, "bottom":6}}),
+    );
+    let rect = BrowserRect {
+        x: 14.,
+        y: 13.,
+        width: 111.,
+        height: 571.,
+    };
+    assert_frame(host, "docs", rect, true);
+    assert_visible("docs", None);
+    attach(
+        view,
+        cx,
+        json!({"id":"docs", "slot":"main", "insets":{"left":120}}),
+    );
+    assert_frame(host, "docs", rect, false);
+    assert_visible("docs", Some("slot-hidden"));
+    attach(view, cx, json!({"id":"docs", "slot":"main", "insets":{}}));
+    assert_frame(
+        host,
+        "docs",
+        BrowserRect {
+            x: 10.,
+            y: 10.,
+            width: 120.,
+            height: 580.,
+        },
+        true,
+    );
+    assert_visible("docs", None);
+    assert_no_lifecycle(host);
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+}
+
+fn attach(view: &Entity<AppWindow>, cx: &mut VisualTestContext, args: Value) {
+    let notified = Rc::new(Cell::new(false));
+    let notification = notified.clone();
+    let _subscription = cx
+        .cx
+        .update(|cx| cx.observe(view, move |_, _| notification.set(true)));
+    assert_ok(view, cx, "browser.attach", args);
+    cx.run_until_parked();
+    assert!(notified.get(), "attach must notify");
+    draw(cx);
+}
+
+fn assert_visible(id: &str, reason: Option<&str>) {
+    let state = mods::shared(&format!("browser.state.{id}")).unwrap();
+    assert_eq!(state["visible"], reason.is_none(), "{state}");
+    assert_eq!(state["hiddenReason"], json!(reason), "{state}");
+}
+
+fn assert_frame(host: &FakeBrowserHost, id: &str, rect: BrowserRect, visible: bool) {
+    let calls = host.calls.borrow();
+    assert!(!calls.is_empty());
+    assert_eq!(
+        calls
+            .iter()
+            .rev()
+            .find(|call| { matches!(call, Call::SyncFrame(name, _, _) if name == id) }),
+        Some(&Call::SyncFrame(id.into(), rect, visible)),
+        "{calls:?}"
+    );
+}
+
+fn assert_no_lifecycle(host: &FakeBrowserHost) {
+    assert!(
+        !host
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| matches!(call, Call::Create { .. } | Call::Destroy(_)))
+    );
+}
+
+fn seed_tabs(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
+    view.update_in(cx, |this, window, cx| {
+        let pane = super::Node::block(
+            "seed",
+            super::Content::Mod {
+                name: "slot".into(),
+                props: Value::Null,
+            },
+        );
+        this.model.add_space(
+            "space",
+            "test",
+            "/",
+            super::Tab::with_pane("seed-tab", "", pane),
+        );
+        this.documents.entry(String::new()).or_default().available = true;
+        this.sync(window, cx);
+    });
+    draw(cx);
+}
+
+fn assert_overlays(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &FakeBrowserHost) {
+    host.calls.borrow_mut().clear();
+    overlay(view, cx, Some("dialog"));
+    assert_visible("docs", Some("overlay"));
+    let rect = BrowserRect {
+        x: 10.,
+        y: 10.,
+        width: 120.,
+        height: 580.,
+    };
+    assert_frame(host, "docs", rect, false);
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    draw(cx);
+    assert_visible("docs", Some("window-hidden"));
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    draw(cx);
+    assert_visible("docs", Some("overlay"));
+    overlay(view, cx, None);
+    assert_visible("docs", None);
+    assert_frame(host, "docs", rect, true);
+    assert_no_lifecycle(host);
+    host.calls.borrow_mut().clear();
+    overlay(view, cx, Some("toast"));
+    assert_visible("docs", None);
+    assert!(
+        !host
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| matches!(call, Call::SyncFrame(_, _, false)))
+    );
+    overlay(view, cx, None);
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    draw(cx);
+    assert_visible("docs", Some("window-hidden"));
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    draw(cx);
+    assert_visible("docs", None);
+    assert_frame(host, "docs", rect, true);
+    assert_no_lifecycle(host);
+}
+
+fn overlay(view: &Entity<AppWindow>, cx: &mut VisualTestContext, kind: Option<&str>) {
+    let request = match kind {
+        Some(kind) => mods::Request::OpenOverlay {
+            id: "probe-overlay".into(),
+            spec: json!({"kind":kind, "mod":"slot", "width":100, "height":50}),
+        },
+        None => mods::Request::CloseOverlay {
+            id: "probe-overlay".into(),
+        },
+    };
+    view.update_in(cx, |this, window, cx| this.handle(request, window, cx));
+    draw(cx);
+    assert_eq!(
+        view.read_with(cx, |this, _| this.overlays.len()),
+        usize::from(kind.is_some())
+    );
+}
+
+fn assert_rebinding(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &FakeBrowserHost) {
+    assert!(view.read_with(cx, |this, _| this.copies["other"].root.is_some()));
+    host.calls.borrow_mut().clear();
+    attach(view, cx, json!({"id":"docs", "slot":"other"}));
+    let other = BrowserRect {
+        x: 130.,
+        y: 10.,
+        width: 80.,
+        height: 580.,
+    };
+    assert_frame(host, "docs", other, true);
+    assert_ok(view, cx, "layout.hide", json!({"id":"main"}));
+    draw(cx);
+    let shifted = BrowserRect { x: 10., ..other };
+    assert_frame(host, "docs", shifted, true);
+    assert_visible("docs", None);
+    assert_eq!(mods::shared("browser.state.docs").unwrap()["slot"], "other");
+    attach(view, cx, json!({"id":"docs", "slot":"hidden"}));
+    assert_frame(host, "docs", shifted, false);
+    assert_visible("docs", Some("slot-hidden"));
+    assert_no_lifecycle(host);
+    host.emit(event(2, "same generation"));
+    cx.run_until_parked();
+    assert_eq!(
+        mods::shared("browser.state.docs").unwrap()["title"],
+        "same generation"
+    );
+    assert_ok(view, cx, "layout.show", json!({"id":"main"}));
+    attach(view, cx, json!({"id":"docs", "slot":"main"}));
+    assert_visible("docs", None);
+}
+
+fn new_pane(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    name: &str,
+    args: Value,
+) -> Value {
+    let reply = run(view, cx, name, args);
+    assert!(reply.get("error").is_none(), "{name}: {reply}");
+    assert!(
+        reply["pane"].as_str().is_some_and(|pane| !pane.is_empty()),
+        "{reply}"
+    );
+    draw(cx);
+    reply
+}
+
+fn latest_rect(host: &FakeBrowserHost, id: &str) -> BrowserRect {
+    host.calls
+        .borrow()
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            Call::SyncFrame(name, rect, true) if name == id => Some(*rect),
+            _ => None,
+        })
+        .expect("a visible frame must have reached the host")
+}
+
+fn assert_tabs(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &FakeBrowserHost) {
+    seed_tabs(view, cx);
+    let reply = new_pane(view, cx, "tab.new", json!({"mod":"slot"}));
+    attach(view, cx, json!({"id":"pane", "slot":reply["pane"]}));
+    let rect = latest_rect(host, "pane");
+    assert!(rect.width > 0. && rect.height > 0.);
+    assert_ne!(rect, latest_rect(host, "docs"));
+    assert_visible("pane", None);
+    assert_visible("docs", None);
+    host.calls.borrow_mut().clear();
+    assert_ok(view, cx, "tab.select", json!({"id":"seed-tab"}));
+    draw(cx);
+    assert_visible("pane", Some("slot-hidden"));
+    assert_frame(host, "pane", rect, false);
+    assert_visible("docs", None);
+    assert!(
+        !host
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| { matches!(call, Call::SyncFrame(id, _, _) if id == "docs") })
+    );
+    assert_ok(view, cx, "tab.select", json!({"id":reply["tab"]}));
+    draw(cx);
+    assert_visible("pane", None);
+    assert_frame(host, "pane", rect, true);
+    assert_no_lifecycle(host);
+    assert_pane_close(view, cx, host, &reply["pane"]);
+    host.calls.borrow_mut().clear();
+    assert_ok(
+        view,
+        cx,
+        "tab.close",
+        json!({"id":reply["tab"], "confirmed":true}),
+    );
+    draw(cx);
+    assert_destroyed(host, "pane");
+    assert_visible("docs", None);
+}
+
+fn assert_destroyed(host: &FakeBrowserHost, id: &str) {
+    assert!(host.calls.borrow().contains(&Call::Destroy(id.into())));
+    assert_eq!(mods::shared(&format!("browser.state.{id}")), None);
+}
+
+fn assert_pane_close(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    host: &FakeBrowserHost,
+    pane: &Value,
+) {
+    let split = new_pane(
+        view,
+        cx,
+        "pane.split",
+        json!({"pane":pane, "direction":"right", "mod":"slot"}),
+    );
+    attach(view, cx, json!({"id":"split", "slot":split["pane"]}));
+    assert_visible("split", None);
+    assert_visible("pane", None);
+    host.calls.borrow_mut().clear();
+    assert_ok(view, cx, "pane.close", json!({"pane":split["pane"]}));
+    draw(cx);
+    assert_destroyed(host, "split");
+    assert_visible("pane", None);
+    assert_visible("docs", None);
+    assert!(!host.calls.borrow().contains(&Call::Destroy("pane".into())));
+}
+
+fn assert_layout_lifecycle(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    host: &FakeBrowserHost,
+) {
+    attach(view, cx, json!({"id":"hidden", "slot":"hidden"}));
+    attach(view, cx, json!({"id":"survivor", "slot":"seed"}));
+    assert_visible("survivor", None);
+    assert_visible("hidden", Some("slot-hidden"));
+    assert!(view.read_with(cx, |this, _| {
+        this.owned_mods().contains_key("hidden") && !this.copies.contains_key("hidden")
+    }));
+    host.calls.borrow_mut().clear();
+    assert_ok(view, cx, "layout.switch", json!({"name":"second"}));
+    draw(cx);
+    assert_destroyed(host, "docs");
+    assert_destroyed(host, "hidden");
+    assert_visible("survivor", None);
+    assert_eq!(
+        view.read_with(cx, |this, _| this.copies["main"].inst.name.clone()),
+        "replacement"
+    );
+    assert_same_slot_replacement(view, cx, host);
+    attach(view, cx, json!({"id":"removed", "slot":"main"}));
+    let mut without_main = layout("slot");
+    without_main["children"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|node| node["id"] != "main");
+    std::fs::write(
+        mods::app_dir().join("layouts/third.json"),
+        without_main.to_string(),
+    )
+    .unwrap();
+    host.calls.borrow_mut().clear();
+    assert_ok(view, cx, "layout.switch", json!({"name":"third"}));
+    draw(cx);
+    assert_destroyed(host, "removed");
+    assert_visible("survivor", None);
+    assert_ok(view, cx, "browser.destroy", json!({"id":"survivor"}));
+}
+
+fn assert_same_slot_replacement(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    host: &FakeBrowserHost,
+) {
+    attach(view, cx, json!({"id":"replaced", "slot":"main"}));
+    assert_visible("replaced", None);
+    host.calls.borrow_mut().clear();
+    assert_ok(view, cx, "layout.set", json!({"layout":layout("slot")}));
+    draw(cx);
+    assert_destroyed(host, "replaced");
+    assert_visible("survivor", None);
+}
+
+fn storage_paths() -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(mods::app_dir().join("data/probe"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn stored_props(path: &std::path::Path) -> Value {
+    let store: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    serde_json::from_str(store["props"].as_str().unwrap()).unwrap()
+}
+
+fn reference_store(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    authored: &Value,
+) -> std::path::PathBuf {
+    let mut reference = layout("slot");
+    reference["children"].as_array_mut().unwrap().push(json!({
+        "id":"authored", "type":"block", "content":{"mod":"probe", "props":authored}
+    }));
+    assert_ok(view, cx, "layout.set", json!({"layout":reference}));
+    draw(cx);
+    let path = storage_paths()
+        .into_iter()
+        .find(|path| stored_props(path) == *authored)
+        .expect("the standalone mod must persist authored props through JS localStorage");
+    if authored.is_null() {
+        assert_eq!(path.file_name().unwrap(), "store.json");
+    }
+    path
+}
+
+fn assert_pane_props(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
+    let cases = [
+        (None, json!({"pane":"$pane"})),
+        (Some(Value::Null), json!({"pane":"$pane"})),
+        (
+            Some(json!({"mode":"test"})),
+            json!({"mode":"test", "pane":"$pane"}),
+        ),
+        (Some(json!({"pane":"explicit"})), json!({"pane":"explicit"})),
+        (Some(json!(["array"])), json!(["array"])),
+        (Some(json!(42)), json!(42)),
+    ];
+    for command in ["tab.new", "pane.split"] {
+        for (props, expected) in &cases {
+            assert_pane_props_case(view, cx, command, props.as_ref(), expected.clone());
+        }
+    }
+}
+
+fn assert_pane_props_case(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    command: &str,
+    props: Option<&Value>,
+    mut expected: Value,
+) {
+    let authored = props.cloned().unwrap_or(Value::Null);
+    let storage = reference_store(view, cx, &authored);
+    let paths = storage_paths();
+    let mut args = json!({"mod":"probe"});
+    if command == "pane.split" {
+        args["pane"] = json!("seed");
+        args["direction"] = json!("right");
+    }
+    if let Some(props) = props {
+        args["props"] = props.clone();
+    }
+    let reply = new_pane(view, cx, command, args);
+    let pane = reply["pane"].as_str().unwrap();
+    if expected["pane"] == "$pane" {
+        expected["pane"] = json!(pane);
+    }
+    let persisted = model_props(view, cx, pane);
+    assert_eq!(
+        persisted, authored,
+        "{command} must retain authored props in the model"
+    );
+    assert_eq!(
+        storage_paths(),
+        paths,
+        "{command} must reuse authored storage identity"
+    );
+    assert_eq!(
+        stored_props(&storage),
+        expected,
+        "{command} JS herdr.props()"
+    );
+    let (close, args) = if command == "tab.new" {
+        ("tab.close", json!({"id":reply["tab"], "confirmed":true}))
+    } else {
+        ("pane.close", json!({"pane":pane}))
+    };
+    assert_ok(view, cx, close, args);
+    assert_ok(view, cx, "layout.set", json!({"layout":layout("slot")}));
+    draw(cx);
+}
+
+fn model_props(view: &Entity<AppWindow>, cx: &mut VisualTestContext, pane: &str) -> Value {
+    view.read_with(cx, |this, _| {
+        let node = this.model.tab_of(pane).unwrap().root.find(pane).unwrap();
+        match node.content() {
+            Some(super::Content::Mod { props, .. }) => props.clone(),
+            _ => panic!("command must create a mod pane"),
+        }
+    })
+}
+
 #[gpui::test]
 fn browser_window(cx: &mut TestAppContext) {
     if std::env::var("HERDR_TEST_BROWSER").as_deref() != Ok("1") {
@@ -240,21 +771,51 @@ fn browser_window(cx: &mut TestAppContext) {
     assert_commands(&view, cx, &host);
     assert_events(cx, &host);
     assert_reuse(&view, cx, &host);
+    mods::finish_shared();
+    assert_eq!(
+        std::fs::read(mods::app_dir().join("shared.json")).unwrap(),
+        saved
+    );
+    assert_frame_lifecycle(&view, cx, &host);
+    assert_overlays(&view, cx, &host);
+    assert_rebinding(&view, cx, &host);
+    assert_tabs(&view, cx, &host);
+    assert_layout_lifecycle(&view, cx, &host);
+    assert_pane_props(&view, cx);
+    attach(&view, cx, json!({"id":"docs", "slot":"other"}));
+    host.calls.borrow_mut().clear();
     view.update_in(cx, |_, window, _| {
         window.remove_window();
     });
     drop(view);
     cx.cx.update(|_| {});
     cx.run_until_parked();
-    assert!(host
-        .calls
-        .borrow()
-        .iter()
-        .any(|call| call == &Call::Destroy("docs".into())));
-    assert_eq!(mods::shared("browser.state.docs"), None);
-    mods::finish_shared();
-    assert_eq!(
-        std::fs::read(mods::app_dir().join("shared.json")).unwrap(),
-        saved
+    assert!(
+        host.calls
+            .borrow()
+            .iter()
+            .any(|call| call == &Call::Destroy("docs".into()))
     );
+    assert_eq!(mods::shared("browser.state.docs"), None);
+    assert_ephemeral_not_saved(&saved);
+}
+
+fn assert_ephemeral_not_saved(saved: &[u8]) {
+    mods::set_shared("sentinel".into(), json!("round3"));
+    mods::finish_shared();
+    let persisted: Value =
+        serde_json::from_slice(&std::fs::read(mods::app_dir().join("shared.json")).unwrap())
+            .unwrap();
+    let saved: Value = serde_json::from_slice(saved).unwrap();
+    let browser_keys = |value: &Value| -> serde_json::Map<String, Value> {
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.starts_with("browser."))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    assert_eq!(persisted["sentinel"], "round3");
+    assert_eq!(browser_keys(&persisted), browser_keys(&saved));
 }

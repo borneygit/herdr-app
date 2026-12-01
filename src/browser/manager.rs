@@ -1,16 +1,22 @@
 //! Owns instances and rejects callbacks from destroyed or replaced generations.
 
-use super::{args, state_key, BrowserEvent, BrowserHost, BrowserInsets, BrowserInstanceState, HiddenReason, BrowserPageState};
+use super::geometry::{content_rect, hidden_reason};
+use super::{
+    BrowserEvent, BrowserHost, BrowserInsets, BrowserInstanceState, BrowserPageState, BrowserRect,
+    HiddenReason, args, state_key,
+};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 type Updates = Vec<(String, Option<Value>)>;
 
 struct Instance {
     generation: u64,
     state: BrowserInstanceState,
-    #[allow(dead_code)] // Retained for the upcoming frame reconciler.
     insets: BrowserInsets,
+    sent_frame: Option<(BrowserRect, bool)>,
+    last_sync_error: Option<String>,
+    pending_destroy: bool,
 }
 
 pub(crate) struct BrowserManager {
@@ -30,6 +36,12 @@ impl BrowserManager {
 
     pub fn capabilities(&self) -> Value {
         self.host.capabilities().value()
+    }
+
+    pub fn has_slot(&self, slot: &str) -> bool {
+        self.instances
+            .values()
+            .any(|instance| !instance.pending_destroy && instance.state.slot == slot)
     }
 
     fn require_supported(&self) -> Result<(), String> {
@@ -87,18 +99,7 @@ impl BrowserManager {
         let insets = args::insets(arguments)?;
         self.require_supported()?;
         if self.instances.contains_key(id) {
-            if arguments.get("url").is_some() {
-                self.host.navigate(id, url)?;
-            }
-            let instance = self.instances.get_mut(id).expect("instance checked above");
-            instance.insets = insets;
-            if instance.state.slot == slot {
-                return Ok(Vec::new());
-            }
-            instance.state.slot = slot.into();
-            instance.state.visible = false;
-            instance.state.hidden_reason = Some(HiddenReason::SlotHidden);
-            return Ok(vec![(state_key(id), Some(instance.state.value()))]);
+            return self.rebind(id, &slot, url, insets, arguments.get("url").is_some());
         }
         self.generation = self
             .generation
@@ -122,9 +123,128 @@ impl BrowserManager {
                 generation: self.generation,
                 state,
                 insets,
+                sent_frame: None,
+                last_sync_error: None,
+                pending_destroy: false,
             },
         );
         Ok(updates)
+    }
+
+    fn rebind(
+        &mut self,
+        id: &str,
+        slot: &str,
+        url: &str,
+        insets: BrowserInsets,
+        navigate: bool,
+    ) -> Result<Updates, String> {
+        if navigate {
+            self.host.navigate(id, url)?;
+        }
+        let instance = self.instances.get_mut(id).expect("instance checked above");
+        instance.insets = insets;
+        instance.last_sync_error = None;
+        instance.pending_destroy = false;
+        if instance.state.slot == slot {
+            return Ok(Vec::new());
+        }
+        instance.state.slot = slot.into();
+        instance.state.visible = false;
+        instance.state.hidden_reason = Some(HiddenReason::SlotHidden);
+        Ok(vec![(state_key(id), Some(instance.state.value()))])
+    }
+
+    /// Reconciles measured slot bounds and visibility at the end of a frame.
+    pub fn reconcile_frame(
+        &mut self,
+        bounds: &BTreeMap<String, BrowserRect>,
+        window_visible: bool,
+        overlay_visible: bool,
+    ) -> (Updates, Vec<String>) {
+        let mut updates = Vec::new();
+        let mut errors = Vec::new();
+        for (id, instance) in &mut self.instances {
+            let measured = (!instance.pending_destroy)
+                .then(|| bounds.get(&instance.state.slot).copied())
+                .flatten();
+            let rect = measured.and_then(|rect| content_rect(rect, instance.insets));
+            let reason = hidden_reason(
+                window_visible,
+                overlay_visible,
+                measured.is_some(),
+                rect.is_some(),
+            );
+            let visible = reason.is_none();
+            let frame = rect
+                .map(|rect| (rect, visible))
+                .or_else(|| instance.sent_frame.map(|(rect, _)| (rect, false)));
+            let accepted = instance.sync_frame(&mut *self.host, id, frame, &mut errors);
+            if accepted
+                && (instance.state.visible != visible || instance.state.hidden_reason != reason)
+            {
+                instance.state.visible = visible;
+                instance.state.hidden_reason = reason;
+                updates.push((state_key(id), Some(instance.state.value())));
+            }
+        }
+        (updates, errors)
+    }
+
+    /// Destroys instances whose slots are no longer owned by the layout.
+    pub fn reconcile_owned(&mut self, owned: &HashSet<String>) -> (Updates, Vec<String>) {
+        self.reconcile_owned_with_replacements(owned, &HashSet::new())
+    }
+
+    /// Reconciles ownership and slots whose loaded mod identity changed in one pass.
+    pub fn reconcile_owned_with_replacements(
+        &mut self,
+        owned: &HashSet<String>,
+        replaced: &HashSet<String>,
+    ) -> (Updates, Vec<String>) {
+        let gone: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|(_, instance)| {
+                instance.pending_destroy
+                    || !owned.contains(&instance.state.slot)
+                    || replaced.contains(&instance.state.slot)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.destroy_ids(gone)
+    }
+
+    /// Destroys instances occupying slots whose mod identity was replaced.
+    pub fn destroy_slots(&mut self, slots: &HashSet<String>) -> (Updates, Vec<String>) {
+        let ids: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|(_, instance)| slots.contains(&instance.state.slot))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.destroy_ids(ids)
+    }
+
+    fn destroy_ids(&mut self, ids: impl IntoIterator<Item = String>) -> (Updates, Vec<String>) {
+        let mut updates = Vec::new();
+        let mut errors = Vec::new();
+        for id in ids {
+            let result = self.host.destroy(&id);
+            match result {
+                Ok(()) => {
+                    self.instances.remove(&id);
+                    updates.push((state_key(&id), None));
+                }
+                Err(error) => {
+                    if let Some(instance) = self.instances.get_mut(&id) {
+                        instance.pending_destroy = true;
+                    }
+                    errors.push(format!("browser {id:?}: {error}"));
+                }
+            }
+        }
+        (updates, errors)
     }
 
     /// Coalesces a received batch to each instance's final changed snapshot.
@@ -163,6 +283,38 @@ impl BrowserManager {
             updates.push((state_key(&id), None));
         }
         (updates, errors)
+    }
+}
+
+impl Instance {
+    fn sync_frame(
+        &mut self,
+        host: &mut dyn BrowserHost,
+        id: &str,
+        frame: Option<(BrowserRect, bool)>,
+        errors: &mut Vec<String>,
+    ) -> bool {
+        let Some((rect, visible)) = frame else {
+            return true;
+        };
+        if self.sent_frame == Some((rect, visible)) {
+            self.last_sync_error = None;
+            return true;
+        }
+        match host.sync_frame(id, rect, visible) {
+            Ok(()) => {
+                self.sent_frame = Some((rect, visible));
+                self.last_sync_error = None;
+                true
+            }
+            Err(error) => {
+                if self.last_sync_error.as_deref() != Some(error.as_str()) {
+                    errors.push(format!("browser {id:?}: {error}"));
+                    self.last_sync_error = Some(error);
+                }
+                false
+            }
+        }
     }
 }
 
