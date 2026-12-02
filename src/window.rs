@@ -502,6 +502,8 @@ pub struct AppWindow {
     seen: BTreeSet<String>,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     browser_bounds: Rc<RefCell<BTreeMap<String, crate::browser::BrowserRect>>>,
+    browser_views: HashMap<String, browser::BrowserView>,
+    failed_browser_views: HashMap<String, u64>,
     hidden_fit: pane_size::HiddenFit,
     drag: Option<Drag>,
     written_layout: String,
@@ -603,7 +605,7 @@ impl AppWindow {
         }
         mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let (browser, browser_events) = browser::platform_manager();
+        let (browser, browser_events) = browser::platform_manager(window);
         let mut w = AppWindow {
             core,
             browser,
@@ -643,6 +645,8 @@ impl AppWindow {
             seen,
             bounds: Default::default(),
             browser_bounds: Default::default(),
+            browser_views: HashMap::new(),
+            failed_browser_views: HashMap::new(),
             hidden_fit: Default::default(),
             drag: None,
             written_layout: String::new(),
@@ -3440,7 +3444,7 @@ impl AppWindow {
         { return json!({"error":error}); }
         self.reply = None;
         if name.starts_with("browser.") {
-            return self.run_browser(name, &args, cx);
+            return self.run_browser(window, name, &args, cx);
         }
         self.dispatch(name, &args, person, window, cx);
         self.flush_documents(false, window, cx);
@@ -5355,7 +5359,16 @@ impl AppWindow {
         let pane_id = slot.strip_suffix(VIEW).unwrap_or(slot);
         let in_pane = self.model.tab_of(pane_id).is_some();
         let measure = self.browser.has_slot(slot)
-            .then(|| Self::browser_measure_canvas(slot, self.browser_bounds.clone()));
+            .then(|| Self::browser_measure_canvas(
+                slot,
+                self.browser_bounds.clone(),
+            ));
+        let mut native_views = self.browser_native_children(slot);
+        let mut append_native = |container: Div| {
+            container
+                .relative()
+                .children(std::mem::take(&mut native_views))
+        };
         match self.copies.get(slot) {
             Some(Copy { root: Some(root), inst, .. }) => div()
                 .size_full()
@@ -5394,7 +5407,7 @@ impl AppWindow {
                     } else {
                         container.child(root.clone())
                     };
-                    container.when_some(measure, |container, measure| container.child(measure))
+                    append_native(container.when_some(measure, |container, measure| container.child(measure)))
                 })
                 .into_any_element(),
             Some(Copy { error, inst, .. }) => div()
@@ -5412,10 +5425,10 @@ impl AppWindow {
                             inst.name, error.as_deref().unwrap_or("?"),
                         )),
                 )
-                .when_some(measure, |d, measure| d.child(measure))
+                .map(|d| append_native(d.when_some(measure, |d, measure| d.child(measure))))
                 .into_any_element(),
-            None => div().size_full()
-                .when_some(measure, |container, measure| container.child(measure))
+            None => append_native(div().size_full()
+                .when_some(measure, |container, measure| container.child(measure)))
                 .into_any_element(),
         }
     }
@@ -6463,9 +6476,11 @@ impl Render for AppWindow {
         crate::bench::count(&crate::bench::WINDOW);
         let _timed = crate::bench::timed(&crate::bench::WINDOW_US);
         crate::bench::frame_start();
+        self.sync_browser_views(window, cx);
         self.browser_bounds.borrow_mut().clear();
         crate::terminal::next_frame();
         window.set_rem_size(px(settings::ui_font_size()));
+        self.sync_browser_focus(window, cx);
         // A terminal the person clicked into becomes the focused pane.
         let clicked = self
             .terms

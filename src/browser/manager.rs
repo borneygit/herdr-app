@@ -7,6 +7,7 @@ use super::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::{ffi::c_void, ptr::NonNull};
 
 type Updates = Vec<(String, Option<Value>)>;
 
@@ -44,6 +45,43 @@ impl BrowserManager {
             .any(|instance| !instance.pending_destroy && instance.state.slot == slot)
     }
 
+    pub fn active_instances(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.instances.iter().filter_map(|(id, instance)| {
+            (!instance.pending_destroy).then_some((id.as_str(), instance.generation))
+        })
+    }
+
+    pub fn slot_instances(&self, slot: &str) -> impl Iterator<Item = (&str, u64)> {
+        self.instances.iter().filter_map(move |(id, instance)| {
+            (!instance.pending_destroy && instance.state.slot == slot)
+                .then_some((id.as_str(), instance.generation))
+        })
+    }
+
+    pub fn slot(&self, id: &str) -> Option<&str> {
+        self.instances
+            .get(id)
+            .map(|instance| instance.state.slot.as_str())
+    }
+
+    pub fn insets(&self, id: &str) -> Option<BrowserInsets> {
+        self.instances.get(id).map(|instance| instance.insets)
+    }
+
+    pub fn native_view(&self, id: &str) -> Option<NonNull<c_void>> {
+        self.host.native_view(id)
+    }
+
+    pub fn generation(&self, id: &str) -> Option<u64> {
+        self.instances.get(id).map(|instance| instance.generation)
+    }
+
+    pub fn pending_destroy(&self, id: &str) -> bool {
+        self.instances
+            .get(id)
+            .is_some_and(|instance| instance.pending_destroy)
+    }
+
     fn require_supported(&self) -> Result<(), String> {
         let capabilities = self.host.capabilities();
         if capabilities.supported {
@@ -61,24 +99,35 @@ impl BrowserManager {
         if name == "browser.attach" {
             return self.attach(id, arguments);
         }
+        self.require_supported()?;
         let url = if name == "browser.navigate" {
             Some(args::url(arguments)?)
         } else {
             None
         };
-        self.require_supported()?;
         if !self.instances.contains_key(id) {
             return Err(format!("unknown browser id {id:?}"));
         }
         match name {
-            "browser.navigate" => self
-                .host
-                .navigate(id, url.expect("navigate validated its URL"))?,
+            "browser.navigate" => {
+                let url = url.expect("navigate validated its URL");
+                super::policy::validate_command_url(url)?;
+                self.host.navigate(id, url)?;
+            }
             "browser.back" => self.host.back(id)?,
             "browser.forward" => self.host.forward(id)?,
             "browser.reload" => self.host.reload(id)?,
             "browser.stop" => self.host.stop(id)?,
-            "browser.focus" => self.host.focus(id)?,
+            "browser.focus" => {
+                let instance = self.instances.get(id).expect("instance checked above");
+                if instance.pending_destroy {
+                    return Err(format!("browser {id:?} is pending destruction"));
+                }
+                if !instance.state.visible {
+                    return Err(format!("browser {id:?} is not visible"));
+                }
+                self.host.focus(id)?;
+            }
             "browser.destroy" => {
                 self.host.destroy(id)?;
                 self.instances.remove(id);
@@ -91,15 +140,16 @@ impl BrowserManager {
 
     fn attach(&mut self, id: &str, arguments: &Value) -> Result<Updates, String> {
         let slot = args::slot(arguments)?;
+        self.require_supported()?;
         let url = if arguments.get("url").is_some() {
             args::url(arguments)?
         } else {
             "about:blank"
         };
         let insets = args::insets(arguments)?;
-        self.require_supported()?;
+        super::policy::validate_command_url(url)?;
         if self.instances.contains_key(id) {
-            return self.rebind(id, &slot, url, insets, arguments.get("url").is_some());
+            return self.rebind(id, slot, url, insets, arguments.get("url").is_some());
         }
         self.generation = self
             .generation
@@ -192,6 +242,7 @@ impl BrowserManager {
     }
 
     /// Destroys instances whose slots are no longer owned by the layout.
+    #[cfg(test)]
     pub fn reconcile_owned(&mut self, owned: &HashSet<String>) -> (Updates, Vec<String>) {
         self.reconcile_owned_with_replacements(owned, &HashSet::new())
     }

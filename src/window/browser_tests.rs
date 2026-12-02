@@ -8,7 +8,10 @@ use crate::{
     },
     mods,
 };
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    Entity, Focusable, KeyBinding, KeyDownEvent, Keystroke, TestAppContext, VisualTestContext,
+};
+use gpui::{div, point, prelude::*, px, size};
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
 
@@ -42,6 +45,7 @@ fn open_window(cx: &mut TestAppContext) -> (Entity<AppWindow>, &mut VisualTestCo
     std::fs::create_dir_all(home.join("layouts")).unwrap();
     std::fs::write(home.join("layouts/test.json"), layout("slot").to_string()).unwrap();
     write_mods();
+    std::fs::write(home.join("browser.html"), "<html><body>test</body></html>").unwrap();
     let saved = br#"{ "layout":"test", "frame.welcomed":"test", "sentinel":true,
         "browser.capabilities":{"supported":true}, "browser.state.docs":{"url":"file:///old"} }"#
         .to_vec();
@@ -98,6 +102,7 @@ impl AppWindow {
         self.close_browsers();
         let (sender, receiver) = async_channel::unbounded::<BrowserEvent>();
         let host = FakeBrowserHost::new(sender);
+        host.enable_native_views();
         self.browser = BrowserManager::new(Box::new(host.clone()));
         self.start_browser_events(receiver, window, cx);
         host
@@ -149,13 +154,11 @@ fn assert_commands(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &
         "browser.attach",
         json!({"id": "docs", "slot": "main", "insets": {"top": 3}}),
     );
-    for url in [
-        "http://example.test",
-        "https://example.test",
-        "file:///tmp/doc.html",
-        "about:blank",
-        "custom+scheme:path",
-    ] {
+    draw(cx);
+    let file_url = url::Url::from_file_path(mods::app_dir().join("browser.html"))
+        .unwrap()
+        .to_string();
+    for url in ["http://example.test", "https://example.test", "about:blank"] {
         assert_ok(
             view,
             cx,
@@ -163,6 +166,24 @@ fn assert_commands(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &
             json!({"id": "docs", "url": url}),
         );
     }
+    assert_eq!(
+        run(
+            view,
+            cx,
+            "browser.navigate",
+            json!({"id": "docs", "url": file_url}),
+        ),
+        json!({"ok": true})
+    );
+    assert_eq!(
+        run(
+            view,
+            cx,
+            "browser.navigate",
+            json!({"id": "docs", "url": "custom+scheme:path"}),
+        ),
+        json!({"error": "browser URL scheme \"custom+scheme\" is not allowed"})
+    );
     for name in ["back", "forward", "reload", "stop", "focus"] {
         assert_ok(view, cx, &format!("browser.{name}"), json!({"id": "docs"}));
     }
@@ -202,7 +223,7 @@ fn assert_command_calls(host: &FakeBrowserHost) {
         .filter(|call| !matches!(call, Call::SyncFrame(..)))
         .cloned()
         .collect();
-    assert_eq!(calls.len(), 11);
+    assert_eq!(calls.len(), 10);
     assert_eq!(
         calls[0],
         Call::Create {
@@ -212,11 +233,7 @@ fn assert_command_calls(host: &FakeBrowserHost) {
         }
     );
     assert_eq!(
-        calls[3],
-        Call::Navigate("docs".into(), "file:///tmp/doc.html".into())
-    );
-    assert_eq!(
-        &calls[6..],
+        &calls[5..],
         &[
             Call::Back("docs".into()),
             Call::Forward("docs".into()),
@@ -268,8 +285,67 @@ fn assert_events(cx: &mut VisualTestContext, host: &FakeBrowserHost) {
     assert_eq!(state["error"], Value::Null);
 }
 
+fn assert_native_view_focus(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
+    let platform_window = cx.platform_test_window();
+    assert_eq!(platform_window.attached_native_view_count(), 1);
+    let native_view_id = platform_window
+        .focused_native_view()
+        .expect("browser.focus must focus the attached native view");
+    view.update_in(cx, |this, window, cx| {
+        assert!(
+            this.browser_views["docs"]
+                .view
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        this.focused_block = Some("mod-focus".into());
+        this.focus.focus(window, cx);
+    });
+    assert_eq!(platform_window.focused_native_view(), None);
+    platform_window.simulate_native_view_focused(native_view_id);
+    view.update_in(cx, |this, window, cx| {
+        assert!(
+            this.browser_views["docs"]
+                .view
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+    draw(cx);
+    assert!(view.read_with(cx, |this, _| this.focused_block.is_none()));
+}
+
+#[cfg(target_os = "macos")]
+fn assert_reserved_native_actions(cx: &mut VisualTestContext) {
+    cx.cx.update(|app| {
+        app.bind_keys([
+            KeyBinding::new("cmd-q", crate::macos::Quit, None),
+            KeyBinding::new("cmd-,", crate::macos::Settings, None),
+        ]);
+    });
+    draw(cx);
+    let platform_window = cx.platform_test_window();
+    let press = |source: &'static str| KeyDownEvent {
+        keystroke: Keystroke::parse(source).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    assert!(platform_window.simulate_key_down_before_native_view(press("cmd-q")));
+    assert!(platform_window.simulate_key_down_before_native_view(press("cmd-,")));
+    assert!(!platform_window.simulate_key_down_before_native_view(press("a")));
+}
+
 fn assert_reuse(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &FakeBrowserHost) {
     assert_ok(view, cx, "browser.destroy", json!({"id":"docs"}));
+    assert_eq!(
+        host.calls
+            .borrow()
+            .iter()
+            .filter(|call| matches!(call, Call::Destroy(id) if id == "docs"))
+            .count(),
+        1
+    );
+    assert_eq!(cx.platform_test_window().attached_native_view_count(), 0);
     host.emit(event(1, "destroyed"));
     cx.run_until_parked();
     assert_eq!(mods::shared("browser.state.docs"), None);
@@ -279,6 +355,7 @@ fn assert_reuse(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &Fak
         "browser.attach",
         json!({"id":"docs", "slot":"main"}),
     );
+    assert_eq!(cx.platform_test_window().attached_native_view_count(), 1);
     host.emit(event(1, "stale"));
     cx.run_until_parked();
     assert_eq!(mods::shared("browser.state.docs").unwrap()["title"], "");
@@ -311,6 +388,18 @@ fn assert_frame_lifecycle(
         height: 571.,
     };
     assert_frame(host, "docs", rect, true);
+    let platform_window = cx.platform_test_window();
+    assert!(
+        platform_window
+            .hit_test_native_view(point(px(15.), px(14.)))
+            .is_some()
+    );
+    for position in [(11., 14.), (15., 11.), (126., 14.), (15., 585.)] {
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(position.0), px(position.1))),
+            None
+        );
+    }
     assert_visible("docs", None);
     attach(
         view,
@@ -333,6 +422,77 @@ fn assert_frame_lifecycle(
     );
     assert_visible("docs", None);
     assert_no_lifecycle(host);
+}
+
+fn assert_same_slot_views(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
+    attach(
+        view,
+        cx,
+        json!({"id":"docs", "slot":"main", "insets":{"right":70}}),
+    );
+    attach(
+        view,
+        cx,
+        json!({"id":"second", "slot":"main", "insets":{"left":70}}),
+    );
+    let platform_window = cx.platform_test_window();
+    assert_eq!(platform_window.attached_native_view_count(), 2);
+    let first = platform_window
+        .hit_test_native_view(point(px(20.), px(50.)))
+        .unwrap();
+    let second = platform_window
+        .hit_test_native_view(point(px(100.), px(50.)))
+        .unwrap();
+    assert_ne!(
+        first, second,
+        "both instances in the same slot must be drawn"
+    );
+    assert_eq!(
+        platform_window.hit_test_native_view(point(px(70.), px(50.))),
+        None
+    );
+    assert_ok(view, cx, "browser.destroy", json!({"id":"second"}));
+    attach(view, cx, json!({"id":"docs", "slot":"main", "insets":{}}));
+    assert_eq!(platform_window.attached_native_view_count(), 1);
+}
+
+fn assert_content_mask(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
+    let bounds = Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
+    for offset in [0., 80.] {
+        bounds.borrow_mut().clear();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .relative()
+                .w(px(40.))
+                .h(px(40.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(offset))
+                        .w(px(40.))
+                        .h(px(40.))
+                        .child(AppWindow::browser_measure_canvas("main", bounds.clone())),
+                )
+        });
+        assert_eq!(bounds.borrow().contains_key("main"), offset == 0.);
+        view.update_in(cx, |this, window, _| {
+            this.browser_bounds
+                .borrow_mut()
+                .clone_from(&bounds.borrow());
+            this.reconcile_browser_frame(window);
+            assert_visible(
+                "docs",
+                if offset == 0. {
+                    None
+                } else {
+                    Some("slot-hidden")
+                },
+            );
+        });
+    }
+    draw(cx);
+    assert_visible("docs", None);
 }
 
 fn draw(cx: &mut VisualTestContext) {
@@ -405,7 +565,16 @@ fn seed_tabs(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
 
 fn assert_overlays(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &FakeBrowserHost) {
     host.calls.borrow_mut().clear();
+    assert_ok(view, cx, "browser.focus", json!({"id":"docs"}));
+    let platform_window = cx.platform_test_window();
+    let position = point(px(50.), px(50.));
+    let native_id = platform_window
+        .hit_test_native_view(position)
+        .expect("visible browser must be hit");
+    assert_eq!(platform_window.focused_native_view(), Some(native_id));
     overlay(view, cx, Some("dialog"));
+    assert_eq!(platform_window.hit_test_native_view(position), None);
+    assert_eq!(platform_window.focused_native_view(), None);
     assert_visible("docs", Some("overlay"));
     let rect = BrowserRect {
         x: 10.,
@@ -419,13 +588,22 @@ fn assert_overlays(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &
     assert_visible("docs", Some("window-hidden"));
     cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
     draw(cx);
+    assert_eq!(platform_window.hit_test_native_view(position), None);
     assert_visible("docs", Some("overlay"));
     overlay(view, cx, None);
+    assert_eq!(
+        platform_window.hit_test_native_view(position),
+        Some(native_id)
+    );
     assert_visible("docs", None);
     assert_frame(host, "docs", rect, true);
     assert_no_lifecycle(host);
     host.calls.borrow_mut().clear();
     overlay(view, cx, Some("toast"));
+    assert_eq!(
+        platform_window.hit_test_native_view(position),
+        Some(native_id)
+    );
     assert_visible("docs", None);
     assert!(
         !host
@@ -435,6 +613,10 @@ fn assert_overlays(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &
             .any(|call| matches!(call, Call::SyncFrame(_, _, false)))
     );
     overlay(view, cx, None);
+    assert_eq!(
+        platform_window.hit_test_native_view(position),
+        Some(native_id)
+    );
     cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
     draw(cx);
     assert_visible("docs", Some("window-hidden"));
@@ -564,7 +746,10 @@ fn assert_tabs(view: &Entity<AppWindow>, cx: &mut VisualTestContext, host: &Fake
 }
 
 fn assert_destroyed(host: &FakeBrowserHost, id: &str) {
-    assert!(host.calls.borrow().contains(&Call::Destroy(id.into())));
+    assert!(
+        host.calls.borrow().contains(&Call::Destroy(id.into())),
+        "missing destroy for {id}"
+    );
     assert_eq!(mods::shared(&format!("browser.state.{id}")), None);
 }
 
@@ -583,6 +768,32 @@ fn assert_pane_close(
     attach(view, cx, json!({"id":"split", "slot":split["pane"]}));
     assert_visible("split", None);
     assert_visible("pane", None);
+    let target = latest_rect(host, "pane");
+    let platform_window = cx.platform_test_window();
+    let native_id = platform_window
+        .hit_test_native_view(point(
+            px((target.x + target.width / 2.) as f32),
+            px((target.y + target.height / 2.) as f32),
+        ))
+        .expect("pane browser must receive clicks");
+    view.update_in(cx, |this, window, cx| {
+        this.focus.focus(window, cx);
+        this.focused_block = Some("other-control".into());
+        assert_ne!(this.focused_pane.as_deref(), pane.as_str());
+    });
+    assert_eq!(platform_window.focused_native_view(), None);
+    platform_window.simulate_native_view_focused(native_id);
+    draw(cx);
+    view.update_in(cx, |this, window, cx| {
+        assert!(
+            this.browser_views["pane"]
+                .view
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert_eq!(this.focused_pane.as_deref(), pane.as_str());
+        assert!(this.focused_block.is_none());
+    });
     host.calls.borrow_mut().clear();
     assert_ok(view, cx, "pane.close", json!({"pane":split["pane"]}));
     draw(cx);
@@ -632,6 +843,7 @@ fn assert_layout_lifecycle(
     assert_destroyed(host, "removed");
     assert_visible("survivor", None);
     assert_ok(view, cx, "browser.destroy", json!({"id":"survivor"}));
+    assert_eq!(cx.platform_test_window().attached_native_view_count(), 0);
 }
 
 fn assert_same_slot_replacement(
@@ -655,6 +867,45 @@ fn storage_paths() -> Vec<std::path::PathBuf> {
         .collect();
     paths.sort();
     paths
+}
+
+fn assert_layout_detaches_all_views(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    host: &FakeBrowserHost,
+) {
+    let platform_window = cx.platform_test_window();
+    assert_eq!(platform_window.attached_native_view_count(), 0);
+    attach(view, cx, json!({"id":"replaced-only", "slot":"main"}));
+    assert_eq!(platform_window.attached_native_view_count(), 1);
+    assert_ok(
+        view,
+        cx,
+        "layout.set",
+        json!({"layout":layout("replacement")}),
+    );
+    draw(cx);
+    assert_destroyed(host, "replaced-only");
+    assert_eq!(platform_window.attached_native_view_count(), 0);
+
+    attach(view, cx, json!({"id":"removed-only", "slot":"main"}));
+    assert_eq!(platform_window.attached_native_view_count(), 1);
+    assert_ok(view, cx, "layout.switch", json!({"name":"second"}));
+    draw(cx);
+    assert_destroyed(host, "removed-only");
+    assert_eq!(platform_window.attached_native_view_count(), 0);
+
+    attach(view, cx, json!({"id":"unowned-only", "slot":"main"}));
+    assert_eq!(platform_window.attached_native_view_count(), 1);
+    let mut without_main = layout("replacement");
+    without_main["children"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|node| node["id"] != "main");
+    assert_ok(view, cx, "layout.set", json!({"layout":without_main}));
+    draw(cx);
+    assert_destroyed(host, "unowned-only");
+    assert_eq!(platform_window.attached_native_view_count(), 0);
 }
 
 fn stored_props(path: &std::path::Path) -> Value {
@@ -769,6 +1020,9 @@ fn browser_window(cx: &mut TestAppContext) {
     assert_unsupported(&view, cx);
     let host = view.update_in(cx, |this, window, cx| this.install_fake_browser(window, cx));
     assert_commands(&view, cx, &host);
+    assert_native_view_focus(&view, cx);
+    #[cfg(target_os = "macos")]
+    assert_reserved_native_actions(cx);
     assert_events(cx, &host);
     assert_reuse(&view, cx, &host);
     mods::finish_shared();
@@ -777,19 +1031,37 @@ fn browser_window(cx: &mut TestAppContext) {
         saved
     );
     assert_frame_lifecycle(&view, cx, &host);
+    assert_same_slot_views(&view, cx);
+    assert_content_mask(&view, cx);
     assert_overlays(&view, cx, &host);
     assert_rebinding(&view, cx, &host);
     assert_tabs(&view, cx, &host);
     assert_layout_lifecycle(&view, cx, &host);
     assert_pane_props(&view, cx);
+    assert_layout_detaches_all_views(&view, cx, &host);
     attach(&view, cx, json!({"id":"docs", "slot":"other"}));
     host.calls.borrow_mut().clear();
+    let platform_window = cx.platform_test_window();
+    assert_eq!(platform_window.attached_native_view_count(), 1);
+    let destroy_checks = Rc::new(Cell::new(0));
+    let observed_checks = destroy_checks.clone();
+    let observed_window = platform_window.clone();
+    host.on_destroy(move |_| {
+        assert_eq!(
+            observed_window.attached_native_view_count(),
+            0,
+            "detach must precede host destruction"
+        );
+        observed_checks.set(observed_checks.get() + 1);
+    });
     view.update_in(cx, |_, window, _| {
         window.remove_window();
     });
     drop(view);
     cx.cx.update(|_| {});
     cx.run_until_parked();
+    assert_eq!(platform_window.attached_native_view_count(), 0);
+    assert_eq!(destroy_checks.get(), 1);
     assert!(
         host.calls
             .borrow()

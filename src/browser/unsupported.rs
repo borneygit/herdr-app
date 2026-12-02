@@ -1,15 +1,12 @@
 //! Default host until a native implementation is installed for this platform.
 
-use super::{host_platform, BrowserCapabilities, BrowserHost, BrowserRect};
+use super::{BrowserCapabilities, BrowserHost, BrowserRect, host_platform};
 
 pub(super) struct UnsupportedBrowserHost;
 
 impl UnsupportedBrowserHost {
     fn unavailable(&self) -> Result<(), String> {
-        Err(format!(
-            "browser is not supported on {}",
-            host_platform()
-        ))
+        Err(format!("browser is not supported on {}", host_platform()))
     }
 }
 
