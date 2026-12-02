@@ -888,6 +888,11 @@ pub struct VisualTestContext {
 }
 
 impl VisualTestContext {
+    /// HERDR: Exposes existing TestWindow native-view probes to downstream integration tests.
+    pub fn platform_test_window(&self) -> TestWindow {
+        self.cx.test_window(self.window)
+    }
+
     /// Provides a `Window` and `App` for the duration of the closure.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx
