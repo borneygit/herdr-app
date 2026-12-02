@@ -781,7 +781,14 @@ The main ones:
   `{top,right,bottom,left}`); use `browser.navigate {id, url}`,
   `browser.back {id}`, `browser.forward {id}`, `browser.reload {id}`,
   `browser.stop {id}`, `browser.focus {id}` and `browser.destroy {id}` for its
-  lifecycle. Read `shared("browser.capabilities")` and
+  lifecycle. `browser.attach` and `browser.navigate` accept only `http`, `https`,
+  `about`, and local `file` URLs. A `file://` URL must point to an existing local
+  path. Read access is limited to its containing directory or to the target
+  itself if that directory is too broad. Protected broad directories cannot
+  be loaded directly. Non-file pages cannot navigate to `file://` URLs.
+  `target="_blank"` and `window.open` navigate in the same instance.
+  `browser.focus` returns an error if the instance is hidden or pending
+  destruction. Read `shared("browser.capabilities")` and
   `shared("browser.state.<id>")` for snapshots; in `herdr-app check`, capabilities
   may be `null` because no window host is running. A view hides automatically
   when its slot is not rendered (`slot-hidden`), a non-Toast overlay is open

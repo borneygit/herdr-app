@@ -4,11 +4,26 @@ use super::*;
 use crate::browser::{BrowserEvent, BrowserManager, CAPABILITIES_KEY};
 use std::collections::HashSet;
 
+pub(super) struct BrowserView {
+    pub generation: u64,
+    pub view: NativeView,
+}
+
 /// Creates the platform browser manager and its callback receiver.
-pub(super) fn platform_manager() -> (BrowserManager, async_channel::Receiver<BrowserEvent>) {
+pub(super) fn platform_manager(
+    window: &Window,
+) -> (BrowserManager, async_channel::Receiver<BrowserEvent>) {
     let (sender, receiver) = async_channel::unbounded::<BrowserEvent>();
+    // Linux has no browser host or raw-window-handle dependency; test windows also fail this probe.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let native_window = raw_window_handle::HasWindowHandle::window_handle(window).is_ok();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let native_window = {
+        let _ = window;
+        false
+    };
     (
-        BrowserManager::new(crate::browser::platform_host(sender)),
+        BrowserManager::new(crate::browser::platform_host(native_window, sender)),
         receiver,
     )
 }
@@ -21,7 +36,11 @@ impl AppWindow {
     ) -> Canvas<()> {
         let slot = slot.to_owned();
         canvas(
-            move |rect, _, _| {
+            move |rect, window, _| {
+                let rect = rect.intersect(&window.content_mask().bounds);
+                if rect.is_empty() {
+                    return;
+                }
                 browser_bounds.borrow_mut().insert(
                     slot,
                     crate::browser::BrowserRect {
@@ -43,10 +62,7 @@ impl AppWindow {
     /// Reconciles browser geometry and visibility after the current frame prepaint.
     pub(super) fn reconcile_browser_frame(&mut self, window: &mut Window) {
         let bounds = self.browser_bounds.borrow().clone();
-        let overlay_visible = self
-            .overlays
-            .iter()
-            .any(|overlay| overlay.kind != OverlayKind::Toast);
+        let overlay_visible = self.has_blocking_overlay();
         let (updates, errors) =
             self.browser
                 .reconcile_frame(&bounds, window.is_visible(), overlay_visible);
@@ -74,6 +90,7 @@ impl AppWindow {
             .browser
             .reconcile_owned_with_replacements(&owned, replaced);
         mods::set_ephemeral_many(updates);
+        self.prune_browser_views();
         for error in errors {
             tracing::warn!("{error}");
         }
@@ -84,6 +101,7 @@ impl AppWindow {
         let slots: HashSet<String> = slots.into_iter().collect();
         let (updates, errors) = self.browser.destroy_slots(&slots);
         mods::set_ephemeral_many(updates);
+        self.prune_browser_views();
         for error in errors {
             tracing::warn!("{error}");
         }
@@ -122,6 +140,7 @@ impl AppWindow {
     /// Runs one browser command and returns its JSON success or error response.
     pub(super) fn run_browser(
         &mut self,
+        window: &mut Window,
         name: &str,
         args: &Value,
         cx: &mut Context<Self>,
@@ -129,6 +148,14 @@ impl AppWindow {
         match self.browser.command(name, args) {
             Ok(updates) => {
                 mods::set_ephemeral_many(updates);
+                self.sync_browser_views(window, cx);
+                if name == "browser.focus"
+                    && let Some(id) = args.get("id").and_then(Value::as_str)
+                    && let Some(browser_view) = self.browser_views.get(id)
+                {
+                    browser_view.view.focus_handle(cx).focus(window, cx);
+                    self.focused_block = None;
+                }
                 cx.notify();
                 json!({ "ok": true })
             }
@@ -136,18 +163,130 @@ impl AppWindow {
         }
     }
 
-    /// Destroys every browser and removes its transient snapshots during window shutdown.
+    /// Releases native attachments before shutting down the browser host and clearing snapshots.
     pub(super) fn close_browsers(&mut self) {
+        self.browser_views.clear();
+        self.failed_browser_views.clear();
         let (updates, errors) = self.browser.shutdown();
         mods::set_ephemeral_many(updates);
         for error in errors {
             tracing::warn!("{error}");
         }
     }
+
+    /// Attaches each live generation once; failed attachments are logged once and retried only for a new generation.
+    pub(super) fn sync_browser_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_browser_views();
+        let desired: Vec<_> = self
+            .browser
+            .active_instances()
+            .filter_map(|(id, generation)| {
+                self.browser
+                    .native_view(id)
+                    .map(|view| (id.to_owned(), generation, view))
+            })
+            .collect();
+        for (id, generation, pointer) in desired {
+            if self.browser_views.contains_key(&id)
+                || self.failed_browser_views.get(&id) == Some(&generation)
+            {
+                continue;
+            }
+            // SAFETY: At attachment time the host owns a live, standalone NSView for
+            // this generation. GPUI retains it for the NativeView's lifetime and
+            // exclusively controls its hierarchy, frame, and hidden state.
+            // close_browsers releases all attachments before shutting down the window's
+            // browser host. TestWindow never dereferences its placeholder pointer.
+            let view = match unsafe { NativeView::new(pointer, window, cx) } {
+                Ok(view) => view,
+                Err(error) => {
+                    tracing::warn!(%id, generation, %error, "browser native view attachment failed");
+                    self.failed_browser_views.insert(id, generation);
+                    continue;
+                }
+            };
+            view.set_background(c("background"), cx);
+            #[cfg(target_os = "macos")]
+            crate::macos::reserve_browser_actions(&view);
+            self.browser_views
+                .insert(id, BrowserView { generation, view });
+        }
+    }
+
+    /// Releases attachments and failed attempts when their generation disappears or enters pending destruction.
+    pub(super) fn prune_browser_views(&mut self) {
+        let live = |id: &str, generation: u64| {
+            self.browser.generation(id) == Some(generation)
+                && !self.browser.pending_destroy(id)
+                && self.browser.native_view(id).is_some()
+        };
+        self.browser_views
+            .retain(|id, view| live(id, view.generation));
+        self.failed_browser_views
+            .retain(|id, generation| live(id, *generation));
+    }
+
+    pub(super) fn has_blocking_overlay(&self) -> bool {
+        self.overlays
+            .iter()
+            .any(|overlay| overlay.kind != OverlayKind::Toast)
+    }
+
+    pub(super) fn browser_native_children(&self, slot: &str) -> Vec<Div> {
+        if self.has_blocking_overlay() {
+            return Vec::new();
+        }
+        self.browser
+            .slot_instances(slot)
+            .filter_map(|(id, _)| {
+                let insets = self.browser.insets(id)?;
+                let browser_view = self.browser_views.get(id)?;
+                Some(
+                    div()
+                        .absolute()
+                        .top(px(insets.top as f32))
+                        .right(px(insets.right as f32))
+                        .bottom(px(insets.bottom as f32))
+                        .left(px(insets.left as f32))
+                        .child(browser_view.view.clone()),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn sync_browser_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let native_focus = self.browser_views.iter().find_map(|(id, browser_view)| {
+            browser_view
+                .view
+                .focus_handle(cx)
+                .is_focused(window)
+                .then_some(id.clone())
+        });
+        let Some(id) = native_focus else {
+            return;
+        };
+        let mut focus_changed = self.focused_block.take().is_some();
+        if let Some(slot) = self.browser.slot(&id).map(str::to_owned) {
+            let pane = slot.strip_suffix(VIEW).unwrap_or(&slot);
+            if (self.model.tab_of(pane).is_some()
+                || terminal_block(self.shown_chrome(), Some(pane)).is_some())
+                && self.focused_pane.as_deref() != Some(pane)
+            {
+                self.model.focus_pane(pane);
+                self.focused_pane = Some(pane.to_owned());
+                self.synced_model_pane = self.model.focused_pane();
+                focus_changed = true;
+            }
+        }
+        if focus_changed {
+            self.publish(cx);
+        }
+    }
 }
 
 impl Drop for AppWindow {
     fn drop(&mut self) {
+        // close_browsers detaches GPUI native views before shutting down their host.
         self.close_browsers();
     }
 }

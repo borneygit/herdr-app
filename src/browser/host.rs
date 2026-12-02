@@ -1,6 +1,7 @@
 //! Host contract: operations run on the UI thread, callbacks enqueue snapshots.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::{ffi::c_void, ptr::NonNull};
 
 pub(crate) const CAPABILITIES_KEY: &str = "browser.capabilities";
 
@@ -118,4 +119,7 @@ pub(crate) trait BrowserHost {
     fn focus(&mut self, id: &str) -> Result<(), String>;
     #[allow(dead_code)] // Native hosts may not need a blur operation until focus routing uses it.
     fn blur(&mut self, id: &str) -> Result<(), String>;
+    fn native_view(&self, _id: &str) -> Option<NonNull<c_void>> {
+        None
+    }
 }
