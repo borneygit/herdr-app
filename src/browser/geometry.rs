@@ -32,4 +32,3 @@ pub(crate) fn hidden_reason(
         None
     }
 }
-

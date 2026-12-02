@@ -3,6 +3,14 @@ use herdr_shell::action::ShellAction;
 
 actions!(herdr, [Quit, Hide, HideOthers, ShowAll, Settings]);
 
+pub(crate) fn reserve_browser_actions(view: &NativeView) {
+    view.reserve_action::<Quit>();
+    view.reserve_action::<Hide>();
+    view.reserve_action::<HideOthers>();
+    view.reserve_action::<ShowAll>();
+    view.reserve_action::<Settings>();
+}
+
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());

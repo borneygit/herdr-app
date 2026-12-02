@@ -56,7 +56,10 @@ fn attach_rebinds_existing_instance_without_creating_and_updates_slot() {
     assert_eq!(updates[0].0, "browser.state.docs");
     assert_eq!(updates[0].1.as_ref().unwrap()["slot"], "sidebar");
     assert_eq!(updates[0].1.as_ref().unwrap()["visible"], false);
-    assert_eq!(updates[0].1.as_ref().unwrap()["hiddenReason"], "slot-hidden");
+    assert_eq!(
+        updates[0].1.as_ref().unwrap()["hiddenReason"],
+        "slot-hidden"
+    );
 }
 
 #[test]
@@ -77,7 +80,10 @@ fn attach_rebind_navigates_before_mutating_and_rolls_back_on_failure() {
             &json!({"id": "docs", "slot": "sidebar", "url": "https://example.test", "insets": {"left": 4}}),
         )
         .unwrap();
-    assert_eq!(host.calls.borrow().as_slice(), &[Call::Navigate("docs".into(), "https://example.test".into())]);
+    assert_eq!(
+        host.calls.borrow().as_slice(),
+        &[Call::Navigate("docs".into(), "https://example.test".into())]
+    );
 
     *host.fail_next.borrow_mut() = Some("navigate failed".into());
     let error = manager
@@ -87,10 +93,12 @@ fn attach_rebind_navigates_before_mutating_and_rolls_back_on_failure() {
         )
         .unwrap_err();
     assert_eq!(error, "navigate failed");
-    assert!(manager
-        .command("browser.attach", &json!({"id": "docs", "slot": "sidebar"}))
-        .unwrap()
-        .is_empty());
+    assert!(
+        manager
+            .command("browser.attach", &json!({"id": "docs", "slot": "sidebar"}))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -152,7 +160,10 @@ fn host_failures_leave_create_navigate_and_destroy_state_consistent() {
         Err("create failed".into())
     );
     assert_eq!(
-        manager.command("browser.navigate", &json!({"id": "docs", "url": "about:blank"})),
+        manager.command(
+            "browser.navigate",
+            &json!({"id": "docs", "url": "about:blank"})
+        ),
         Err("unknown browser id \"docs\"".into())
     );
     manager
@@ -160,7 +171,10 @@ fn host_failures_leave_create_navigate_and_destroy_state_consistent() {
         .unwrap();
     *host.fail_next.borrow_mut() = Some("navigate failed".into());
     assert_eq!(
-        manager.command("browser.navigate", &json!({"id": "docs", "url": "https://failed.test"})),
+        manager.command(
+            "browser.navigate",
+            &json!({"id": "docs", "url": "https://failed.test"})
+        ),
         Err("navigate failed".into())
     );
     *host.fail_next.borrow_mut() = Some("destroy failed".into());
@@ -168,9 +182,14 @@ fn host_failures_leave_create_navigate_and_destroy_state_consistent() {
         manager.command("browser.destroy", &json!({"id": "docs"})),
         Err("destroy failed".into())
     );
-    assert!(manager
-        .command("browser.navigate", &json!({"id": "docs", "url": "about:blank"}))
-        .is_ok());
+    assert!(
+        manager
+            .command(
+                "browser.navigate",
+                &json!({"id": "docs", "url": "about:blank"})
+            )
+            .is_ok()
+    );
 }
 
 #[test]
@@ -178,26 +197,30 @@ fn unknown_ids_error_and_stale_events_are_ignored() {
     let (sender, _receiver) = async_channel::unbounded();
     let host = FakeBrowserHost::new(sender);
     let mut manager = BrowserManager::new(Box::new(host));
-    assert!(manager
-        .command(
-            "browser.navigate",
-            &json!({"id": "missing", "url": "about:blank"})
-        )
-        .is_err());
+    assert!(
+        manager
+            .command(
+                "browser.navigate",
+                &json!({"id": "missing", "url": "about:blank"})
+            )
+            .is_err()
+    );
     manager
         .command("browser.attach", &json!({"id": "docs", "slot": "main"}))
         .unwrap();
-    assert!(manager
-        .apply_events([BrowserEvent {
-            id: "docs".into(),
-            generation: 99,
-            page: BrowserPageState {
-                url: "about:blank".into(),
-                title: "stale".into(),
-                ..Default::default()
-            },
-        }])
-        .is_empty());
+    assert!(
+        manager
+            .apply_events([BrowserEvent {
+                id: "docs".into(),
+                generation: 99,
+                page: BrowserPageState {
+                    url: "about:blank".into(),
+                    title: "stale".into(),
+                    ..Default::default()
+                },
+            }])
+            .is_empty()
+    );
 }
 
 #[test]
@@ -212,6 +235,18 @@ fn unsupported_host_reports_platform_and_deterministic_errors() {
             std::env::consts::OS
         ))
     );
+    let mut manager = BrowserManager::new(Box::new(UnsupportedBrowserHost));
+    for url in ["not a URL", "custom:page", "file:///missing.html"] {
+        for command in ["browser.attach", "browser.navigate"] {
+            assert_eq!(
+                manager.command(command, &json!({"id":"docs", "slot":"main", "url":url})),
+                Err(format!(
+                    "browser is not supported on {}",
+                    std::env::consts::OS
+                ))
+            );
+        }
+    }
 }
 
 #[test]
@@ -309,6 +344,49 @@ fn frame_reconciliation_prioritizes_overlay_and_slot_hidden_without_destroying()
     assert_eq!(
         updates[0].1.as_ref().unwrap()["hiddenReason"],
         serde_json::Value::Null
+    );
+}
+
+#[test]
+fn focus_requires_visible_instance_and_rejects_pending_destroy() {
+    let (sender, _receiver) = async_channel::unbounded();
+    let host = FakeBrowserHost::new(sender);
+    let mut manager = BrowserManager::new(Box::new(host.clone()));
+    manager
+        .command("browser.attach", &json!({"id":"docs", "slot":"main"}))
+        .unwrap();
+    assert_eq!(
+        manager.command("browser.focus", &json!({"id":"docs"})),
+        Err("browser \"docs\" is not visible".into())
+    );
+
+    let bounds = BTreeMap::from([(
+        "main".to_owned(),
+        BrowserRect {
+            width: 20.,
+            height: 20.,
+            ..Default::default()
+        },
+    )]);
+    assert!(manager.reconcile_frame(&bounds, true, false).1.is_empty());
+    host.calls.borrow_mut().clear();
+    assert!(
+        manager
+            .command("browser.focus", &json!({"id":"docs"}))
+            .is_ok()
+    );
+    assert_eq!(
+        host.calls.borrow().as_slice(),
+        &[Call::Focus("docs".into())]
+    );
+
+    *host.fail_next.borrow_mut() = Some("destroy failed".into());
+    let (_, errors) = manager.destroy_slots(&HashSet::from(["main".to_owned()]));
+    assert_eq!(errors, vec!["browser \"docs\": destroy failed"]);
+    assert!(manager.pending_destroy("docs"));
+    assert_eq!(
+        manager.command("browser.focus", &json!({"id":"docs"})),
+        Err("browser \"docs\" is pending destruction".into())
     );
 }
 
