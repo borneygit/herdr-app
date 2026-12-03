@@ -3,9 +3,9 @@
 use super::geometry::{content_rect, hidden_reason};
 use super::{
     BrowserEvent, BrowserHost, BrowserInsets, BrowserInstanceState, BrowserPageState,
-    BrowserPageUpdate, BrowserRect, HiddenReason, args, state_key,
+    BrowserPageUpdate, BrowserRect, BrowserReply, EvalRequest, HiddenReason, args, state_key,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::{ffi::c_void, ptr::NonNull};
 
@@ -38,6 +38,89 @@ impl BrowserManager {
 
     pub fn capabilities(&self) -> Value {
         self.host.capabilities().value()
+    }
+
+    pub fn list(&self) -> Value {
+        let browsers: Vec<Value> = self
+            .instances
+            .values()
+            .filter(|instance| !instance.pending_destroy)
+            .map(|instance| instance.state.value())
+            .collect();
+        json!({ "browsers": browsers })
+    }
+
+    pub fn eval(&mut self, arguments: &Value, reply: BrowserReply) {
+        let request = match self.prepare_eval(arguments) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = reply.send(json!({ "error": error }));
+                return;
+            }
+        };
+        let (id, eval_request) = request;
+        let preview = script_preview(&eval_request.script, 100);
+        tracing::debug!(id = %id, world = ?eval_request.world, timeout_ms = eval_request.timeout_ms, preview = %preview, "browser.eval");
+        self.host.eval(&id, eval_request, reply);
+    }
+
+    pub fn screenshot(&mut self, arguments: &Value, reply: BrowserReply) {
+        let request = match self.prepare_screenshot(arguments) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = reply.send(json!({ "error": error }));
+                return;
+            }
+        };
+        let (id, path) = request;
+        self.host.screenshot(&id, path, reply);
+    }
+
+    fn prepare_eval(&self, arguments: &Value) -> Result<(String, EvalRequest), String> {
+        let id = args::id(arguments)?;
+        let script = args::script(arguments)?;
+        let timeout_ms = args::timeout_ms(arguments)?;
+        let world = args::eval_world(arguments)?;
+        self.require_supported()?;
+        let instance = self
+            .instances
+            .get(id)
+            .ok_or_else(|| format!("unknown browser id {id:?}"))?;
+        if instance.pending_destroy {
+            return Err(format!("browser {id:?} is pending destruction"));
+        }
+        Ok((
+            id.to_owned(),
+            EvalRequest {
+                script: script.to_owned(),
+                timeout_ms,
+                world,
+            },
+        ))
+    }
+
+    fn prepare_screenshot(&self, arguments: &Value) -> Result<(String, std::path::PathBuf), String> {
+        let id = args::id(arguments)?;
+        let path = args::screenshot_path(arguments)?;
+        self.require_supported()?;
+        let instance = self
+            .instances
+            .get(id)
+            .ok_or_else(|| format!("unknown browser id {id:?}"))?;
+        if instance.pending_destroy {
+            return Err(format!("browser {id:?} is pending destruction"));
+        }
+        if !instance.state.visible {
+            let reason = instance
+                .state
+                .hidden_reason
+                .map(HiddenReason::name)
+                .unwrap_or("not-laid-out");
+            return Err(format!(
+                "browser {id:?} is hidden ({reason}); show or focus it before taking a screenshot"
+            ));
+        }
+        Ok((id.to_owned(), path))
     }
 
     pub fn has_slot(&self, slot: &str) -> bool {
@@ -344,6 +427,15 @@ impl BrowserManager {
         }
         (updates, errors)
     }
+}
+
+fn script_preview(script: &str, max_chars: usize) -> String {
+    let single_line: String = script
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(max_chars)
+        .collect();
+    single_line.trim().to_owned()
 }
 
 impl Instance {

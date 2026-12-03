@@ -28,12 +28,28 @@ pub fn listen(tx: async_channel::Sender<Request>) {
         Ok(l) => l,
         Err(e) => return tracing::warn!("cannot serve {}: {e}", path.display()),
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("cannot set 0600 permissions on {}: {e}", path.display());
+        }
+    }
     let _ = std::thread::Builder::new().name("herdr-app-control".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
             let tx = tx.clone();
             std::thread::spawn(move || serve(stream, tx));
         }
     });
+}
+
+fn control_timeout(cmd: &Value) -> Duration {
+    let long = cmd.get("shot").is_some()
+        || matches!(
+            cmd.get("do").and_then(Value::as_str),
+            Some("browser.eval" | "browser.screenshot")
+        );
+    Duration::from_secs(if long { 30 } else { 5 })
 }
 
 fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
@@ -43,10 +59,18 @@ fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
     }
     let reply = match serde_json::from_str::<Value>(&line) {
         Ok(cmd) => {
-            let timeout = Duration::from_secs(if cmd.get("shot").is_some() { 30 } else { 5 });
+            let timeout = control_timeout(&cmd);
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
             let _ = tx.send_blocking(Request::Control { cmd, reply: reply_tx });
-            reply_rx.recv_timeout(timeout).unwrap_or_else(|_| json!({ "error": "the window did not answer" }))
+            match reply_rx.recv_timeout(timeout) {
+                Ok(reply) => reply,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    json!({ "error": "browser closed / no result" })
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    json!({ "error": "the window did not answer" })
+                }
+            }
         }
         Err(e) => json!({ "error": format!("bad request: {e}") }),
     };
@@ -90,7 +114,7 @@ pub fn client(args: &[String]) -> i32 {
         [verb] if verb == "status" => json!({ "status": true }),
         [verb] if verb == "ls" => json!({ "ls": true }),
         [verb, message] if verb == "feedback" => json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }),
-        [verb, command, rest @ ..] if verb == "do" => match parse_args(rest) {
+        [verb, command, rest @ ..] if verb == "do" => match parse_args(rest).and_then(|a| normalize_do_args(command, a)) {
             Ok(a) => json!({ "do": command, "args": a }),
             Err(e) => return fail(&e),
         },
@@ -124,6 +148,19 @@ pub fn client(args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&reply).unwrap_or_default());
     }
     if reply.get("error").is_some() { 1 } else { 0 }
+}
+
+fn normalize_do_args(command: &str, mut args: Value) -> Result<Value, String> {
+    if command == "browser.screenshot"
+        && let Some(path_value) = args.as_object_mut().and_then(|obj| obj.get_mut("path"))
+        && let Some(raw) = path_value.as_str()
+        && !raw.trim().is_empty()
+    {
+        let resolved = std::path::absolute(PathBuf::from(raw))
+            .map_err(|e| format!("cannot resolve screenshot path: {e}"))?;
+        *path_value = Value::String(resolved.to_string_lossy().into_owned());
+    }
+    Ok(args)
 }
 
 /// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
@@ -189,6 +226,42 @@ mod tests {
     fn flag_values_that_parse_as_json_are_json() {
         let args: Vec<String> = ["--name", "eng-123", "--focus", "false", "--argv", r#"["claude"]"#].map(String::from).into();
         assert_eq!(parse_args(&args).unwrap(), json!({ "name": "eng-123", "focus": false, "argv": ["claude"] }));
+    }
+
+    #[test]
+    fn control_timeout_and_screenshot_path_normalization() {
+        assert_eq!(control_timeout(&json!({ "status": true })), Duration::from_secs(5));
+        assert_eq!(control_timeout(&json!({ "do": "browser.list" })), Duration::from_secs(5));
+        assert_eq!(control_timeout(&json!({ "shot": "/tmp/a.png" })), Duration::from_secs(30));
+        assert_eq!(control_timeout(&json!({ "do": "browser.eval" })), Duration::from_secs(30));
+        assert_eq!(control_timeout(&json!({ "do": "browser.screenshot" })), Duration::from_secs(30));
+
+        let normalized = normalize_do_args("browser.screenshot", json!({ "id": "docs", "path": "shot.png" })).unwrap();
+        let resolved = normalized["path"].as_str().unwrap();
+        assert!(std::path::Path::new(resolved).is_absolute(), "{resolved}");
+        assert!(resolved.ends_with("shot.png"), "{resolved}");
+
+        // Other commands keep their path arguments untouched.
+        let untouched = normalize_do_args("browser.eval", json!({ "id": "docs", "path": "shot.png" })).unwrap();
+        assert_eq!(untouched["path"], "shot.png");
+    }
+
+    #[test]
+    fn serve_reports_disconnected_distinctly_from_timeout() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (req_tx, req_rx) = async_channel::unbounded();
+        let handler = std::thread::spawn(move || serve(server, req_tx));
+        (&client)
+            .write_all(b"{\"do\":\"browser.eval\",\"args\":{\"id\":\"docs\",\"script\":\"return 1\"}}\n")
+            .unwrap();
+        let req = req_rx.recv_blocking().unwrap();
+        // Drop the reply sender without sending -> simulates browser destroyed mid-eval.
+        drop(req);
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["error"], "browser closed / no result");
+        handler.join().unwrap();
     }
 
     #[test]

@@ -1553,7 +1553,15 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("run", |a| {
             let name = a.string(0)?.to_owned();
             let args = a.get(1).map(from_host).unwrap_or(Value::Null);
-            if let Some(command) = crate::commands::find(&name) {
+            let lookup = crate::keys::current(&name);
+            let base = lookup.split_once(':').map_or(lookup.as_str(), |(n, _)| n);
+            if let Some(command) = crate::commands::find(base) {
+                if command.control_only {
+                    return Err(HostError::new(format!(
+                        "{}: control-only command; use `herdr-app do {}`",
+                        command.name, command.name
+                    )));
+                }
                 crate::commands::validate_args(command, &args).map_err(HostError::new)?;
             }
             let final_kill = (name == "terminal.kill").then(|| FINAL_KILLS.with_borrow(Clone::clone)).flatten();
@@ -1599,6 +1607,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("commands", |_| {
             let list: Vec<Value> = crate::commands::COMMANDS
                 .iter()
+                .filter(|c| !c.control_only)
                 .map(|c| {
                     let args: Vec<Value> = c.args.iter().map(|a| json!({ "name": a.name, "required": a.required })).collect();
                     json!({ "name": c.name, "args": args, "about": c.about })

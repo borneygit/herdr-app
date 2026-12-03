@@ -1,6 +1,6 @@
 use super::{
     BrowserEvent, BrowserHost, BrowserInsets, BrowserManager, BrowserPageState, BrowserPageUpdate,
-    BrowserRect, args,
+    BrowserRect, EvalRequest, EvalWorld, args,
     fake::{Call, FakeBrowserHost},
     geometry::content_rect,
     unsupported::UnsupportedBrowserHost,
@@ -942,4 +942,152 @@ fn reattach_cancels_pending_destroy_and_preserves_generation() {
     }]);
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].1.as_ref().unwrap()["title"], "original");
+}
+
+#[test]
+fn browser_list_returns_active_snapshots_and_omits_pending_destroy() {
+    let (mut manager, host, bounds) = two_instances();
+    manager.reconcile_frame(&bounds, true, false);
+    let listed = manager.list();
+    let browsers = listed["browsers"].as_array().unwrap();
+    assert_eq!(browsers.len(), 2);
+    assert_eq!(browsers[0]["id"], "docs");
+    assert_eq!(browsers[0]["visible"], true);
+    assert_eq!(browsers[1]["id"], "side");
+
+    *host.fail_next.borrow_mut() = Some("destroy failed".into());
+    assert_eq!(
+        manager.destroy_slots(&HashSet::from(["main".into()])).1,
+        vec!["browser \"docs\": destroy failed"]
+    );
+    let listed = manager.list();
+    let browsers = listed["browsers"].as_array().unwrap();
+    assert_eq!(browsers.len(), 1);
+    assert_eq!(browsers[0]["id"], "side");
+}
+
+#[test]
+fn browser_eval_validates_args_defaults_and_forwards_to_host() {
+    let (mut manager, host, _bounds) = two_instances();
+    host.calls.borrow_mut().clear();
+
+    for (bad, needle) in [
+        (json!({"script": "return 1"}), "id must be a string"),
+        (json!({"id": null, "script": "return 1"}), "id must be a string"),
+        (json!({"id": "missing", "script": "return 1"}), "unknown browser"),
+        (json!({"id": "docs", "script": ""}), "non-empty string"),
+        (json!({"id": "docs", "script": "return 1", "timeout_ms": 0}), "timeout_ms"),
+        (json!({"id": "docs", "script": "return 1", "timeout_ms": 25001}), "timeout_ms"),
+        (json!({"id": "docs", "script": "return 1", "world": "main"}), "world"),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        manager.eval(&bad, tx);
+        let reply = rx.recv().unwrap();
+        let error = reply["error"].as_str().unwrap_or("");
+        assert!(error.contains(needle), "expected {needle:?} in {reply}");
+    }
+    assert!(host.calls.borrow().is_empty());
+
+    *host.next_eval_reply.borrow_mut() = Some(Some(json!({"value": 42})));
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager.eval(&json!({"id": "docs", "script": "return 42"}), tx);
+    assert_eq!(rx.recv().unwrap(), json!({"value": 42}));
+    assert_eq!(
+        host.calls.borrow().as_slice(),
+        &[Call::Eval {
+            id: "docs".into(),
+            request: EvalRequest {
+                script: "return 42".into(),
+                timeout_ms: args::DEFAULT_EVAL_TIMEOUT_MS,
+                world: EvalWorld::Isolated,
+            },
+        }]
+    );
+
+    host.calls.borrow_mut().clear();
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager.eval(
+        &json!({"id": "docs", "script": "return location.href", "timeout_ms": 2500, "world": "page"}),
+        tx,
+    );
+    assert_eq!(rx.recv().unwrap(), json!({"ok": true, "value": null}));
+    assert_eq!(
+        host.calls.borrow().as_slice(),
+        &[Call::Eval {
+            id: "docs".into(),
+            request: EvalRequest {
+                script: "return location.href".into(),
+                timeout_ms: 2500,
+                world: EvalWorld::Page,
+            },
+        }]
+    );
+
+    // Unsupported host replies deterministically on the reply channel.
+    let mut unsupported = BrowserManager::new(Box::new(UnsupportedBrowserHost));
+    let (tx, rx) = std::sync::mpsc::channel();
+    unsupported.eval(&json!({"id": "docs", "script": "return 1"}), tx);
+    assert_eq!(
+        rx.recv().unwrap(),
+        json!({"error": format!("browser is not supported on {}", std::env::consts::OS)})
+    );
+}
+
+#[test]
+fn browser_screenshot_requires_visible_instance_and_absolute_png_path() {
+    let (mut manager, host, bounds) = two_instances();
+    let abs_png = std::env::temp_dir().join("herdr-shot-test.png");
+    let abs_png_str = abs_png.to_string_lossy().into_owned();
+    let abs_jpg = std::env::temp_dir().join("herdr-shot-test.jpg");
+    let abs_jpg_str = abs_jpg.to_string_lossy().into_owned();
+
+    // Hidden because slot is missing -> rejected with slot-hidden.
+    manager.reconcile_frame(&BTreeMap::new(), true, false);
+    host.calls.borrow_mut().clear();
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager.screenshot(&json!({"id": "docs", "path": abs_png_str}), tx);
+    assert!(rx.recv().unwrap()["error"].as_str().unwrap().contains("slot-hidden"));
+
+    manager.reconcile_frame(&bounds, true, false);
+    host.calls.borrow_mut().clear();
+
+    for (bad, needle) in [
+        (json!({"id": "docs", "path": "relative.png"}), "absolute .png"),
+        (json!({"id": "docs", "path": abs_jpg_str}), ".png"),
+        (json!({"id": "missing", "path": abs_png_str}), "unknown browser"),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        manager.screenshot(&bad, tx);
+        let reply = rx.recv().unwrap();
+        let error = reply["error"].as_str().unwrap_or("");
+        assert!(error.contains(needle), "expected {needle:?} in {reply}");
+    }
+    assert!(host.calls.borrow().is_empty());
+
+    // Hidden by overlay -> rejected.
+    manager.reconcile_frame(&bounds, true, true);
+    host.calls.borrow_mut().clear();
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager.screenshot(&json!({"id": "docs", "path": abs_png_str}), tx);
+    let reply = rx.recv().unwrap();
+    assert!(reply["error"].as_str().unwrap().contains("overlay"), "{reply}");
+
+    // Visible again -> forwarded to host.
+    manager.reconcile_frame(&bounds, true, false);
+    host.calls.borrow_mut().clear();
+    *host.next_screenshot_reply.borrow_mut() =
+        Some(Some(json!({"path": abs_png_str, "width": 800, "height": 600})));
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager.screenshot(&json!({"id": "docs", "path": abs_png_str}), tx);
+    assert_eq!(
+        rx.recv().unwrap(),
+        json!({"path": abs_png_str, "width": 800, "height": 600})
+    );
+    assert_eq!(
+        host.calls.borrow().as_slice(),
+        &[Call::Screenshot {
+            id: "docs".into(),
+            path: abs_png,
+        }]
+    );
 }

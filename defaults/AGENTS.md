@@ -790,7 +790,17 @@ The main ones:
   be loaded directly. Non-file pages cannot navigate to `file://` URLs.
   `target="_blank"` and `window.open` navigate in the same instance.
   `browser.focus` returns an error if the instance is hidden or pending
-  destruction. Read `shared("browser.capabilities")` and
+  destruction. Three control-socket-only commands (`herdr-app do ...` over the
+  owner-only `0600` local socket; rejected from mods and key bindings) support
+  agent automation: `browser.list` returns active instances and their snapshots
+  (`{browsers: [...]}`); `browser.eval {id, script, timeout_ms?, world?}` runs
+  `script` as an async JavaScript function body in the main frame of logged-in
+  pages (use `return`; `timeout_ms` defaults to 10000 and caps at 25000; `world`
+  is `"isolated"` default or `"page"`, which shares page globals and cookies;
+  returns JSON up to 1 MB); and `browser.screenshot {id, path}` saves a PNG of
+  the visible viewport to an absolute `.png` path (overwriting an existing file;
+  relative paths are resolved by `herdr-app do`; missing parent directories and
+  hidden or zero-sized views are rejected). Read `shared("browser.capabilities")` and
   `shared("browser.state.<id>")` for snapshots. Navigation failures, policy
   rejections, and WebContent process termination set `error`. Page property
   updates preserve it. A new provisional navigation or a successful finish
