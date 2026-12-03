@@ -1,9 +1,12 @@
 //! Validation at the command boundary, without restricting URL schemes.
 
-use super::BrowserInsets;
+use super::{BrowserInsets, EvalWorld};
 use serde_json::Value;
+use std::path::PathBuf;
 
 const MAX_ID_LEN: usize = 64;
+pub(super) const DEFAULT_EVAL_TIMEOUT_MS: u64 = 10_000;
+pub(super) const MAX_EVAL_TIMEOUT_MS: u64 = 25_000;
 
 pub(super) fn id(args: &Value) -> Result<&str, String> {
     let id = string(args, "id")?;
@@ -75,4 +78,54 @@ pub(super) fn insets(args: &Value) -> Result<BrowserInsets, String> {
         bottom: edge("bottom")?,
         left: edge("left")?,
     })
+}
+
+pub(super) fn script(args: &Value) -> Result<&str, String> {
+    let script = string(args, "script")?;
+    if script.trim().is_empty() {
+        return Err("script must be a non-empty string".into());
+    }
+    Ok(script)
+}
+
+pub(super) fn timeout_ms(args: &Value) -> Result<u64, String> {
+    match args.get("timeout_ms") {
+        None | Some(Value::Null) => Ok(DEFAULT_EVAL_TIMEOUT_MS),
+        Some(value) => value
+            .as_u64()
+            .filter(|ms| (1..=MAX_EVAL_TIMEOUT_MS).contains(ms))
+            .ok_or_else(|| {
+                format!("timeout_ms must be an integer between 1 and {MAX_EVAL_TIMEOUT_MS}")
+            }),
+    }
+}
+
+pub(super) fn eval_world(args: &Value) -> Result<EvalWorld, String> {
+    match args.get("world") {
+        None | Some(Value::Null) => Ok(EvalWorld::Isolated),
+        Some(Value::String(world)) => match world.as_str() {
+            "isolated" => Ok(EvalWorld::Isolated),
+            "page" => Ok(EvalWorld::Page),
+            _ => Err("world must be \"isolated\" or \"page\"".into()),
+        },
+        Some(_) => Err("world must be \"isolated\" or \"page\"".into()),
+    }
+}
+
+pub(super) fn screenshot_path(args: &Value) -> Result<PathBuf, String> {
+    let raw = string(args, "path")?;
+    if raw.trim().is_empty() {
+        return Err("path must be a non-empty absolute .png file path".into());
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err("path must be an absolute .png file path".into());
+    }
+    if path
+        .extension()
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("png"))
+    {
+        return Err("path must end in .png".into());
+    }
+    Ok(path)
 }

@@ -137,15 +137,38 @@ impl AppWindow {
         }));
     }
 
-    /// Runs one browser command and returns its JSON success or error response.
+    /// Runs one browser command, either returning a JSON response immediately or delegating `reply` to an async host operation.
     pub(super) fn run_browser(
         &mut self,
         window: &mut Window,
         name: &str,
         args: &Value,
+        reply: &mut Option<std::sync::mpsc::Sender<Value>>,
         cx: &mut Context<Self>,
-    ) -> Value {
-        match self.browser.command(name, args) {
+    ) -> Option<Value> {
+        match name {
+            "browser.list" => return Some(self.browser.list()),
+            "browser.eval" => {
+                let Some(tx) = reply.take() else {
+                    return Some(json!({
+                        "error": "browser.eval: control-only command; use `herdr-app do browser.eval`"
+                    }));
+                };
+                self.browser.eval(args, tx);
+                return None;
+            }
+            "browser.screenshot" => {
+                let Some(tx) = reply.take() else {
+                    return Some(json!({
+                        "error": "browser.screenshot: control-only command; use `herdr-app do browser.screenshot`"
+                    }));
+                };
+                self.browser.screenshot(args, tx);
+                return None;
+            }
+            _ => {}
+        }
+        Some(match self.browser.command(name, args) {
             Ok(updates) => {
                 mods::set_ephemeral_many(updates);
                 self.sync_browser_views(window, cx);
@@ -160,7 +183,7 @@ impl AppWindow {
                 json!({ "ok": true })
             }
             Err(error) => json!({ "error": error }),
-        }
+        })
     }
 
     /// Releases native attachments before shutting down the browser host and clearing snapshots.

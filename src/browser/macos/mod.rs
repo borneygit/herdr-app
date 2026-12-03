@@ -1,11 +1,16 @@
+mod automation;
 mod delegate;
 
-use super::{BrowserCapabilities, BrowserEvent, BrowserHost, BrowserRect, host_platform, policy};
+use super::{
+    BrowserCapabilities, BrowserEvent, BrowserHost, BrowserRect, BrowserReply, EvalRequest,
+    host_platform, policy,
+};
 use delegate::Delegate;
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
-use std::{collections::BTreeMap, ffi::c_void, ptr::NonNull};
+use serde_json::json;
+use std::{collections::BTreeMap, ffi::c_void, path::PathBuf, ptr::NonNull};
 
 pub struct MacWkWebViewHost {
     marker: MainThreadMarker,
@@ -169,6 +174,22 @@ impl BrowserHost for MacWkWebViewHost {
         self.views
             .get(id)
             .map(|view| NonNull::from(&**view).cast::<c_void>())
+    }
+
+    fn eval(&mut self, id: &str, request: EvalRequest, reply: BrowserReply) {
+        let Ok(view) = self.view(id) else {
+            let _ = reply.send(json!({ "error": format!("unknown browser id {id:?}") }));
+            return;
+        };
+        automation::eval_script(view, self.marker, request, reply);
+    }
+
+    fn screenshot(&mut self, id: &str, path: PathBuf, reply: BrowserReply) {
+        let Ok(view) = self.view(id) else {
+            let _ = reply.send(json!({ "error": format!("unknown browser id {id:?}") }));
+            return;
+        };
+        automation::take_screenshot(view, self.marker, path, reply);
     }
 }
 
