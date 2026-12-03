@@ -1,5 +1,6 @@
 use super::{
-    BrowserEvent, BrowserHost, BrowserInsets, BrowserManager, BrowserPageState, BrowserRect, args,
+    BrowserEvent, BrowserHost, BrowserInsets, BrowserManager, BrowserPageState, BrowserPageUpdate,
+    BrowserRect, args,
     fake::{Call, FakeBrowserHost},
     geometry::content_rect,
     unsupported::UnsupportedBrowserHost,
@@ -218,8 +219,162 @@ fn unknown_ids_error_and_stale_events_are_ignored() {
                     title: "stale".into(),
                     ..Default::default()
                 },
+                update: BrowserPageUpdate::Keep,
             }])
             .is_empty()
+    );
+}
+
+fn lifecycle_event(title: &str, update: BrowserPageUpdate) -> BrowserEvent {
+    BrowserEvent {
+        id: "docs".into(),
+        generation: 1,
+        page: BrowserPageState {
+            url: "about:blank".into(),
+            title: title.into(),
+            ..Default::default()
+        },
+        update,
+    }
+}
+
+#[test]
+fn browser_error_lifecycle_ignores_old_navigation() {
+    use BrowserPageUpdate::{Failed, Finished, Started};
+    let (mut manager, _, _) = two_instances();
+    manager.apply_events([
+        lifecycle_event("started A", Started(1)),
+        lifecycle_event("started B", Started(2)),
+    ]);
+    assert!(
+        manager
+            .apply_events([lifecycle_event(
+                "late failure A",
+                Failed(1, "A failed".into())
+            )])
+            .is_empty()
+    );
+    let updates = manager.apply_events([lifecycle_event("finished B", Finished(2))]);
+    assert_eq!(
+        updates[0].1.as_ref().unwrap()["error"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn browser_error_lifecycle_keeps_failure_when_loading_stops() {
+    use BrowserPageUpdate::{Failed, Keep, Started};
+    let (mut manager, _, _) = two_instances();
+    let mut failed = lifecycle_event("failed", Failed(1, "connection refused".into()));
+    failed.page.loading = true;
+    manager.apply_events([lifecycle_event("started", Started(1)), failed]);
+    let updates = manager.apply_events([lifecycle_event("failed", Keep)]);
+    let state = updates[0].1.as_ref().unwrap();
+    assert_eq!(state["loading"], false);
+    assert_eq!(state["error"], "connection refused");
+}
+
+#[test]
+fn browser_error_lifecycle_keeps_termination_after_properties_reset() {
+    use BrowserPageUpdate::{Failed, Finished, Keep, ProcessTerminated, Started};
+    let (mut manager, _, _) = two_instances();
+    let mut terminated = lifecycle_event("old page", ProcessTerminated);
+    terminated.page.loading = true;
+    manager.apply_events([lifecycle_event("started", Started(1)), terminated]);
+    assert!(
+        manager
+            .apply_events([
+                lifecycle_event("late failure", Failed(1, "old error".into())),
+                lifecycle_event("late finish", Finished(1)),
+            ])
+            .is_empty()
+    );
+    let reset = BrowserEvent {
+        page: BrowserPageState::default(),
+        ..lifecycle_event("", Keep)
+    };
+    let updates = manager.apply_events([reset]);
+    let state = updates[0].1.as_ref().unwrap();
+    assert_eq!(state["url"], "");
+    assert_eq!(state["title"], "");
+    assert_eq!(state["loading"], false);
+    assert_eq!(state["error"], "web content process terminated");
+}
+
+#[test]
+fn browser_error_lifecycle_preserves_explicit_error_order_in_a_batch() {
+    use BrowserPageUpdate::{Finished, Keep, Set, Started};
+    let (mut manager, _, _) = two_instances();
+    let updates = manager.apply_events([
+        lifecycle_event("first", Set("batch error".into())),
+        lifecycle_event("second", Keep),
+    ]);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].1.as_ref().unwrap()["error"], "batch error");
+
+    for (title, update) in [("provisional", Started(1)), ("finished", Finished(1))] {
+        let updates = manager.apply_events([
+            lifecycle_event("policy error", Set("policy error".into())),
+            lifecycle_event(title, update),
+        ]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].1.as_ref().unwrap()["error"],
+            serde_json::Value::Null
+        );
+    }
+}
+
+#[test]
+fn browser_error_lifecycle_is_isolated_and_removed_on_teardown() {
+    use BrowserPageUpdate::{Failed, Keep, Set, Started};
+    let (mut manager, _, _) = two_instances();
+    let side_start = BrowserEvent {
+        id: "side".into(),
+        generation: 2,
+        ..lifecycle_event("side started", Started(2))
+    };
+    manager.apply_events([lifecycle_event("docs started", Started(1)), side_start]);
+    let updates = manager.apply_events([lifecycle_event(
+        "docs failed",
+        Failed(1, "docs error".into()),
+    )]);
+    assert_eq!(updates[0].1.as_ref().unwrap()["error"], "docs error");
+    assert!(
+        manager
+            .command(
+                "browser.navigate",
+                &json!({"id": "docs", "url": "custom:page"})
+            )
+            .is_err()
+    );
+    let updates = manager.apply_events([lifecycle_event("docs property change", Keep)]);
+    assert_eq!(updates[0].1.as_ref().unwrap()["error"], "docs error");
+    assert_eq!(
+        manager
+            .command("browser.destroy", &json!({"id": "docs"}))
+            .unwrap(),
+        vec![("browser.state.docs".into(), None)],
+    );
+    let attached = manager
+        .command("browser.attach", &json!({"id": "docs", "slot": "main"}))
+        .unwrap();
+    assert_eq!(
+        attached[0].1.as_ref().unwrap()["error"],
+        serde_json::Value::Null
+    );
+    assert!(
+        manager
+            .apply_events([lifecycle_event("old generation", Set("stale error".into()))])
+            .is_empty()
+    );
+    assert_eq!(
+        manager.reconcile_owned(&HashSet::from(["main".into()])),
+        (vec![("browser.state.side".into(), None)], vec![]),
+    );
+    assert_eq!(
+        manager.shutdown(),
+        (vec![("browser.state.docs".into(), None)], vec![])
     );
 }
 
@@ -783,6 +938,7 @@ fn reattach_cancels_pending_destroy_and_preserves_generation() {
             title: "original".into(),
             ..Default::default()
         },
+        update: BrowserPageUpdate::Keep,
     }]);
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].1.as_ref().unwrap()["title"], "original");

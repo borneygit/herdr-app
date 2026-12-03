@@ -48,7 +48,6 @@ pub(crate) struct BrowserPageState {
     pub loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
-    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -81,6 +80,7 @@ pub(crate) struct BrowserInstanceState {
     pub id: String,
     pub slot: String,
     pub page: BrowserPageState,
+    pub error: Option<String>,
     pub visible: bool,
     pub hidden_reason: Option<HiddenReason>,
 }
@@ -90,18 +90,31 @@ impl BrowserInstanceState {
         json!({
             "id": self.id, "slot": self.slot, "url": self.page.url, "title": self.page.title,
             "loading": self.page.loading, "canGoBack": self.page.can_go_back,
-            "canGoForward": self.page.can_go_forward, "error": self.page.error,
+            "canGoForward": self.page.can_go_forward, "error": self.error,
             "visible": self.visible, "hiddenReason": self.hidden_reason.map(HiddenReason::name)
         })
     }
 }
 
-/// A complete page snapshot; generation distinguishes reused instance IDs.
+/// Error changes are independent of property snapshots. Navigation IDs are opaque to the reducer.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserPageUpdate {
+    Keep,
+    Set(String),
+    Started(usize),
+    Finished(usize),
+    Failed(usize, String),
+    ProcessTerminated,
+}
+
+/// A page snapshot with explicit error and navigation lifecycle semantics.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BrowserEvent {
     pub id: String,
     pub generation: u64,
     pub page: BrowserPageState,
+    pub update: BrowserPageUpdate,
 }
 
 /// Hosts create hidden instances. Failure must leave the previous instance intact.

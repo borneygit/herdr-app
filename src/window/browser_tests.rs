@@ -3,7 +3,7 @@
 use super::AppWindow;
 use crate::{
     browser::{
-        BrowserEvent, BrowserManager, BrowserPageState, BrowserRect,
+        BrowserEvent, BrowserManager, BrowserPageState, BrowserPageUpdate, BrowserRect,
         fake::{Call, FakeBrowserHost},
     },
     mods,
@@ -254,8 +254,8 @@ fn event(generation: u64, title: &str) -> BrowserEvent {
             loading: true,
             can_go_back: true,
             can_go_forward: true,
-            error: Some("navigation failed".into()),
         },
+        update: BrowserPageUpdate::Set("navigation failed".into()),
     }
 }
 
@@ -276,7 +276,7 @@ fn assert_events(cx: &mut VisualTestContext, host: &FakeBrowserHost) {
     let mut recovered = event(1, "loaded");
     recovered.page.loading = false;
     recovered.page.can_go_forward = false;
-    recovered.page.error = None;
+    recovered.update = BrowserPageUpdate::Started(1);
     host.emit(recovered);
     cx.run_until_parked();
     let state = mods::shared("browser.state.docs").unwrap();

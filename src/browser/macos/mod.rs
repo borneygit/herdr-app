@@ -84,11 +84,11 @@ pub(super) fn load_url(view: &WKWebView, delegate: &Delegate, value: &str) -> Re
     Ok(())
 }
 
-pub(super) fn load_file(view: &WKWebView, load: &policy::FileLoad, request_url: &NSURL) {
+pub(super) fn load_file(view: &WKWebView, load: &policy::FileLoad, request_url: &NSURL) -> bool {
     let access_url =
         NSURL::fileURLWithPath(&NSString::from_str(&load.read_access.to_string_lossy()));
     // SAFETY: Policy canonicalized the local read scope, the delegate authorized this exact URL, and the live view is confined to the main thread.
-    unsafe { view.loadFileURL_allowingReadAccessToURL(request_url, &access_url) };
+    unsafe { view.loadFileURL_allowingReadAccessToURL(request_url, &access_url) }.is_some()
 }
 
 impl BrowserHost for MacWkWebViewHost {
