@@ -1,5 +1,6 @@
 mod automation;
 mod delegate;
+mod popup;
 
 use super::{
     BrowserCapabilities, BrowserEvent, BrowserHost, BrowserRect, BrowserReply, EvalRequest,
@@ -17,6 +18,7 @@ pub struct MacWkWebViewHost {
     events: async_channel::Sender<BrowserEvent>,
     delegates: BTreeMap<String, Retained<Delegate>>,
     views: BTreeMap<String, Retained<WKWebView>>,
+    popups: popup::PopupRegistry,
 }
 
 impl MacWkWebViewHost {
@@ -26,6 +28,7 @@ impl MacWkWebViewHost {
             events,
             delegates: BTreeMap::new(),
             views: BTreeMap::new(),
+            popups: popup::PopupRegistry::default(),
         }
     }
 
@@ -48,7 +51,13 @@ impl MacWkWebViewHost {
                 &configuration,
             )
         };
-        let delegate = Delegate::new(id, generation, self.events.clone(), self.marker);
+        let delegate = Delegate::new(
+            id,
+            generation,
+            self.events.clone(),
+            self.popups.clone(),
+            self.marker,
+        );
         // SAFETY: Both protocol implementations match WebKit; the host retains the delegate until both weak delegate properties are cleared.
         unsafe {
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -60,6 +69,7 @@ impl MacWkWebViewHost {
     }
 
     fn teardown(&mut self, id: &str, view: &WKWebView) {
+        self.popups.close_for_parent(id);
         // SAFETY: The retained view remains live on the main thread throughout teardown.
         unsafe { view.stopLoading() };
         if let Some(delegate) = self.delegates.remove(id) {
@@ -195,6 +205,7 @@ impl BrowserHost for MacWkWebViewHost {
 
 impl Drop for MacWkWebViewHost {
     fn drop(&mut self) {
+        self.popups.close_all();
         let views = std::mem::take(&mut self.views);
         for (id, view) in views {
             self.teardown(&id, &view);
