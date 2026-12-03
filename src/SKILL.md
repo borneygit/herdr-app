@@ -23,6 +23,9 @@ its terminals.
 Browser views use the transient `browser.*` commands listed by `herdr-app commands`.
 Their host-owned snapshots are available to mods through `shared("browser.capabilities")`
 and `shared("browser.state.<id>")`; check mode may return `null` for capabilities.
+File loads resolve symbolic links and preserve query strings and fragments.
+Page property updates preserve `error` until a provisional navigation starts
+or the current navigation finishes successfully.
 
 `app.check_updates` checks for newer releases. Settings reports "Up to date"
 only after a successful check; on failure, check the connection and retry.

@@ -1,4 +1,4 @@
-use super::super::{BrowserEvent, BrowserPageState, policy};
+use super::super::{BrowserEvent, BrowserPageState, BrowserPageUpdate, policy};
 use block2::DynBlock;
 use objc2::{
     DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
@@ -14,6 +14,9 @@ use objc2_web_kit::{
 use std::{cell::RefCell, ffi::c_void, ptr};
 
 const OBSERVED_KEYS: [&str; 5] = ["URL", "title", "loading", "canGoBack", "canGoForward"];
+const URL_ERROR_CANCELLED: isize = -999;
+const FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE: isize = 102;
+const LOCAL_FILE_NAVIGATION_DENIED: &str = "web pages cannot navigate to local file URLs";
 
 pub struct DelegateIvars {
     id: String,
@@ -78,39 +81,39 @@ define_class!(
         }
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
-        fn did_start(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            self.emit(web_view, None);
+        fn did_start(&self, web_view: &WKWebView, navigation: Option<&WKNavigation>) {
+            self.emit(web_view, BrowserPageUpdate::Started(navigation_id(navigation)));
         }
 
         #[unsafe(method(webView:didFinishNavigation:))]
-        fn did_finish(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            self.emit(web_view, None);
+        fn did_finish(&self, web_view: &WKWebView, navigation: Option<&WKNavigation>) {
+            self.emit(web_view, BrowserPageUpdate::Finished(navigation_id(navigation)));
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn did_fail_provisional(
             &self,
             web_view: &WKWebView,
-            _navigation: Option<&WKNavigation>,
+            navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            self.emit_error(web_view, error.localizedDescription().to_string());
+            self.navigation_failed(web_view, navigation, error);
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn did_fail(
             &self,
             web_view: &WKWebView,
-            _navigation: Option<&WKNavigation>,
+            navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            self.emit_error(web_view, error.localizedDescription().to_string());
+            self.navigation_failed(web_view, navigation, error);
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, web_view: &WKWebView) {
             self.clear_file_authorization();
-            self.emit_error(web_view, "web content process terminated".into());
+            self.emit(web_view, BrowserPageUpdate::ProcessTerminated);
         }
     }
 
@@ -148,7 +151,7 @@ define_class!(
             _context: *mut c_void,
         ) {
             if let Some(web_view) = object.and_then(|object| object.downcast_ref::<WKWebView>()) {
-                self.emit(web_view, None);
+                self.emit(web_view, BrowserPageUpdate::Keep);
             }
         }
     }
@@ -194,7 +197,7 @@ impl Delegate {
         }
     }
 
-    fn emit(&self, web_view: &WKWebView, error: Option<String>) {
+    fn emit(&self, web_view: &WKWebView, update: BrowserPageUpdate) {
         // SAFETY: Callbacks and host calls provide a live WKWebView on its main thread.
         // These getters only snapshot state.
         let page = unsafe {
@@ -207,18 +210,36 @@ impl Delegate {
                 loading: web_view.isLoading(),
                 can_go_back: web_view.canGoBack(),
                 can_go_forward: web_view.canGoForward(),
-                error,
             }
         };
         let _ = self.ivars().events.try_send(BrowserEvent {
             id: self.ivars().id.clone(),
             generation: self.ivars().generation,
             page,
+            update,
         });
     }
 
     fn emit_error(&self, web_view: &WKWebView, error: String) {
-        self.emit(web_view, Some(error));
+        self.emit(web_view, BrowserPageUpdate::Set(error));
+    }
+
+    fn navigation_failed(
+        &self,
+        web_view: &WKWebView,
+        navigation: Option<&WKNavigation>,
+        error: &NSError,
+    ) {
+        if is_navigation_interruption(&error.domain().to_string(), error.code()) {
+            return;
+        }
+        self.emit(
+            web_view,
+            BrowserPageUpdate::Failed(
+                navigation_id(navigation),
+                error.localizedDescription().to_string(),
+            ),
+        );
     }
 
     fn navigate_in_place(&self, web_view: &WKWebView, url: &str) {
@@ -227,7 +248,7 @@ impl Delegate {
         let result = match policy::decide_navigation(current_url.as_deref(), url, true) {
             Ok(policy::NavigationDecision::Allow) => super::load_url(web_view, self, url),
             Ok(policy::NavigationDecision::LoadFile(load)) => self.load_file(web_view, &load),
-            Ok(policy::NavigationDecision::Cancel) => Ok(()),
+            Ok(policy::NavigationDecision::Cancel) => Err(LOCAL_FILE_NAVIGATION_DENIED.into()),
             Err(error) => Err(error),
         };
         if let Err(error) = result {
@@ -250,7 +271,10 @@ impl Delegate {
 
     pub fn load_file(&self, view: &WKWebView, load: &policy::FileLoad) -> Result<(), String> {
         let request = self.authorize_file(load)?;
-        super::load_file(view, load, &request);
+        if !super::load_file(view, load, &request) {
+            self.clear_file_authorization();
+            return Err("WebKit could not start the file navigation".into());
+        }
         Ok(())
     }
 
@@ -265,24 +289,58 @@ impl Delegate {
                 handler.call((WKNavigationActionPolicy::Allow,))
             }
             Ok(policy::NavigationDecision::LoadFile(load)) => {
-                let request = self.authorize_file(&load);
                 handler.call((WKNavigationActionPolicy::Cancel,));
-                match request {
-                    Ok(request) => super::load_file(view, &load, &request),
-                    Err(error) => self.emit_error(view, error),
-                }
-            }
-            other => {
-                handler.call((WKNavigationActionPolicy::Cancel,));
-                if let Err(error) = other {
+                if let Err(error) = self.load_file(view, &load) {
                     self.emit_error(view, error);
                 }
+            }
+            Ok(policy::NavigationDecision::Cancel) => {
+                handler.call((WKNavigationActionPolicy::Cancel,));
+                self.emit_error(view, LOCAL_FILE_NAVIGATION_DENIED.into());
+            }
+            Err(error) => {
+                handler.call((WKNavigationActionPolicy::Cancel,));
+                self.emit_error(view, error);
             }
         }
     }
 }
 
+/// WebKit may pass nil for some history loads. Zero keeps those distinct from no active load.
+fn navigation_id(navigation: Option<&WKNavigation>) -> usize {
+    navigation.map_or(0, |navigation| ptr::from_ref(navigation).addr())
+}
+
+/// Policy interruptions include replacing a file request with an authorized local load.
+fn is_navigation_interruption(domain: &str, code: isize) -> bool {
+    matches!(
+        (domain, code),
+        ("NSURLErrorDomain", URL_ERROR_CANCELLED)
+            | ("WebKitErrorDomain", FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE)
+    )
+}
+
 fn url_string(url: Option<Retained<NSURL>>) -> Option<String> {
     url.and_then(|url| url.absoluteString())
         .map(|url| url.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_navigation_interruption;
+
+    #[test]
+    fn only_known_navigation_interruptions_are_ignored() {
+        assert!(is_navigation_interruption("NSURLErrorDomain", -999));
+        assert!(is_navigation_interruption("WebKitErrorDomain", 102));
+        for (domain, code) in [
+            ("NSURLErrorDomain", -1004),
+            ("NSURLErrorDomain", -1003),
+            ("NSURLErrorDomain", 102),
+            ("WebKitErrorDomain", -999),
+            ("WKErrorDomain", 102),
+        ] {
+            assert!(!is_navigation_interruption(domain, code));
+        }
+    }
 }
