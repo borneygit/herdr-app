@@ -1,7 +1,22 @@
 //! Host contract: operations run on the UI thread, callbacks enqueue snapshots.
 
 use serde_json::{Value, json};
-use std::{ffi::c_void, ptr::NonNull};
+use std::{ffi::c_void, path::PathBuf, ptr::NonNull, sync::mpsc};
+
+pub(crate) type BrowserReply = mpsc::Sender<Value>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EvalWorld {
+    Isolated,
+    Page,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EvalRequest {
+    pub script: String,
+    pub timeout_ms: u64,
+    pub world: EvalWorld,
+}
 
 pub(crate) const CAPABILITIES_KEY: &str = "browser.capabilities";
 
@@ -66,7 +81,7 @@ pub(crate) enum HiddenReason {
 }
 
 impl HiddenReason {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Overlay => "overlay",
             Self::SlotHidden => "slot-hidden",
@@ -134,5 +149,12 @@ pub(crate) trait BrowserHost {
     fn blur(&mut self, id: &str) -> Result<(), String>;
     fn native_view(&self, _id: &str) -> Option<NonNull<c_void>> {
         None
+    }
+    fn eval(&mut self, _id: &str, _request: EvalRequest, reply: BrowserReply) {
+        let _ = reply.send(json!({ "error": "browser.eval is not supported on this platform" }));
+    }
+    fn screenshot(&mut self, _id: &str, _path: PathBuf, reply: BrowserReply) {
+        let _ =
+            reply.send(json!({ "error": "browser.screenshot is not supported on this platform" }));
     }
 }

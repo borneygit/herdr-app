@@ -26,6 +26,16 @@ and `shared("browser.state.<id>")`; check mode may return `null` for capabilitie
 File loads resolve symbolic links and preserve query strings and fragments.
 Page property updates preserve `error` until a provisional navigation starts
 or the current navigation finishes successfully.
+For agent automation over the owner-only (`0600`) local control socket (rejected from
+mods and key bindings):
+`browser.list` returns active browser instances (`{browsers: [...]}`);
+`browser.eval {id, script, timeout_ms?, world?}` runs `script` as an async JS function
+body in the main frame of logged-in pages (`return` a JSON-serializable value;
+`timeout_ms` defaults to 10000, max 25000; `world` is `"isolated"` default or `"page"`,
+which shares page globals and cookies; 1 MB result cap); and
+`browser.screenshot {id, path}` saves a PNG of the visible viewport (overwrites existing
+file; relative `path` is resolved by `herdr-app do`; missing parent directories and
+hidden or zero-sized views are rejected).
 
 `app.check_updates` checks for newer releases on demand, even when automatic
 checks are off. When Settings → Updates finds a version available, use

@@ -13,6 +13,7 @@ pub struct Command {
     pub name: &'static str,
     pub args: &'static [Arg],
     pub about: &'static str,
+    pub control_only: bool,
 }
 
 const fn req(name: &'static str) -> Arg {
@@ -24,7 +25,11 @@ const fn opt(name: &'static str) -> Arg {
 }
 
 const fn cmd(name: &'static str, args: &'static [Arg], about: &'static str) -> Command {
-    Command { name, args, about }
+    Command { name, args, about, control_only: false }
+}
+
+const fn control_cmd(name: &'static str, args: &'static [Arg], about: &'static str) -> Command {
+    Command { name, args, about, control_only: true }
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -123,6 +128,9 @@ pub const COMMANDS: &[Command] = &[
     cmd("browser.stop", &[req("id")], "Stop an attached browser load."),
     cmd("browser.focus", &[req("id")], "Focus an attached browser."),
     cmd("browser.destroy", &[req("id")], "Destroy an attached browser."),
+    control_cmd("browser.list", &[], "List active attached browsers and their state (control socket only)."),
+    control_cmd("browser.eval", &[req("id"), req("script"), opt("timeout_ms"), opt("world")], "Evaluate an async JavaScript function body in an attached browser's main frame (use `return`; world: \"isolated\" default or \"page\"; timeout_ms up to 25000; control socket only)."),
+    control_cmd("browser.screenshot", &[req("id"), req("path")], "Save a PNG screenshot of a visible attached browser's viewport to path (control socket only)."),
 ];
 
 pub fn find(name: &str) -> Option<&'static Command> {
@@ -217,7 +225,17 @@ mod tests {
 
     #[test]
     fn malformed_targets_cannot_fall_back_to_the_current_work() {
-        for (name, arg) in [("tab.close", "id"), ("pane.close", "pane"), ("space.close", "id"), ("tab.new", "space"), ("terminal.show", "terminal"), ("pane.swap", "pane"), ("pane.swap", "target")] {
+        for (name, arg) in [
+            ("tab.close", "id"),
+            ("pane.close", "pane"),
+            ("space.close", "id"),
+            ("tab.new", "space"),
+            ("terminal.show", "terminal"),
+            ("pane.swap", "pane"),
+            ("pane.swap", "target"),
+            ("browser.eval", "id"),
+            ("browser.screenshot", "id"),
+        ] {
             let c = find(name).unwrap();
             for value in [json!(123), json!(false), json!([]), json!({"id": "target"})] {
                 let error = validate_args(c, &json!({arg: value})).unwrap_err();
@@ -228,6 +246,14 @@ mod tests {
                 assert!(validate_args(c, &json!({arg: value})).is_ok());
             }
         }
+        // Required browser target ids reject null as missing rather than falling back.
+        for name in ["browser.eval", "browser.screenshot"] {
+            let c = find(name).unwrap();
+            assert!(c.control_only);
+            assert_eq!(missing(c, &json!({ "id": null })), Some("id"));
+            assert_eq!(missing(c, &json!({})), Some("id"));
+        }
+        assert!(find("browser.list").unwrap().control_only);
     }
 
     #[test]

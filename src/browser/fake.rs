@@ -1,9 +1,14 @@
 //! Recording host for command and event-channel tests; no native SDK required.
 
-use super::{BrowserCapabilities, BrowserEvent, BrowserHost, BrowserRect, host_platform};
+use super::{
+    BrowserCapabilities, BrowserEvent, BrowserHost, BrowserRect, BrowserReply, EvalRequest,
+    host_platform,
+};
+use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
+    path::PathBuf,
     ptr::NonNull,
     rc::Rc,
 };
@@ -26,12 +31,22 @@ pub(crate) enum Call {
     SyncFrame(String, BrowserRect, bool),
     Focus(String),
     Blur(String),
+    Eval {
+        id: String,
+        request: EvalRequest,
+    },
+    Screenshot {
+        id: String,
+        path: PathBuf,
+    },
 }
 
 #[derive(Clone)]
 pub(crate) struct FakeBrowserHost {
     pub calls: Rc<RefCell<Vec<Call>>>,
     pub fail_next: Rc<RefCell<Option<String>>>,
+    pub next_eval_reply: Rc<RefCell<Option<Option<Value>>>>,
+    pub next_screenshot_reply: Rc<RefCell<Option<Option<Value>>>>,
     native_views: Rc<Cell<bool>>,
     destroy_observer: DestroyObserver,
     events: async_channel::Sender<BrowserEvent>,
@@ -42,6 +57,8 @@ impl FakeBrowserHost {
         Self {
             calls: Rc::default(),
             fail_next: Rc::default(),
+            next_eval_reply: Rc::default(),
+            next_screenshot_reply: Rc::default(),
             native_views: Rc::default(),
             destroy_observer: Rc::default(),
             events,
@@ -118,5 +135,41 @@ impl BrowserHost for FakeBrowserHost {
     fn native_view(&self, _id: &str) -> Option<NonNull<c_void>> {
         // TestWindow records attachments without dereferencing this pointer; never enable it for a native platform window.
         self.native_views.get().then(NonNull::dangling)
+    }
+
+    fn eval(&mut self, id: &str, request: EvalRequest, reply: BrowserReply) {
+        self.calls.borrow_mut().push(Call::Eval {
+            id: id.into(),
+            request,
+        });
+        match self.next_eval_reply.borrow_mut().take() {
+            Some(Some(value)) => {
+                let _ = reply.send(value);
+            }
+            Some(None) => {
+                // Intentionally drop reply to simulate a closed/crashed WebView.
+            }
+            None => {
+                let _ = reply.send(json!({ "ok": true, "value": Value::Null }));
+            }
+        }
+    }
+
+    fn screenshot(&mut self, id: &str, path: PathBuf, reply: BrowserReply) {
+        self.calls.borrow_mut().push(Call::Screenshot {
+            id: id.into(),
+            path: path.clone(),
+        });
+        match self.next_screenshot_reply.borrow_mut().take() {
+            Some(Some(value)) => {
+                let _ = reply.send(value);
+            }
+            Some(None) => {
+                // Intentionally drop reply to simulate a closed/crashed WebView.
+            }
+            None => {
+                let _ = reply.send(json!({ "ok": true, "path": path.display().to_string() }));
+            }
+        }
     }
 }

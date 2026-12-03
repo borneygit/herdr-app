@@ -3551,10 +3551,36 @@ impl AppWindow {
     /// Runs a command and says what it made or why not. Scripts and agents
     /// (`person: false`) never get a dialog: a missing argument is an error.
     fn run_as(&mut self, name: &str, args: Value, person: bool, window: &mut Window, cx: &mut Context<Self>) -> Value {
-        self.run_command(name, args, person, &mut None, window, cx)
+        let mut no_reply = None;
+        self.run_with_reply(name, args, person, &mut no_reply, window, cx)
+            .unwrap_or_else(|| json!({ "error": format!("{name}: control-only command; use `herdr-app do {name}`") }))
     }
 
-    fn run_command(&mut self, name: &str, mut args: Value, person: bool, reply: &mut Option<std::sync::mpsc::Sender<Value>>, window: &mut Window, cx: &mut Context<Self>) -> Value {
+    fn run_control(
+        &mut self,
+        name: &str,
+        args: Value,
+        reply: std::sync::mpsc::Sender<Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut reply = Some(reply);
+        if let Some(response) = self.run_with_reply(name, args, false, &mut reply, window, cx)
+            && let Some(tx) = reply
+        {
+            let _ = tx.send(response);
+        }
+    }
+
+    fn run_with_reply(
+        &mut self,
+        name: &str,
+        mut args: Value,
+        person: bool,
+        reply: &mut Option<std::sync::mpsc::Sender<Value>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Value> {
         // A mod someone edited under 0.1.0 still says project.* / context.*.
         let current = crate::keys::current(name);
         let name = current.as_str();
@@ -3563,44 +3589,47 @@ impl AppWindow {
             && let Some(c) = crate::commands::find(n)
         {
             if let Err(error) = crate::commands::validate_args(c, &args) {
-                return json!({ "error": error });
+                return Some(json!({ "error": error }));
             }
             if c.args.is_empty() {
-                return json!({ "error": format!("{n}: unexpected shorthand argument; valid arguments: none") });
+                return Some(json!({ "error": format!("{n}: unexpected shorthand argument; valid arguments: none") }));
             }
             let mut short = crate::commands::shorthand(c, v);
             if let (Some(s), Some(extra)) = (short.as_object_mut(), args.as_object()) {
                 s.extend(extra.clone());
             }
             args = short;
-            return self.run_command(n, args, person, reply, window, cx);
+            return self.run_with_reply(n, args, person, reply, window, cx);
         }
         let Some(command) = crate::commands::find(name) else {
             // `<mod>.<command>` goes to that mod's nextCommand().
             if let Some((m, c)) = name.split_once('.')
                 && mods::send_command(m, c)
             {
-                return json!({ "ok": true });
+                return Some(json!({ "ok": true }));
             }
             tracing::warn!("unknown command {name:?}");
-            return json!({ "error": format!("unknown command {name:?}: see `herdr-app commands`; a mod's are <mod>.<command> and need the mod loaded") });
+            return Some(json!({ "error": format!("unknown command {name:?}: see `herdr-app commands`; a mod's are <mod>.<command> and need the mod loaded") }));
         };
+        if command.control_only && (person || reply.is_none()) {
+            return Some(json!({ "error": format!("{name}: control-only command; use `herdr-app do {name}`") }));
+        }
         if let Err(error) = crate::commands::validate_args(command, &args) {
-            return json!({ "error": error });
+            return Some(json!({ "error": error }));
         }
         // pane.go from a mod block starts at the block, not at the terminal block focused before it.
         if terminal_block(self.shown_chrome(), self.focused_pane.as_deref()).is_some()
             && needs_model_pane(name, &args)
             && !(name == "pane.go" && self.focused_block.is_some())
         {
-            return json!({ "error": "a terminal layout block is focused, not a pane; focus a pane or pass an explicit pane id" });
+            return Some(json!({ "error": "a terminal layout block is focused, not a pane; focus a pane or pass an explicit pane id" }));
         }
         if person && name.ends_with(".rename") && args.get("name").is_none_or(Value::is_null) {
             self.ask_name(name, args, window, cx);
-            return json!({ "asked": "name" });
+            return Some(json!({ "asked": "name" }));
         }
         if let Some(arg) = crate::commands::missing(command, &args) {
-            return json!({ "error": format!("{name} needs {arg}") });
+            return Some(json!({ "error": format!("{name} needs {arg}") }));
         }
         if person {
             crate::telemetry::command(command.name);
@@ -3616,30 +3645,30 @@ impl AppWindow {
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
                 else { target.and_then(|s| s.machine.as_deref()) };
-            if let Err(error) = self.require_document(machine) { return json!({"error":error}); }
+            if let Err(error) = self.require_document(machine) { return Some(json!({"error":error})); }
         }
         if name == "layout.resize"
             && let Some(space) = Self::arg(&args, "id").and_then(|id| self.model.space_of(id))
             && let Err(error) = self.require_document(space.machine.as_deref())
-        { return json!({"error":error}); }
+        { return Some(json!({"error":error})); }
         match self.prepare_launch(name, &args, person, window) {
             Ok(Some(launch)) => {
                 if let Err(error) = self.require_document(launch.machine.as_deref()) {
-                    return json!({"error": error});
+                    return Some(json!({"error": error}));
                 }
                 self.start_launch(launch, name, reply.take(), window, cx);
-                return json!({"ok": true});
+                return Some(json!({"ok": true}));
             }
             Ok(None) => {}
-            Err(error) => return json!({"error": error}),
+            Err(error) => return Some(json!({"error": error})),
         }
         self.reply = None;
         if name.starts_with("browser.") {
-            return self.run_browser(window, name, &args, cx);
+            return self.run_browser(window, name, &args, reply, cx);
         }
         self.dispatch(name, &args, person, window, cx);
         self.flush_documents(false, window, cx);
-        self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
+        Some(self.reply.take().unwrap_or_else(|| json!({ "ok": true })))
     }
 
     fn split_axis(args: &Value) -> Result<Axis, String> {
@@ -4856,21 +4885,28 @@ impl AppWindow {
             Request::SetBadge(text) => self.dock_badge.apply_mod(text),
             Request::Refresh => self.refresh_mods(cx),
             Request::Control { cmd, reply } => {
-                let mut reply = Some(reply);
-                let value = if let Some(name) = cmd.get("do").and_then(Value::as_str) {
-                    let args = cmd.get("args").cloned().unwrap_or(Value::Null);
-                    self.run_command(name, args, false, &mut reply, window, cx)
-                } else {
-                    self.control(cmd, window, cx)
-                };
-                if let Some(reply) = reply {
-                    let _ = reply.send(value);
-                }
+                self.control(cmd, reply, window, cx);
             }
         }
     }
 
-    fn control(&mut self, cmd: Value, window: &mut Window, cx: &mut Context<Self>) -> Value {
+    fn control(
+        &mut self,
+        cmd: Value,
+        reply: std::sync::mpsc::Sender<Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(name) = cmd.get("do").and_then(Value::as_str) {
+            let args = cmd.get("args").cloned().unwrap_or(Value::Null);
+            self.run_control(name, args, reply, window, cx);
+            return;
+        }
+        let response = self.control_sync(cmd, window, cx);
+        let _ = reply.send(response);
+    }
+
+    fn control_sync(&mut self, cmd: Value, window: &mut Window, cx: &mut Context<Self>) -> Value {
         if cmd.get("commands").is_some() {
             return crate::commands::listing();
         }
@@ -11013,7 +11049,7 @@ export default class ChatProbe extends View {
             assert!(this.copies.contains_key("p1#view"), "in-place view copy mounted");
             assert_eq!(this.pane_views.get("p1").map(|v| v.name.as_str()), Some("chat-probe"));
             assert_eq!(crate::mirror::Document::capture(&this.model, None), before_doc, "mirror schema untouched");
-            let status = this.control(json!({ "status": true }), window, cx);
+            let status = this.control_sync(json!({ "status": true }), window, cx);
             assert_eq!(status["pane_views"]["p1"], "chat-probe");
         });
         settle(cx);
@@ -11094,6 +11130,64 @@ export default class ChatProbe extends View {
             assert!(close_r.get("error").is_none(), "{close_r}");
             assert!(!this.pane_views.contains_key("p2"));
             assert!(!this.copies.contains_key("p2#view"));
+        });
+    }
+
+    #[test]
+    fn control_only_browser_commands_are_rejected_from_mods_and_person_paths() {
+        in_own_process("control_only_browser_commands");
+    }
+
+    #[gpui::test]
+    fn control_only_browser_commands(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("control_only_browser_commands") {
+            return;
+        }
+        let probe = r#"import { View, div } from "gpui-kit";
+import { commands, run, setShared } from "herdr";
+
+export default class Probe extends View {
+  render() {
+    const names = commands().map(c => c.name);
+    const errors = {};
+    for (const name of ["browser.list", "browser.eval", "browser.screenshot"]) {
+      try {
+        run(name, {});
+        errors[name] = "allowed";
+      } catch (err) {
+        errors[name] = String(err);
+      }
+    }
+    setShared("controlOnly.visible", names.filter(n => n === "browser.list" || n === "browser.eval" || n === "browser.screenshot"));
+    setShared("controlOnly.errors", errors);
+    return div();
+  }
+}
+"#;
+        let layout = json!({ "id": "root", "type": "row", "children": [
+            { "id": "probe", "type": "block", "content": { "mod": "control-only-probe" } }
+        ] });
+        let (view, cx) = open_window(cx, "control-only-probe", probe, layout);
+        cx.run_until_parked();
+
+        assert_eq!(crate::mods::shared("controlOnly.visible"), Some(json!([])));
+        let errors = crate::mods::shared("controlOnly.errors").unwrap();
+        for name in ["browser.list", "browser.eval", "browser.screenshot"] {
+            let msg = errors[name].as_str().unwrap_or("");
+            assert!(msg.contains("control-only"), "{name}: {msg}");
+        }
+
+        // Direct person / mod-dispatch run_as must also reject control-only commands,
+        // while the control-socket entry (`control`) accepts `browser.list`.
+        view.update_in(cx, |this, window, cx| {
+            for person in [true, false] {
+                let r = this.run_as("browser.list", Value::Null, person, window, cx);
+                assert!(r["error"].as_str().unwrap_or("").contains("control-only"), "{r}");
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            this.control(json!({ "do": "browser.list" }), tx, window, cx);
+            assert_eq!(rx.recv().unwrap(), json!({ "browsers": [] }));
         });
     }
 }

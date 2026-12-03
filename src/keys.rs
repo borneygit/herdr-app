@@ -73,6 +73,9 @@ impl CommandBinding {
             .ok_or("key binding command must be a string")?;
         let name = current(name);
         let command = crate::commands::find(&name).ok_or_else(|| format!("unknown key binding command {name:?}"))?;
+        if command.control_only {
+            return Err(format!("{name}: control-only command cannot be bound to a key"));
+        }
         let args = self.value.get("args").cloned().unwrap_or_else(|| json!({}));
         if !args.is_object() {
             return Err(format!("{name}: key binding args must be an object"));
@@ -257,6 +260,19 @@ pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
                 }
                 if !valid_action(action) {
                     problems.push(format!("{section}.{keys}: unknown action {action:?}"));
+                    continue;
+                }
+                let base = action.split_once(':').map_or(action.as_str(), |(n, _)| n);
+                if crate::commands::find(base).is_some_and(|c| c.control_only) {
+                    problems.push(format!("{section}.{keys}: {base}: control-only command cannot be bound to a key"));
+                    continue;
+                }
+            } else if let Binding::Object(value) = action
+                && let Some(name) = value.get("command").and_then(serde_json::Value::as_str)
+            {
+                let resolved = current(name);
+                if crate::commands::find(&resolved).is_some_and(|c| c.control_only) {
+                    problems.push(format!("{section}.{keys}: {resolved}: control-only command cannot be bound to a key"));
                     continue;
                 }
             }
@@ -497,6 +513,21 @@ mod tests {
     fn shipped_keys_load(cx: &mut gpui::TestAppContext) {
         for keys in [include_str!("../defaults/keys.json"), include_str!("../defaults/keys.macos.json")] {
             assert_eq!(cx.read(|cx| super::parse(keys, cx)).err(), None);
+        }
+    }
+
+    #[gpui::test]
+    fn control_only_commands_cannot_be_bound_to_keys(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        for command in ["browser.list", "browser.eval", "browser.screenshot"] {
+            let error = cx
+                .read(|cx| super::parse(&json!({"global": {"f6": command}}).to_string(), cx))
+                .unwrap_err();
+            assert!(error.contains("control-only"), "{command}: {error}");
+            let object_error = cx
+                .read(|cx| super::parse(&json!({"global": {"f6": {"command": command}}}).to_string(), cx))
+                .unwrap_err();
+            assert!(object_error.contains("control-only"), "{command} object: {object_error}");
         }
     }
 
