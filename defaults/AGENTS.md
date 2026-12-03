@@ -783,13 +783,19 @@ The main ones:
   `browser.stop {id}`, `browser.focus {id}` and `browser.destroy {id}` for its
   lifecycle. `browser.attach` and `browser.navigate` accept only `http`, `https`,
   `about`, and local `file` URLs. A `file://` URL must point to an existing local
-  path. Read access is limited to its containing directory or to the target
+  path. The browser resolves symbolic links before loading, preserves the query
+  and fragment, and reports the loaded URL in `browser.state.<id>.url`.
+  Read access is limited to the resolved path's containing directory or to the target
   itself if that directory is too broad. Protected broad directories cannot
   be loaded directly. Non-file pages cannot navigate to `file://` URLs.
   `target="_blank"` and `window.open` navigate in the same instance.
   `browser.focus` returns an error if the instance is hidden or pending
   destruction. Read `shared("browser.capabilities")` and
-  `shared("browser.state.<id>")` for snapshots; in `herdr-app check`, capabilities
+  `shared("browser.state.<id>")` for snapshots. Navigation failures, policy
+  rejections, and WebContent process termination set `error`. Page property
+  updates preserve it. A new provisional navigation or a successful finish
+  clears it. Canceled and superseded navigations leave it unchanged.
+  In `herdr-app check`, capabilities
   may be `null` because no window host is running. A view hides automatically
   when its slot is not rendered (`slot-hidden`), a non-Toast overlay is open
   (`overlay`), or the window is hidden (`window-hidden`), and is destroyed when

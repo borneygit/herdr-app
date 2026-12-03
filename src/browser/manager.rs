@@ -2,8 +2,8 @@
 
 use super::geometry::{content_rect, hidden_reason};
 use super::{
-    BrowserEvent, BrowserHost, BrowserInsets, BrowserInstanceState, BrowserPageState, BrowserRect,
-    HiddenReason, args, state_key,
+    BrowserEvent, BrowserHost, BrowserInsets, BrowserInstanceState, BrowserPageState,
+    BrowserPageUpdate, BrowserRect, HiddenReason, args, state_key,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -18,6 +18,7 @@ struct Instance {
     sent_frame: Option<(BrowserRect, bool)>,
     last_sync_error: Option<String>,
     pending_destroy: bool,
+    active_navigation: Option<usize>,
 }
 
 pub(crate) struct BrowserManager {
@@ -163,6 +164,7 @@ impl BrowserManager {
                 url: url.into(),
                 ..Default::default()
             },
+            error: None,
             visible: false,
             hidden_reason: Some(HiddenReason::SlotHidden),
         };
@@ -176,6 +178,7 @@ impl BrowserManager {
                 sent_frame: None,
                 last_sync_error: None,
                 pending_destroy: false,
+                active_navigation: None,
             },
         );
         Ok(updates)
@@ -308,11 +311,17 @@ impl BrowserManager {
             if event.generation != instance.generation {
                 continue;
             }
+            if let BrowserPageUpdate::Finished(id) | BrowserPageUpdate::Failed(id, _) =
+                &event.update
+                && instance.active_navigation != Some(*id)
+            {
+                continue;
+            }
             before
                 .entry(event.id)
                 .or_insert_with(|| instance.state.value());
-            let state = &mut instance.state;
-            state.page = event.page;
+            instance.state.page = event.page;
+            instance.apply_page_update(event.update);
         }
         before
             .into_iter()
@@ -338,6 +347,29 @@ impl BrowserManager {
 }
 
 impl Instance {
+    fn apply_page_update(&mut self, update: BrowserPageUpdate) {
+        match update {
+            BrowserPageUpdate::Keep => {}
+            BrowserPageUpdate::Set(error) => self.state.error = Some(error),
+            BrowserPageUpdate::Started(id) => {
+                self.active_navigation = Some(id);
+                self.state.error = None;
+            }
+            BrowserPageUpdate::Finished(_) => {
+                self.active_navigation = None;
+                self.state.error = None;
+            }
+            BrowserPageUpdate::Failed(_, error) => {
+                self.active_navigation = None;
+                self.state.error = Some(error);
+            }
+            BrowserPageUpdate::ProcessTerminated => {
+                self.active_navigation = None;
+                self.state.error = Some("web content process terminated".into());
+            }
+        }
+    }
+
     fn sync_frame(
         &mut self,
         host: &mut dyn BrowserHost,
