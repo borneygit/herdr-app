@@ -1,4 +1,5 @@
 use super::super::{BrowserEvent, BrowserPageState, BrowserPageUpdate, policy};
+use super::popup::{self, PopupRegistry};
 use block2::DynBlock;
 use objc2::{
     DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
@@ -23,6 +24,7 @@ pub struct DelegateIvars {
     generation: u64,
     events: async_channel::Sender<BrowserEvent>,
     file_gate: RefCell<policy::FileNavigationGate>,
+    popups: PopupRegistry,
 }
 
 define_class!(
@@ -52,16 +54,33 @@ define_class!(
                     navigation_action.navigationType(),
                 )
             };
-            let Some(target_url) = url_string(request.URL()) else {
+            let target_url = url_string(request.URL());
+            if target_frame.is_none() {
+                if navigation_type == WKNavigationType::LinkActivated {
+                    decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                    if let Some(target_url) = target_url {
+                        self.navigate_in_place(web_view, &target_url);
+                    } else {
+                        self.emit_error(web_view, "navigation request has no URL".into());
+                    }
+                    return;
+                }
+                // SAFETY: The borrowed web view is live on the main thread.
+                let current_url = url_string(unsafe { web_view.URL() });
+                match popup::validate_popup_url(current_url.as_deref(), target_url.as_deref()) {
+                    Ok(()) => decision_handler.call((WKNavigationActionPolicy::Allow,)),
+                    Err(error) => {
+                        decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                        self.emit_error(web_view, error);
+                    }
+                }
+                return;
+            }
+            let Some(target_url) = target_url else {
                 decision_handler.call((WKNavigationActionPolicy::Cancel,));
                 self.emit_error(web_view, "navigation request has no URL".into());
                 return;
             };
-            if target_frame.is_none() {
-                decision_handler.call((WKNavigationActionPolicy::Cancel,));
-                self.navigate_in_place(web_view, &target_url);
-                return;
-            }
             // SAFETY: The retained frame and borrowed web view are live on the main thread.
             let (main_frame, current_url) = unsafe {
                 (
@@ -117,7 +136,7 @@ define_class!(
         }
     }
 
-    // SAFETY: The selector matches WKUIDelegate; nil transfers no new view.
+    // SAFETY: Selectors match WKUIDelegate; script popups open in a native child window.
     unsafe impl WKUIDelegate for Delegate {
         #[unsafe(method_id(
             webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:
@@ -125,19 +144,11 @@ define_class!(
         fn create_web_view(
             &self,
             web_view: &WKWebView,
-            _configuration: &WKWebViewConfiguration,
+            configuration: &WKWebViewConfiguration,
             navigation_action: &WKNavigationAction,
-            _window_features: &WKWindowFeatures,
+            window_features: &WKWindowFeatures,
         ) -> Option<Retained<WKWebView>> {
-            // SAFETY: WebKit lends a valid navigation action for this main-thread callback.
-            let request = unsafe { navigation_action.request() };
-            let url = url_string(request.URL());
-            if let Some(url) = url {
-                self.navigate_in_place(web_view, &url);
-            } else {
-                self.emit_error(web_view, "new-window request has no URL".into());
-            }
-            None
+            self.handle_create_web_view(web_view, configuration, navigation_action, window_features)
         }
     }
 
@@ -158,10 +169,11 @@ define_class!(
 );
 
 impl Delegate {
-    pub fn new(
+    pub(super) fn new(
         id: &str,
         generation: u64,
         events: async_channel::Sender<BrowserEvent>,
+        popups: PopupRegistry,
         marker: objc2::MainThreadMarker,
     ) -> Retained<Self> {
         let this = Self::alloc(marker).set_ivars(DelegateIvars {
@@ -169,6 +181,7 @@ impl Delegate {
             generation,
             events,
             file_gate: RefCell::default(),
+            popups,
         });
         // SAFETY: NSObject's init initializes the allocated subclass after its Rust ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -240,6 +253,50 @@ impl Delegate {
                 error.localizedDescription().to_string(),
             ),
         );
+    }
+
+    fn handle_create_web_view(
+        &self,
+        web_view: &WKWebView,
+        configuration: &WKWebViewConfiguration,
+        navigation_action: &WKNavigationAction,
+        window_features: &WKWindowFeatures,
+    ) -> Option<Retained<WKWebView>> {
+        // SAFETY: WebKit lends a valid navigation action for this main-thread callback.
+        let (request, navigation_type, current_url) = unsafe {
+            (
+                navigation_action.request(),
+                navigation_action.navigationType(),
+                url_string(web_view.URL()),
+            )
+        };
+        let url = url_string(request.URL());
+        if navigation_type == WKNavigationType::LinkActivated {
+            if let Some(url) = url {
+                self.navigate_in_place(web_view, &url);
+            } else {
+                self.emit_error(web_view, "new-window request has no URL".into());
+            }
+            return None;
+        }
+        if let Err(error) = popup::validate_popup_url(current_url.as_deref(), url.as_deref()) {
+            self.emit_error(web_view, error);
+            return None;
+        }
+        if let Some(child) = self.ivars().popups.open(
+            &self.ivars().id,
+            web_view,
+            configuration,
+            window_features,
+            url.as_deref(),
+            self.mtm(),
+        ) {
+            return Some(child);
+        }
+        if let Some(url) = url {
+            self.navigate_in_place(web_view, &url);
+        }
+        None
     }
 
     fn navigate_in_place(&self, web_view: &WKWebView, url: &str) {
