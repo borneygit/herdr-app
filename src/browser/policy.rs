@@ -165,8 +165,16 @@ pub(crate) fn prepare_file_load(url: &Url) -> Result<FileLoad, String> {
     } else {
         parent.to_path_buf()
     };
+    let mut request_url = if metadata.is_dir() && url.path().ends_with('/') {
+        Url::from_directory_path(&path)
+    } else {
+        Url::from_file_path(&path)
+    }
+    .map_err(|()| "resolved path could not be represented as a file URL".to_owned())?;
+    request_url.set_query(url.query());
+    request_url.set_fragment(url.fragment());
     Ok(FileLoad {
-        request_url: url.to_string(),
+        request_url: request_url.into(),
         path,
         read_access,
     })
@@ -267,6 +275,7 @@ mod tests {
     #[test]
     fn file_url_preserves_query_and_fragment_and_authorizes_siblings() {
         let (root, page, assets) = fixture();
+        let page = page.canonicalize().unwrap();
         let url = Url::from_file_path(&page).unwrap().to_string() + "?mode=read#intro";
         let decision = decide_navigation(Some("file:///old.html"), &url, true).unwrap();
         let NavigationDecision::LoadFile(load) = &decision else {
@@ -293,18 +302,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn file_url_resolves_symlinks() {
-        let (root, page, _) = fixture();
-        let link = root.join("link.html");
-        std::os::unix::fs::symlink(&page, &link).unwrap();
-        let url = Url::from_file_path(&link).unwrap().to_string();
-        let NavigationDecision::LoadFile(load) =
-            decide_navigation(Some("file:///old.html"), &url, true).unwrap()
-        else {
-            panic!("expected file load")
-        };
-        assert_eq!(load.path, page.canonicalize().unwrap());
-        let _ = fs::remove_dir_all(root);
+    fn symlinked_file_urls_authorize_only_the_canonical_request_once() {
+        let (root, _, assets) = fixture();
+        let page = assets.join("用户 guide.html");
+        fs::write(&page, "<html></html>").unwrap();
+        let file_link = root.join("link.html");
+        let dir_link = root.join("linked-assets");
+        std::os::unix::fs::symlink(&page, &file_link).unwrap();
+        std::os::unix::fs::symlink(&assets, &dir_link).unwrap();
+
+        let canonical = page.canonicalize().unwrap();
+        let suffix = "?mode=read%20only#intro%2Fsection";
+        let expected = Url::from_file_path(&canonical).unwrap().to_string() + suffix;
+        let loads = [file_link, dir_link.join(page.file_name().unwrap())].map(|link| {
+            let original = Url::from_file_path(link).unwrap().to_string() + suffix;
+            let load = prepare_file_load(&Url::parse(&original).unwrap()).unwrap();
+            (original, load)
+        });
+        fs::remove_dir_all(root).unwrap();
+
+        for (original, load) in loads {
+            assert_eq!(load.request_url, expected);
+            assert_eq!(load.path, canonical);
+            assert_eq!(load.read_access, canonical.parent().unwrap());
+            let mut gate = FileNavigationGate::default();
+            gate.authorize(&load.request_url);
+            assert!(!gate.consume(&original));
+            assert_eq!(
+                gate.decide(
+                    Some("about:blank"),
+                    &expected,
+                    true,
+                    NavigationKind::Ordinary,
+                ),
+                Ok(NavigationDecision::Allow),
+            );
+            assert!(!gate.consume(&expected));
+        }
     }
 
     #[test]
@@ -334,6 +368,10 @@ mod tests {
             Err(error) => panic!("{error}"),
         };
         assert_eq!(load.read_access, broad_page.path.canonicalize().unwrap());
+        assert_eq!(
+            load.request_url,
+            Url::from_file_path(&load.read_access).unwrap().as_str()
+        );
         assert!(prepare_file_load(&Url::from_file_path(Path::new("/")).unwrap()).is_err());
     }
 
@@ -398,14 +436,14 @@ mod tests {
         assert_eq!(
             gate.decide(
                 Some(&first_url),
-                &second_url,
+                &load.request_url,
                 true,
                 NavigationKind::Ordinary
             )
             .unwrap(),
             NavigationDecision::Allow
         );
-        assert!(!gate.consume(&second_url));
+        assert!(!gate.consume(&load.request_url));
         let _ = fs::remove_dir_all(root);
     }
 
