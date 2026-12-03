@@ -76,6 +76,7 @@ pub(crate) struct BrowserInsets {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum HiddenReason {
     Overlay,
+    Hidden,
     SlotHidden,
     WindowHidden,
 }
@@ -84,6 +85,7 @@ impl HiddenReason {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Overlay => "overlay",
+            Self::Hidden => "hidden",
             Self::SlotHidden => "slot-hidden",
             Self::WindowHidden => "window-hidden",
         }

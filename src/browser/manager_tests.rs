@@ -1091,3 +1091,130 @@ fn browser_screenshot_requires_visible_instance_and_absolute_png_path() {
         }]
     );
 }
+
+#[test]
+fn attach_hidden_keeps_sibling_alive_and_toggles_visibility_without_recreating() {
+    let (sender, _receiver) = async_channel::unbounded();
+    let host = FakeBrowserHost::new(sender);
+    let mut manager = BrowserManager::new(Box::new(host.clone()));
+    let bounds = BTreeMap::from([(
+        "sidebar".into(),
+        BrowserRect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 600.0,
+        },
+    )]);
+
+    assert_eq!(
+        manager.command(
+            "browser.attach",
+            &json!({"id": "tab-a", "slot": "sidebar", "hidden": "yes"})
+        ),
+        Err("hidden must be a boolean".into())
+    );
+
+    let updates = manager
+        .command(
+            "browser.attach",
+            &json!({"id": "tab-a", "slot": "sidebar", "url": "https://a.example"}),
+        )
+        .unwrap();
+    assert_eq!(updates[0].1.as_ref().unwrap()["hiddenReason"], "slot-hidden");
+
+    let updates = manager
+        .command(
+            "browser.attach",
+            &json!({"id": "tab-b", "slot": "sidebar", "url": "https://b.example", "hidden": true}),
+        )
+        .unwrap();
+    assert_eq!(updates[0].1.as_ref().unwrap()["visible"], false);
+    assert_eq!(updates[0].1.as_ref().unwrap()["hiddenReason"], "hidden");
+
+    let gen_a = manager.generation("tab-a");
+    let gen_b = manager.generation("tab-b");
+    assert!(manager.has_slot("sidebar"));
+    assert_eq!(
+        manager.slot_instances("sidebar").map(|(id, _)| id).collect::<Vec<_>>(),
+        vec!["tab-a"]
+    );
+
+    // Reconcile frame: tab-a visible, tab-b stays hidden with reason "hidden".
+    let (updates, errors) = manager.reconcile_frame(&bounds, true, false);
+    assert!(errors.is_empty());
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].0, "browser.state.tab-a");
+    assert_eq!(updates[0].1.as_ref().unwrap()["visible"], true);
+    assert_eq!(updates[0].1.as_ref().unwrap()["hiddenReason"], json!(null));
+
+    // Focus and screenshot reject hidden instance.
+    assert!(manager.command("browser.focus", &json!({"id": "tab-b"})).is_err());
+    let abs_png = std::env::temp_dir().join("herdr-hidden-tab.png");
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager.screenshot(
+        &json!({"id": "tab-b", "path": abs_png.to_string_lossy()}),
+        tx,
+    );
+    assert!(rx.recv().unwrap()["error"].as_str().unwrap().contains("hidden"));
+
+    // Omitting `hidden` on rebind preserves existing hidden state (does not unhide tab-b).
+    host.calls.borrow_mut().clear();
+    let updates = manager
+        .command("browser.attach", &json!({"id": "tab-b", "slot": "sidebar-2"}))
+        .unwrap();
+    assert_eq!(updates[0].1.as_ref().unwrap()["slot"], "sidebar-2");
+    assert_eq!(updates[0].1.as_ref().unwrap()["hiddenReason"], "hidden");
+    assert!(manager.is_hidden("tab-b"));
+    assert!(manager.has_slot("sidebar-2"));
+    assert!(manager.slot_instances("sidebar-2").next().is_none());
+
+    // Move tab-b back to sidebar, hide tab-a and unhide tab-b: zero create/destroy.
+    let updates = manager
+        .command("browser.attach", &json!({"id": "tab-a", "slot": "sidebar", "hidden": true}))
+        .unwrap();
+    assert_eq!(updates[0].1.as_ref().unwrap()["visible"], false);
+    assert_eq!(updates[0].1.as_ref().unwrap()["hiddenReason"], "hidden");
+    let updates = manager
+        .command("browser.attach", &json!({"id": "tab-b", "slot": "sidebar", "hidden": false}))
+        .unwrap();
+    assert_eq!(updates[0].1.as_ref().unwrap()["visible"], false);
+    assert_eq!(updates[0].1.as_ref().unwrap()["hiddenReason"], "slot-hidden");
+    assert_eq!(manager.generation("tab-a"), gen_a);
+    assert_eq!(manager.generation("tab-b"), gen_b);
+    assert!(
+        !host
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| matches!(call, Call::Create { .. } | Call::Destroy(_)))
+    );
+
+    let (updates, errors) = manager.reconcile_frame(&bounds, true, false);
+    assert!(errors.is_empty());
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].0, "browser.state.tab-b");
+    assert_eq!(updates[0].1.as_ref().unwrap()["visible"], true);
+    assert!(
+        host.calls
+            .borrow()
+            .contains(&Call::SyncFrame("tab-a".into(), bounds["sidebar"], false))
+    );
+    assert!(
+        host.calls
+            .borrow()
+            .contains(&Call::SyncFrame("tab-b".into(), bounds["sidebar"], true))
+    );
+
+    // Priority order: window-hidden > overlay > hidden > slot-hidden.
+    let (updates, _) = manager.reconcile_frame(&bounds, true, true);
+    assert!(updates.iter().any(|(k, v)| k == "browser.state.tab-a" && v.as_ref().unwrap()["hiddenReason"] == "overlay"));
+    let (updates, _) = manager.reconcile_frame(&bounds, false, true);
+    assert!(updates.iter().any(|(k, v)| k == "browser.state.tab-a" && v.as_ref().unwrap()["hiddenReason"] == "window-hidden"));
+
+    // Leaving layout destroys both visible and hidden instances on that slot.
+    let (updates, errors) = manager.reconcile_owned(&HashSet::new());
+    assert!(errors.is_empty());
+    assert_eq!(updates.len(), 2);
+    assert!(!manager.has_slot("sidebar"));
+}

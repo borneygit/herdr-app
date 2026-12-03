@@ -80,6 +80,14 @@ pub(super) fn insets(args: &Value) -> Result<BrowserInsets, String> {
     })
 }
 
+pub(super) fn hidden(args: &Value) -> Result<Option<bool>, String> {
+    match args.get("hidden") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err("hidden must be a boolean".into()),
+    }
+}
+
 pub(super) fn script(args: &Value) -> Result<&str, String> {
     let script = string(args, "script")?;
     if script.trim().is_empty() {

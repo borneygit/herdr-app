@@ -19,6 +19,7 @@ pub(crate) fn content_rect(rect: BrowserRect, insets: BrowserInsets) -> Option<B
 pub(crate) fn hidden_reason(
     window_visible: bool,
     overlay_visible: bool,
+    instance_hidden: bool,
     slot_painted: bool,
     content_visible: bool,
 ) -> Option<HiddenReason> {
@@ -26,6 +27,8 @@ pub(crate) fn hidden_reason(
         Some(HiddenReason::WindowHidden)
     } else if overlay_visible {
         Some(HiddenReason::Overlay)
+    } else if instance_hidden {
+        Some(HiddenReason::Hidden)
     } else if !slot_painted || !content_visible {
         Some(HiddenReason::SlotHidden)
     } else {

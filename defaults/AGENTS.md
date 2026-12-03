@@ -776,9 +776,10 @@ Target IDs (`id`, `pane`, `space`, `terminal`) must be strings. Other non-null
 types are rejected before a current-target default applies; null means omitted.
 The main ones:
 
-- Browser views are transient host-owned instances. `browser.attach {id, slot, url?, insets?}`
+- Browser views are transient host-owned instances. `browser.attach {id, slot, url?, insets?, hidden?}`
   creates or rebinds one (`url` defaults to `about:blank`; `insets` is
-  `{top,right,bottom,left}`); use `browser.navigate {id, url}`,
+  `{top,right,bottom,left}`; `hidden` is a boolean defaulting to `false` on creation and
+  preserved when omitted on rebind, keeping the view alive while detaching it from its slot); use `browser.navigate {id, url}`,
   `browser.back {id}`, `browser.forward {id}`, `browser.reload {id}`,
   `browser.stop {id}`, `browser.focus {id}` and `browser.destroy {id}` for its
   lifecycle. `browser.attach` and `browser.navigate` accept only `http`, `https`,
@@ -807,7 +808,8 @@ The main ones:
   clears it. Canceled and superseded navigations leave it unchanged.
   In `herdr-app check`, capabilities
   may be `null` because no window host is running. A view hides automatically
-  when its slot is not rendered (`slot-hidden`), a non-Toast overlay is open
+  when its slot is not rendered (`slot-hidden`), it is explicitly hidden via
+  `browser.attach` (`hidden`), a non-Toast overlay is open
   (`overlay`), or the window is hidden (`window-hidden`), and is destroyed when
   its slot leaves the window by closing a pane/tab or switching layouts.
 

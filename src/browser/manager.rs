@@ -15,6 +15,7 @@ struct Instance {
     generation: u64,
     state: BrowserInstanceState,
     insets: BrowserInsets,
+    hidden: bool,
     sent_frame: Option<(BrowserRect, bool)>,
     last_sync_error: Option<String>,
     pending_destroy: bool,
@@ -137,9 +138,13 @@ impl BrowserManager {
 
     pub fn slot_instances(&self, slot: &str) -> impl Iterator<Item = (&str, u64)> {
         self.instances.iter().filter_map(move |(id, instance)| {
-            (!instance.pending_destroy && instance.state.slot == slot)
+            (!instance.pending_destroy && !instance.hidden && instance.state.slot == slot)
                 .then_some((id.as_str(), instance.generation))
         })
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.instances.get(id).is_some_and(|instance| instance.hidden)
     }
 
     pub fn slot(&self, id: &str) -> Option<&str> {
@@ -231,10 +236,12 @@ impl BrowserManager {
             "about:blank"
         };
         let insets = args::insets(arguments)?;
+        let hidden = args::hidden(arguments)?;
         super::policy::validate_command_url(url)?;
         if self.instances.contains_key(id) {
-            return self.rebind(id, slot, url, insets, arguments.get("url").is_some());
+            return self.rebind(id, slot, url, insets, hidden, arguments.get("url").is_some());
         }
+        let hidden = hidden.unwrap_or(false);
         self.generation = self
             .generation
             .checked_add(1)
@@ -249,7 +256,11 @@ impl BrowserManager {
             },
             error: None,
             visible: false,
-            hidden_reason: Some(HiddenReason::SlotHidden),
+            hidden_reason: Some(if hidden {
+                HiddenReason::Hidden
+            } else {
+                HiddenReason::SlotHidden
+            }),
         };
         let updates = vec![(state_key(id), Some(state.value()))];
         self.instances.insert(
@@ -258,6 +269,7 @@ impl BrowserManager {
                 generation: self.generation,
                 state,
                 insets,
+                hidden,
                 sent_frame: None,
                 last_sync_error: None,
                 pending_destroy: false,
@@ -273,21 +285,32 @@ impl BrowserManager {
         slot: &str,
         url: &str,
         insets: BrowserInsets,
+        hidden: Option<bool>,
         navigate: bool,
     ) -> Result<Updates, String> {
         if navigate {
             self.host.navigate(id, url)?;
         }
         let instance = self.instances.get_mut(id).expect("instance checked above");
+        let next_hidden = hidden.unwrap_or(instance.hidden);
+        let slot_changed = instance.state.slot != slot;
+        let hidden_changed = instance.hidden != next_hidden;
         instance.insets = insets;
+        instance.hidden = next_hidden;
         instance.last_sync_error = None;
         instance.pending_destroy = false;
-        if instance.state.slot == slot {
+        if !slot_changed && !hidden_changed {
             return Ok(Vec::new());
         }
-        instance.state.slot = slot.into();
+        if slot_changed {
+            instance.state.slot = slot.into();
+        }
         instance.state.visible = false;
-        instance.state.hidden_reason = Some(HiddenReason::SlotHidden);
+        instance.state.hidden_reason = Some(if next_hidden {
+            HiddenReason::Hidden
+        } else {
+            HiddenReason::SlotHidden
+        });
         Ok(vec![(state_key(id), Some(instance.state.value()))])
     }
 
@@ -301,13 +324,14 @@ impl BrowserManager {
         let mut updates = Vec::new();
         let mut errors = Vec::new();
         for (id, instance) in &mut self.instances {
-            let measured = (!instance.pending_destroy)
+            let measured = (!instance.pending_destroy && !instance.hidden)
                 .then(|| bounds.get(&instance.state.slot).copied())
                 .flatten();
             let rect = measured.and_then(|rect| content_rect(rect, instance.insets));
             let reason = hidden_reason(
                 window_visible,
                 overlay_visible,
+                instance.hidden,
                 measured.is_some(),
                 rect.is_some(),
             );
