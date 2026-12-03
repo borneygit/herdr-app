@@ -456,6 +456,62 @@ fn assert_same_slot_views(view: &Entity<AppWindow>, cx: &mut VisualTestContext) 
     assert_eq!(platform_window.attached_native_view_count(), 1);
 }
 
+fn assert_hidden_tab_swap(
+    view: &Entity<AppWindow>,
+    cx: &mut VisualTestContext,
+    host: &FakeBrowserHost,
+) {
+    attach(
+        view,
+        cx,
+        json!({"id":"tab-b", "slot":"main", "hidden":true}),
+    );
+    let platform_window = cx.platform_test_window();
+    let position = point(px(50.), px(50.));
+    assert_eq!(platform_window.attached_native_view_count(), 2);
+    let docs_id = platform_window
+        .hit_test_native_view(position)
+        .expect("visible tab must be hit");
+    assert_visible("docs", None);
+    assert_visible("tab-b", Some("hidden"));
+
+    assert_ok(view, cx, "browser.focus", json!({"id":"docs"}));
+    assert_eq!(platform_window.focused_native_view(), Some(docs_id));
+    assert!(run(view, cx, "browser.focus", json!({"id":"tab-b"}))["error"].is_string());
+
+    host.calls.borrow_mut().clear();
+    attach(view, cx, json!({"id":"docs", "slot":"main", "hidden":true}));
+    assert_eq!(platform_window.focused_native_view(), None);
+    assert_eq!(platform_window.hit_test_native_view(position), None);
+    assert_visible("docs", Some("hidden"));
+
+    attach(
+        view,
+        cx,
+        json!({"id":"tab-b", "slot":"main", "hidden":false}),
+    );
+    let tab_b_id = platform_window
+        .hit_test_native_view(position)
+        .expect("unhidden tab must be hit");
+    assert_ne!(tab_b_id, docs_id);
+    assert_visible("tab-b", None);
+    assert_no_lifecycle(host);
+
+    // Restore docs visible and remove tab-b for subsequent test assertions.
+    attach(
+        view,
+        cx,
+        json!({"id":"docs", "slot":"main", "hidden":false}),
+    );
+    assert_ok(view, cx, "browser.destroy", json!({"id":"tab-b"}));
+    draw(cx);
+    assert_eq!(platform_window.attached_native_view_count(), 1);
+    assert_eq!(
+        platform_window.hit_test_native_view(position),
+        Some(docs_id)
+    );
+}
+
 fn assert_content_mask(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
     let bounds = Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
     for offset in [0., 80.] {
@@ -1032,6 +1088,7 @@ fn browser_window(cx: &mut TestAppContext) {
     );
     assert_frame_lifecycle(&view, cx, &host);
     assert_same_slot_views(&view, cx);
+    assert_hidden_tab_swap(&view, cx, &host);
     assert_content_mask(&view, cx);
     assert_overlays(&view, cx, &host);
     assert_rebinding(&view, cx, &host);

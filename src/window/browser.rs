@@ -172,12 +172,18 @@ impl AppWindow {
             Ok(updates) => {
                 mods::set_ephemeral_many(updates);
                 self.sync_browser_views(window, cx);
-                if name == "browser.focus"
-                    && let Some(id) = args.get("id").and_then(Value::as_str)
+                if let Some(id) = args.get("id").and_then(Value::as_str)
                     && let Some(browser_view) = self.browser_views.get(id)
                 {
-                    browser_view.view.focus_handle(cx).focus(window, cx);
-                    self.focused_block = None;
+                    if name == "browser.focus" {
+                        browser_view.view.focus_handle(cx).focus(window, cx);
+                        self.focused_block = None;
+                    } else if name == "browser.attach"
+                        && self.browser.is_hidden(id)
+                        && browser_view.view.focus_handle(cx).is_focused(window)
+                    {
+                        self.focus.focus(window, cx);
+                    }
                 }
                 cx.notify();
                 json!({ "ok": true })
@@ -279,10 +285,7 @@ impl AppWindow {
 
     pub(super) fn sync_browser_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let native_focus = self.browser_views.iter().find_map(|(id, browser_view)| {
-            browser_view
-                .view
-                .focus_handle(cx)
-                .is_focused(window)
+            (!self.browser.is_hidden(id) && browser_view.view.focus_handle(cx).is_focused(window))
                 .then_some(id.clone())
         });
         let Some(id) = native_focus else {
