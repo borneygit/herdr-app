@@ -13,7 +13,7 @@ import { privacyPage } from "./pages/privacy.js";
 
 const sections = () => [
   { id: "look", title: "Look", icon: "palette" },
-  ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
+  { id: "keyboard", title: "Keyboard", icon: "keyboard" },
   { id: "machines", title: herdEnabled() ? "Your herd" : "Machines", icon: "server" },
   { id: "hooks", title: "Hooks", icon: "hooks" },
   { id: "alerts", title: "Alerts", icon: "bell" },
@@ -29,6 +29,7 @@ export default class Settings extends View {
     this.handle = cx.focus_handle();
     this.picking = null;
     this.initLook();
+    this.initKeyboard();
     this.initHerd();
     this.nodeBin = null;
     this.hookState = null;
@@ -72,6 +73,7 @@ export default class Settings extends View {
       this.rootScroll = ScrollHandle.new();
       if (section === "machines") this.enterHerd(cx);
     }
+    if (section === "keyboard") this.refreshShortcuts(cx);
     if (section === "hooks") cx.spawn(async (cx) => { await this.loadHooks(); cx.notify(); });
     this.focus(cx);
     cx.notify();
