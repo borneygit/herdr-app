@@ -1,21 +1,25 @@
 import { test, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
+import * as shortcuts from "../defaults/frame/settings/shortcuts.js";
 
 // What a click in the Settings window writes to settings.json, without a window or a core.
 const source = await readFile(new URL("../defaults/frame/settings/main.js", import.meta.url), "utf8");
 // settings.json as the mod sees it through readTextFile / writeTextFile.
 const disk: {
   raw: string | null;
+  keysRaw: string | null;
+  keysError: string | null;
   writes: number;
   fail?: string;
   readFail?: string;
   race?: string;
   beforeWrite?: () => Promise<void>;
+  beforeKeysRead?: () => Promise<void>;
   toasts: any[];
-} = { raw: null, writes: 0, toasts: [] };
+} = { raw: null, keysRaw: '{"global":{"ctrl-a":"app.help"}}', keysError: null, writes: 0, toasts: [] };
 
 function resetDisk(raw: string | null, { fail, readFail, race }: Pick<typeof disk, "fail" | "readFail" | "race"> = {}) {
-  Object.assign(disk, { raw, writes: 0, fail, readFail, race, beforeWrite: undefined, toasts: [] });
+  Object.assign(disk, { raw, keysRaw: '{"global":{"ctrl-a":"app.help"}}', keysError: null, writes: 0, fail, readFail, race, beforeWrite: undefined, beforeKeysRead: undefined, toasts: [] });
   shown.name = "example";
 }
 
@@ -86,9 +90,10 @@ function activeLayout(tree: Rendered, name: string) {
 
 let record = false;
 let platform = "linux";
+let section = "look";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
-const commands: string[] = [];
-let otherLayouts: Record<string, { title?: string }> = {};
+const runCommands: string[] = [];
+let otherLayouts: Record<string, { title?: string; id?: string; type?: string }> = {};
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
 let herdHc: ((args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>) | undefined;
@@ -99,6 +104,17 @@ const values: Record<string, any> = {
   v_flex: makeElement,
   svg: makeElement,
   Popup: { new: makeElement },
+  Input: { new: makeElement },
+  InputState: { new: () => {
+    let value = "";
+    let change: ((event: unknown, cx: unknown) => void) | undefined;
+    return {
+      value: () => value,
+      on: (event: string, handler: typeof change) => { if (event === "change") change = handler; },
+      type: (text: string, cx: unknown) => { value = text; change?.(null, cx); },
+    };
+  } },
+  props: () => ({ section }),
   window: () => ({ platform }),
   updates: () => ({ core: { version: "0.1.22" } }),
   hc: async (args: string[]) => herdHc ? herdHc(args) : ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
@@ -109,16 +125,28 @@ const values: Record<string, any> = {
   layout: () => otherLayouts[shown.name] ?? shown,
   layouts: () => ["example", ...Object.keys(otherLayouts)],
   run: (cmd: string, args: { name: string }) => {
-    commands.push(cmd);
+    runCommands.push(cmd);
     if (cmd === "layout.switch") shown.name = args.name;
   },
   layoutOptions: () => ({}),
   unavailableLayoutOptions: () => unavailable,
+  commands: () => [
+    "app.help", "app.reset", "space.new", "tab.new", "terminal.search",
+    "layout.toggle", "layout.show", "layout.hide", "layout.resize", "layout.select",
+  ].map(name => ({ name })),
   shared: () => shown.name,
   appHome: () => "/home",
   notify: (n: any) => { disk.toasts.push(n); },
-  readTextFile: async () => {
+  readTextFile: async (path: string) => {
     if (disk.readFail) throw new Error(disk.readFail);
+    if (path === "/home/keys.json") {
+      const text = disk.keysRaw;
+      const beforeRead = disk.beforeKeysRead;
+      disk.beforeKeysRead = undefined;
+      await beforeRead?.();
+      return text;
+    }
+    if (path === "/home/keys.error") return disk.keysError;
     return disk.raw;
   },
   writeTextFile: async (_path: string, text: string, expected: string | null) => {
@@ -134,6 +162,7 @@ const values: Record<string, any> = {
   },
 };
 const names = [...source.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim()));
+Object.assign(values, shortcuts);
 const args = names.map(name => values[name] ?? (() => undefined));
 const Settings = new Function(...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))(...args);
 
@@ -355,14 +384,14 @@ test("Settings WSL Restart runs app.restart without requesting an update", () =>
   view.person = { wsl: "Ubuntu" };
   view.wslDistros = ["Ubuntu"];
   view.machineList = [];
-  commands.length = 0;
+  runCommands.length = 0;
   record = true;
   platform = "windows";
   try {
     const restart = control(view.machines({}), "st-wsl-restart");
     expect(restart?.click).toBeFunction();
     restart!.click!(null, {});
-    expect(commands).toEqual(["app.restart"]);
+    expect(runCommands).toEqual(["app.restart"]);
   } finally {
     record = false;
     platform = "linux";
@@ -469,4 +498,198 @@ test("legacy SSH remove stays compatible and switching requires a confirmed herd
     await task;
     expect(calls.at(-1)).toEqual(["--json", "machine", "rm", "--ssh", "lab"]);
   } finally { record = false; herdHc = undefined; }
+});
+
+function keyboardHarness() {
+  record = true;
+  section = "keyboard";
+  const view = new Settings();
+  const tasks: Promise<void>[] = [];
+  let redraws = 0;
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    spawn: (task: (context: unknown) => Promise<void>) => { tasks.push(task(cx)); },
+    notify: () => { redraws++; },
+    timer: { every() {} },
+  };
+  const settleTasks = () => Promise.all(tasks.splice(0));
+  const tree = () => view.keyboard({});
+  const text = () => [...renderedItems(tree())].filter((item) => typeof item === "string");
+  const cleanup = () => { record = false; section = "look"; };
+  view.init({}, cx);
+  return { view, cx, tree, text, settleTasks, cleanup, redraws: () => redraws };
+}
+
+test("Keyboard loads and reloads shortcuts, searches live, and never writes", async () => {
+  resetDisk('{"font_size":15}');
+  disk.keysRaw = '{"global":{"ctrl-a":"app.help","ctrl-b":"layout.show:sidebar"}}';
+  const { view, cx, tree, text, settleTasks, cleanup, redraws } = keyboardHarness();
+  try {
+    await settleTasks();
+    expect(view.section).toBe("keyboard");
+    expect(text()).toContain("app.help");
+    expect(control(tree(), "st-keys-search")).toBeDefined();
+
+    const beforeSearch = redraws();
+    view.shortcutInput.type("app.help", cx);
+    expect(redraws()).toBeGreaterThan(beforeSearch);
+    expect(text()).toContain("app.help");
+    expect(text()).not.toContain("app.reset");
+    control(tree(), "st-keys-scope-terminal")!.click!(null, cx);
+    expect(text()).toContain("No shortcuts match.");
+    control(tree(), "st-keys-scope-all")!.click!(null, cx);
+    view.shortcutInput.type("", cx);
+
+    control(tree(), "st-keys-show-issues")!.click!(null, cx);
+    expect(text()).toContain('Issue · Layout node "sidebar" is missing from the active layout');
+    expect(text()).not.toContain("app.help");
+    otherLayouts.withSidebar = { id: "sidebar", type: "block" };
+    shown.name = "withSidebar";
+    expect(control(tree(), "st-keys-issues-banner")).toBeUndefined();
+    expect(text()).toContain("app.help");
+
+    view.openSection("look", cx);
+    disk.keysRaw = '{"global":{"ctrl-b":"tab.new"}}';
+    disk.keysError = "The loader rejected a binding";
+    view.openSection("keyboard", cx);
+    await settleTasks();
+    expect(control(tree(), "st-keys-error")).toBeDefined();
+    expect(text()).toContain(disk.keysError);
+    expect(text()).toContain("tab.new");
+    expect(text()).not.toContain("app.help");
+
+    disk.keysRaw = '{"global":{"ctrl-c":"app.help"}}';
+    disk.keysError = null;
+    expect(view.section).toBe("keyboard");
+    view.openSection("keyboard", cx);
+    await settleTasks();
+    expect(control(tree(), "st-keys-error")).toBeUndefined();
+    expect(text()).toContain("app.help");
+    expect(text()).not.toContain("tab.new");
+
+    view.openSection("look", cx);
+    disk.keysRaw = "{";
+    disk.keysError = null;
+    view.openSection("keyboard", cx);
+    await settleTasks();
+    expect(view.shortcutConfig.locked).toBe(true);
+    expect(control(tree(), "st-keys-error")).toBeDefined();
+    expect(text()).toContain("app.reset");
+    expect(text()).not.toContain("tab.new");
+    expect(disk.writes).toBe(0);
+  } finally {
+    delete otherLayouts.withSidebar;
+    shown.name = "example";
+    cleanup();
+  }
+});
+
+test("Keyboard shows useful action details without duplicating bare commands", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({ global: {
+    "ctrl-a": "tab.new",
+    "ctrl-b": "space.new:notes",
+    "ctrl-c": { command: "layout.resize", args: { id: "sidebar", px: 240 } },
+    "ctrl-d": "send:fixture text",
+    "ctrl-e": "terminal",
+    "ctrl-f": { command: "app.help" },
+  } });
+  const { text, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    const rendered = text();
+    expect(rendered).toContain("tab.new");
+    expect(rendered).toContain("app.help");
+    expect(rendered).not.toContain("tab new");
+    expect(rendered).not.toContain("app help");
+    for (const detail of ["space new notes", 'layout resize {"id":"sidebar","px":240}',
+      'type "fixture text"', "let the terminal handle the key", "reset Herdr"]) {
+      expect(rendered).toContain(detail);
+    }
+    expect(disk.writes).toBe(0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("Keyboard locks its list when reading keys.json fails", async () => {
+  resetDisk(null);
+  const { view, cx, tree, text, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    expect(text()).toContain("app.help");
+    disk.readFail = "permission denied";
+    view.refreshShortcuts(cx);
+    await settleTasks();
+    const error = control(tree(), "st-keys-error");
+    expect(error).toBeDefined();
+    expect([...renderedItems(error!)]).toContain("Could not read keys.json: permission denied");
+    expect(text()).toContain("app.reset");
+    expect(text()).not.toContain("app.help");
+    expect(disk.writes).toBe(0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("Keyboard discards an older refresh that finishes after a newer one", async () => {
+  resetDisk(null);
+  const { view, cx, tree, text, settleTasks, cleanup, redraws } = keyboardHarness();
+  let finishOldRead: (() => void) | undefined;
+  let older: Promise<void[]> | undefined;
+  try {
+    await settleTasks();
+    disk.keysRaw = '{"global":{"ctrl-a":"space.new:stale"}}';
+    disk.keysError = "Old loader error";
+    disk.beforeKeysRead = () => new Promise<void>((resolve) => { finishOldRead = resolve; });
+    view.refreshShortcuts(cx);
+    older = settleTasks();
+    expect(finishOldRead).toBeDefined();
+
+    disk.keysRaw = '{"global":{"ctrl-b":"tab.new"}}';
+    disk.keysError = null;
+    view.refreshShortcuts(cx);
+    await settleTasks();
+    expect(text()).toContain("tab.new");
+    expect(control(tree(), "st-keys-error")).toBeUndefined();
+
+    const beforeStale = redraws();
+    finishOldRead!();
+    await older;
+    expect(redraws()).toBe(beforeStale);
+    expect(text()).toContain("tab.new");
+    expect(text()).not.toContain("space.new");
+    expect(control(tree(), "st-keys-error")).toBeUndefined();
+    expect(disk.writes).toBe(0);
+  } finally {
+    finishOldRead?.();
+    await older;
+    cleanup();
+  }
+}, 2000);
+
+test("Keyboard shows layout and terminal overrides and suppresses the shadowed layout issue", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({
+    global: { "ctrl-a": "layout.show:absent", "ctrl-b": "tab.new" },
+    "layout:example": { "secondary-a": "terminal" },
+    terminal: { "ctrl-b": "app.help" },
+  });
+  shown.name = "another";
+  const { tree, text, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    expect(control(tree(), "st-keys-issues-banner")).toBeDefined();
+    expect(text()).toContain('Issue · Layout node "absent" is missing from the active layout');
+
+    shown.name = "example";
+    const rendered = text();
+    expect(control(tree(), "st-keys-issues-banner")).toBeUndefined();
+    expect(rendered).toContain("Overridden by layout:example");
+    expect(rendered).toContain("Overridden in focus: terminal");
+    expect(disk.writes).toBe(0);
+  } finally {
+    shown.name = "example";
+    cleanup();
+  }
 });

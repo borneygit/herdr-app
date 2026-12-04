@@ -188,7 +188,9 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
     values
 }
 
-fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
+fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
+    let keys_raw = values.remove("keysRaw").unwrap_or_else(|| json!("{}"));
+    let keys_error = values.remove("keysError").unwrap_or(Value::Null);
     let settings_frame = values.contains_key("unavailableLayoutOptions");
     let mut module = HostModule::new("herdr");
     for (name, value) in values {
@@ -239,6 +241,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
         let calls = calls.clone();
+        let keys_raw = keys_raw.clone();
+        let keys_error = keys_error.clone();
         module = module.async_function(name, move |a| {
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
@@ -249,6 +253,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 {
                     Some(Value::Null)
                 }
+                "readTextFile" if first == "/fixture/app/keys.json" => Some(keys_raw.clone()),
+                "readTextFile" if first == "/fixture/app/keys.error" => Some(keys_error.clone()),
                 "writeTextFile" if first == "/fixture/app/settings.json" => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
@@ -611,6 +617,11 @@ fn describe_with_values(
     mut values: BTreeMap<String, Value>,
     setup: Option<&str>,
 ) -> anyhow::Result<String> {
+    let keyboard = entry == "frame/settings"
+        && values
+            .get("props")
+            .and_then(|props| props["section"].as_str())
+            == Some("keyboard");
     if entry == "frame/settings" {
         values.insert("unavailableLayoutOptions".into(), json!({}));
     }
@@ -623,8 +634,14 @@ fn describe_with_values(
     let runtime = ShellRuntime::new_isolated()?;
     let root = setup.map(|s| staged.wrapper(entry, s)).unwrap_or_else(|| staged.0.join(entry));
     let window = cx.add_window(|_, _| Empty);
+    let mut session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(runtime, root, policy, window, cx)
+    })??;
+    // Keyboard reads keys.json and keys.error asynchronously during initialization.
+    if keyboard {
+        cx.run_until_parked();
+    }
     let result = window.update(cx, |_, window, cx| {
-        let mut session = DescriptionSession::load(runtime, root, policy, window, cx)?;
         let first = session.describe(window, cx)?;
         let second = session.describe(window, cx)?;
         assert!(!first.is_empty() && !second.is_empty(), "empty description: {entry}");
@@ -1422,9 +1439,168 @@ fn option_key_settings_are_only_shown_on_macos(cx: &mut TestAppContext) {
         values.insert("window".into(), json!({"platform":platform}));
         let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
         for value in ["auto", "on", "off", "left", "right"] {
-            assert_eq!(tree.contains(&format!("st-option-{value}")), platform == "macos", "{platform}: {tree}");
+            assert_eq!(
+                tree.contains(&format!("st-option-{value}")),
+                platform == "macos",
+                "{platform}: {tree}"
+            );
         }
-        assert_eq!(tree.contains("st-s-keyboard"), platform == "macos", "{platform}: {tree}");
+        assert!(tree.contains("st-s-keyboard"), "{platform}: {tree}");
+    }
+}
+
+fn keyboard_values(platform: &str, keys: &str, error: Option<&str>) -> BTreeMap<String, Value> {
+    let mut props = props();
+    props["section"] = json!("keyboard");
+    let mut values = fixture(true, props, updates("current", "current"));
+    values.insert("window".into(), json!({"platform":platform}));
+    values.insert("keysRaw".into(), json!(keys));
+    values.insert("keysError".into(), json!(error));
+    values
+}
+
+#[gpui::test]
+fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let keys = r#"{
+        "global": {"ctrl-a":"app.help", "secondary-b":"send:fixture text", "ctrl-c":"tab.new"},
+        "terminal": {"ctrl-a":"terminal.search"},
+        "layout:main": {"ctrl-c":{"command":"layout.show", "args":{"id":"sidebar"}}},
+        "layout:other": {"ctrl-e":"terminal"},
+        "mod:editor": {"ctrl-a":"editor.save"}
+    }"#;
+    for platform in ["linux", "windows", "macos"] {
+        let values = keyboard_values(platform, keys, None);
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
+        let secondary_key = if platform == "macos" {
+            "⌘B"
+        } else {
+            "Ctrl B"
+        };
+        for needle in [
+            "st-s-keyboard",
+            "st-keys-search",
+            "app.help",
+            "global · Send text",
+            "fixture text",
+            "terminal · Command",
+            "layout:main · Command with arguments",
+            "layout:other · Terminal passthrough",
+            "mod:editor · Mod command",
+            "app.reset",
+            "Locked · System shortcut",
+            "Overridden by layout:main",
+            "Overridden in focus: terminal, mod:editor",
+            secondary_key,
+        ] {
+            assert!(
+                tree.contains(needle),
+                "{platform}, missing {needle}: {tree}"
+            );
+        }
+        assert!(!tree.contains("st-keys-scope-issues"), "{platform}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_keyboard_filters_search_scope_and_issues(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let keys = r#"{
+        "global": {"ctrl-a":"app.help", "ctrl-b":"layout.toggle:absent"},
+        "terminal": {"ctrl-h":"tab.new"}
+    }"#;
+    for (setup, shown, hidden) in [
+        (
+            "this.shortcutInput.set_value('Ctrl A');",
+            "app.help",
+            "tab.new",
+        ),
+        (
+            "this.shortcutInput.set_value('app.help');",
+            "app.help",
+            "tab.new",
+        ),
+        (
+            "this.shortcutInput.set_value('terminal');",
+            "tab.new",
+            "app.help",
+        ),
+        ("this.shortcutScope = 'terminal';", "tab.new", "app.help"),
+        (
+            "this.shortcutScope = 'Issues';",
+            "Issue · Layout node",
+            "app.help",
+        ),
+    ] {
+        let values = keyboard_values("linux", keys, None);
+        let tree =
+            describe_with_values(cx, &staged, "frame/settings", values, Some(setup)).unwrap();
+        assert!(tree.contains("st-keys-scope-terminal"), "{setup}: {tree}");
+        assert!(tree.contains("st-keys-scope-issues"), "{setup}: {tree}");
+        assert!(
+            tree.contains(shown) && !tree.contains(hidden),
+            "{setup}: {tree}"
+        );
+    }
+}
+
+#[gpui::test]
+fn settings_keyboard_diagnoses_active_layout_bindings(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let keys = r#"{
+        "global": {"ctrl-a":"layout.toggle:shadowed", "ctrl-b":"layout.hide:missing"},
+        "layout:main": {"secondary-a":"terminal"},
+        "layout:other": {"ctrl-c":"layout.show:inactive"},
+        "mod:editor": {"ctrl-b":"editor.save"}
+    }"#;
+    let values = keyboard_values("linux", keys, None);
+    let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
+    for needle in [
+        "st-keys-issues-banner",
+        "1 layout binding issue · main",
+        "st-keys-show-issues",
+        r#"Issue · Layout node \"missing\" is missing from the active layout"#,
+        "Overridden by layout:main",
+        "layout toggle shadowed",
+        "layout show inactive",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}: {tree}");
+    }
+    for node in ["shadowed", "inactive"] {
+        let warning = format!(r#"Layout node \"{node}\" is missing from the active layout"#);
+        assert!(!tree.contains(&warning), "unexpected {warning}: {tree}");
+    }
+    assert_eq!(tree.matches("Issue · Layout node").count(), 1, "{tree}");
+}
+
+#[gpui::test]
+fn settings_keyboard_locks_shortcuts_when_keys_fail_to_load(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (keys, error, detail, show_binding) in [
+        (
+            r#"{"global":{"ctrl-a":"app.help"}}"#,
+            Some("failed to load binding"),
+            "failed to load binding",
+            true,
+        ),
+        ("{", None, "keys.json is invalid JSON", false),
+    ] {
+        let values = keyboard_values("linux", keys, error);
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
+        for needle in [
+            "st-keys-error",
+            "Shortcuts locked",
+            detail,
+            "app.reset",
+            "Locked · System shortcut",
+        ] {
+            assert!(tree.contains(needle), "missing {needle}: {tree}");
+        }
+        assert_eq!(tree.contains("app.help"), show_binding, "{tree}");
     }
 }
 

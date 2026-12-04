@@ -714,6 +714,11 @@ the build doesn't do.
 
 ## Keys: `keys.json`
 
+Open Settings → Keyboard to browse shortcuts on macOS, Linux, and Windows.
+Search by key, command, or scope. Use Issues to find bindings that need attention
+in the active layout. The list is read-only. After fixing a reported load error,
+click Keyboard again to reload the list.
+
 On upgrade, an untouched keys file from an earlier release gets the current
 shortcuts. Any edit, even whitespace, keeps the entire file as yours; new default
 shortcuts must then be added by hand.
