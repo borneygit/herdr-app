@@ -1022,28 +1022,57 @@ export default class Settings extends View {
     const draft = this.shortcutEdits[key];
     if (!draft?.keysInput || !draft.actionInput) return null;
     const capturing = this.shortcutCapturing === key;
+    const hasConflict = !draft.issue && Boolean(draft.conflict);
     const submit = draft.submit;
-    return v_flex().id(`st-keys-editor-${entry.scope}-${entry.keys}`).gap(5).px(12).pb(8)
-      .when(Boolean(draft.scopeInput), (el) => el.child(Input.new(draft.scopeInput).id("st-keys-edit-scope").w_full().h(30).px(8).rounded(6).border_1().border_color(t.border).bg(t.background).text_color(t.foreground)))
-      .child(h_flex().w_full().gap(6).items_center()
-        .child(Input.new(draft.keysInput).id("st-keys-edit-key").flex_1().h(30).px(8).rounded(6).border_1().border_color(capturing ? t.accent : t.border).bg(t.background).text_color(t.foreground))
-        .child(this.button(t, "st-keys-record-key", capturing ? "Stop recording" : "Record key", (_event, cx) => this.startShortcutCapture(entry, key, cx))
-          .when(capturing, (el) => el.bg(t.accent).text_color(t.accent_foreground))))
-      .when(capturing, (el) => el.child(div().id("st-keys-recording-hint").text_size(12).text_color(t.accent).child("Press shortcut now… (Esc to cancel, or type manually)")))
-      .child(Input.new(draft.actionInput).id("st-keys-edit-action").w_full().h(30).px(8).rounded(6).border_1().border_color(t.border).bg(t.background).text_color(t.foreground))
-      .when(Boolean(draft.issue), (el) => el.child(div().id("st-keys-edit-error").text_size(12).text_color(t.accent).child(draft.issue)))
-      .when(!draft.issue && Boolean(draft.conflict), (el) => el.child(div().id("st-keys-edit-conflict").text_size(12).text_color(t.accent).child(draft.conflict.message)))
-      .child(h_flex().gap(6).flex_wrap()
-        .child(this.button(t, "st-keys-save-edit", "Apply", submit))
-        .when(!draft.issue && Boolean(draft.conflict), (el) => el.child(this.button(t, "st-keys-edit-replace", "Replace", (_event, cx) => this.replaceDraftShortcut(entry, draft, cx))
-          .bg(t.accent).text_color(t.accent_foreground)))
-        .child(this.button(t, "st-keys-cancel-edit", "Cancel", (_event, cx) => {
-          if (this.shortcutCapturing === key) this.stopShortcutCapture(cx);
-          delete this.shortcutEdits[key];
-          if (entry.isNew) this.shortcutNew = false;
-          this.shortcutConflict = null;
-          cx.notify();
-        })));
+    const fieldLabel = (text) => div().text_size(11.5).font_medium().text_color(t.muted).child(text);
+    const inputStyle = (el, active = false) => el.h(32).px(10).rounded(6).border_1()
+      .border_color(active ? t.accent : t.border).bg(t.surface).text_size(13).text_color(t.foreground);
+    return v_flex().id(`st-keys-editor-${entry.scope}-${entry.keys}`)
+      .mx(14).mb(12).mt(2).p(12).gap(10).rounded(8).border_1().border_color(t.border).bg(t.background)
+      .when(Boolean(draft.scopeInput), (el) => el.child(v_flex().gap(4)
+        .child(fieldLabel("Scope"))
+        .child(inputStyle(Input.new(draft.scopeInput).id("st-keys-edit-scope").w_full()))))
+      .child(v_flex().gap(4)
+        .child(fieldLabel("Shortcut"))
+        .child(h_flex().w_full().gap(6).items_center()
+          .child(inputStyle(Input.new(draft.keysInput).id("st-keys-edit-key").flex_1(), capturing))
+          .child(div().id("st-keys-record-key").h(32).px(11).rounded(6).border_1()
+            .border_color(capturing ? t.accent : t.border)
+            .bg(capturing ? t.accent : t.raised)
+            .text_size(12).font_medium()
+            .text_color(capturing ? t.accent_foreground : t.foreground)
+            .flex().items_center().cursor_pointer()
+            .when(!capturing, (el) => el.hover((st) => st.bg(t.hover)))
+            .on_click((_event, cx) => this.startShortcutCapture(entry, key, cx))
+            .child(capturing ? "Stop recording" : "Record key")))
+        .when(capturing, (el) => el.child(div().id("st-keys-recording-hint").text_size(11.5).text_color(t.accent)
+          .child("Listening for keystroke… press Esc to cancel, or click input to type."))))
+      .child(v_flex().gap(4)
+        .child(fieldLabel("Action"))
+        .child(inputStyle(Input.new(draft.actionInput).id("st-keys-edit-action").w_full())))
+      .when(Boolean(draft.issue), (el) => el.child(div().id("st-keys-edit-error").text_size(12).text_color(t.blocked).child(draft.issue)))
+      .when(hasConflict, (el) => el.child(div().id("st-keys-edit-conflict").text_size(12).text_color(t.blocked).child(draft.conflict.message)))
+      .child(h_flex().w_full().pt(2).gap(6).items_center().justify_end().flex_wrap()
+        .child(div().id("st-keys-cancel-edit").px(10).py(5).rounded(6).cursor_pointer()
+          .text_size(12.5).text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground))
+          .on_click((_event, cx) => {
+            if (this.shortcutCapturing === key) this.stopShortcutCapture(cx);
+            delete this.shortcutEdits[key];
+            if (entry.isNew) this.shortcutNew = false;
+            this.shortcutConflict = null;
+            cx.notify();
+          }).child("Cancel"))
+        .child(div().id("st-keys-save-edit").px(12).py(5).rounded(6).border_1()
+          .border_color(hasConflict || draft.issue ? t.border : t.accent)
+          .bg(hasConflict || draft.issue ? t.raised : t.accent)
+          .cursor_pointer().text_size(12.5).font_medium()
+          .text_color(hasConflict || draft.issue ? t.foreground : t.accent_foreground)
+          .when(hasConflict || Boolean(draft.issue), (el) => el.hover((st) => st.bg(t.hover)))
+          .on_click(submit).child("Apply"))
+        .when(hasConflict, (el) => el.child(div().id("st-keys-edit-replace").px(12).py(5).rounded(6).border_1()
+          .border_color(t.accent).bg(t.accent).cursor_pointer().text_size(12.5).font_medium()
+          .text_color(t.accent_foreground)
+          .on_click((_event, cx) => this.replaceDraftShortcut(entry, draft, cx)).child("Replace"))));
   }
 
   resetLayoutShortcuts(activeLayout, cx) {
@@ -1094,46 +1123,103 @@ export default class Settings extends View {
     const choices = [
       ["auto", "Automatic"],
       ["on", "Alt"],
-      ["off", "Types characters"],
+      ["off", "Characters"],
       ["left", "Left Option"],
       ["right", "Right Option"],
     ];
-    const pills = choices.map(([value, label]) => {
+    const segments = choices.map(([value, label]) => {
       const on = (this.person.option_as_alt ?? "auto") === value;
-      return this.button(t, `st-option-${value}`, label, (_e, cx) => this.change((p) => { p.option_as_alt = value; }, cx))
-        .rounded(14)
-        .bg(on ? t.accent : t.surface)
-        .text_color(on ? t.accent_foreground : t.foreground);
+      return div()
+        .id(`st-option-${value}`)
+        .px(10)
+        .py(4)
+        .rounded(6)
+        .cursor_pointer()
+        .text_size(12)
+        .when(on, (el) => el.border_1().border_color(t.border).bg(t.background).font_medium().text_color(t.foreground))
+        .when(!on, (el) => el.text_color(t.muted).hover((st) => st.text_color(t.foreground)))
+        .on_click((_e, cx) => this.change((p) => { p.option_as_alt = value; }, cx))
+        .child(label);
     });
     return v_flex().w_full().gap(6)
-      .child(this.heading(t, "Option key").pb(0))
-      .child(h_flex().w_full().px(12).py(10).gap(6).flex_wrap().items_center().rounded(10).border_1().border_color(t.border).bg(t.raised).children(pills))
-      .child(this.caption(t, "Use Option for terminal shortcuts or to type accents and special characters.").pt(0));
+      .child(h_flex().w_full().items_center().justify_between().gap(10).flex_wrap()
+        .child(v_flex().gap(2)
+          .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Option key"))
+          .child(div().text_size(11.5).text_color(t.dim).child("Use Option for terminal shortcuts or accented characters.")))
+        .child(h_flex().p(3).gap(2).flex_wrap().items_center().rounded(8).border_1().border_color(t.border).bg(t.surface).children(segments)));
   }
 
   shortcutRow(t, entry, mac) {
     const status = [entry.scope, SHORTCUT_TYPES[entry.actionInfo.type]].join(" · ");
-    const row = h_flex().w_full().px(12).py(8).gap(10).items_start().flex_wrap()
-      .child(div().flex_none().max_w_full().px(7).py(2).rounded(5).border_1().border_color(t.border)
-        .bg(t.raised).text_size(12).text_color(t.foreground).child(mac ? entry.formattedMac : entry.formatted))
-      .child(v_flex().flex_grow(1).flex_basis(180).min_w(0).gap(3)
-        .child(div().text_size(13).text_color(t.foreground).child(entry.actionInfo.command || entry.summary))
-        .when(Boolean(entry.actionInfo.command && entry.detail), (el) => el.child(this.caption(t, entry.detail).pt(0)))
-        .child(div().text_size(12).text_color(t.muted).child(status))
-        .children([entry.overrideText, entry.focusOverrideText].filter(Boolean).map((label) => div().text_size(12).text_color(t.muted).child(label))));
-    if (entry.issue) row.child(div().text_size(12).text_color(t.accent).child(`Issue · ${entry.issue.message}`));
-    if (!entry.locked && !this.shortcutConfig?.locked) {
-      row.child(this.button(t, `st-keys-edit-${entry.scope}-${entry.keys}`, "Edit", (_event, cx) => {
-        this.openShortcutEditor(entry, cx);
-      }));
-      row.child(this.button(t, `st-keys-remove-${entry.scope}-${entry.keys}`, "Remove", (_event, cx) => this.removeShortcut(entry, cx)));
-    }
-    return row;
+    const key = `${entry.scope}:${entry.keys}`;
+    const editing = Boolean(this.shortcutEdits[key]);
+    const editable = !entry.locked && !this.shortcutConfig?.locked;
+    const keycap = div()
+      .px(8)
+      .py(3)
+      .rounded(6)
+      .border_1()
+      .border_color(editing ? t.accent : t.border)
+      .bg(t.background)
+      .text_size(12)
+      .font_medium()
+      .text_color(t.foreground)
+      .whitespace_nowrap()
+      .when(editable, (el) => el.cursor_pointer().hover((st) => st.border_color(t.muted)).on_click((_event, cx) => this.openShortcutEditor(entry, cx)))
+      .child(mac ? entry.formattedMac : entry.formatted);
+
+    return h_flex()
+      .w_full()
+      .min_h(48)
+      .px(14)
+      .py(9)
+      .gap(12)
+      .items_center()
+      .hover((st) => st.bg(t.hover))
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(2)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(8)
+              .flex_wrap()
+              .child(div().text_size(13).font_medium().text_color(t.foreground).child(entry.actionInfo.command || entry.summary))
+              .when(Boolean(entry.actionInfo.command && entry.detail), (el) => el.child(div().text_size(12).text_color(t.muted).child(entry.detail))),
+          )
+          .child(div().text_size(11.5).text_color(t.dim).child(status))
+          .children([entry.overrideText, entry.focusOverrideText].filter(Boolean).map((label) => div().text_size(11.5).text_color(t.muted).child(label)))
+          .when(Boolean(entry.issue), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(`Issue · ${entry.issue.message}`))),
+      )
+      .child(h_flex().w(122).flex_none().justify_end().items_center().child(keycap))
+      .child(
+        h_flex()
+          .w(104)
+          .flex_none()
+          .justify_end()
+          .items_center()
+          .gap(2)
+          .when(editable, (el) => el
+            .child(div().id(`st-keys-edit-${entry.scope}-${entry.keys}`).px(8).py(4).rounded(6).cursor_pointer()
+              .text_size(12).text_color(editing ? t.foreground : t.muted)
+              .bg(editing ? t.raised : "#00000000")
+              .hover((st) => st.bg(t.hover).text_color(t.foreground))
+              .on_click((_event, cx) => this.openShortcutEditor(entry, cx))
+              .child("Edit"))
+            .child(div().id(`st-keys-remove-${entry.scope}-${entry.keys}`).px(8).py(4).rounded(6).cursor_pointer()
+              .text_size(12).text_color(t.dim)
+              .hover((st) => st.bg(t.hover).text_color(t.blocked))
+              .on_click((_event, cx) => this.removeShortcut(entry, cx))
+              .child("Remove")))
+          .when(entry.locked, (el) => el.child(div().px(6).text_size(11.5).text_color(t.dim).child("Locked"))),
+      );
   }
 
   keyboard(t) {
     const mac = window()?.platform === "macos";
-    const page = v_flex().w_full().gap(14).when(mac, (el) => el.child(this.optionKey(t)));
+    const page = v_flex().w_full().gap(16).when(mac, (el) => el.child(this.optionKey(t)));
     const config = this.shortcutConfig;
     if (!config) return page.child(this.caption(t, "Loading shortcuts…"));
 
@@ -1166,61 +1252,121 @@ export default class Settings extends View {
     };
     const query = this.shortcutInput.value();
     const searchingByKey = this.shortcutCapturing === "search";
-    return page.child(v_flex().w_full().gap(8)
-      .child(this.heading(t, "Shortcuts", matches.length).pb(0))
+    const tableHeader = h_flex()
+      .w_full()
+      .px(14)
+      .py(7)
+      .gap(12)
+      .items_center()
+      .bg(t.raised)
+      .rounded_t(10)
+      .child(div().flex_1().min_w(0).text_size(11.5).font_medium().text_color(t.dim).child("Command"))
+      .child(div().w(122).flex_none().flex().justify_end().text_size(11.5).font_medium().text_color(t.dim).child("Shortcut"))
+      .child(div().w(104).flex_none().flex().justify_end().text_size(11.5).font_medium().text_color(t.dim).child("Actions"));
+
+    return page.child(v_flex().w_full().gap(10)
+      .child(h_flex().w_full().items_center().justify_between().gap(8).flex_wrap()
+        .child(this.heading(t, "Shortcuts", matches.length).pb(0))
+        .child(h_flex().items_center().gap(4).flex_wrap()
+          .when(!config.locked && hasActiveLayoutOverrides, (el) => el.child(div().id("st-keys-reset-layout")
+            .px(8).py(4).rounded(6).cursor_pointer().text_size(12).text_color(t.muted)
+            .hover((st) => st.bg(t.hover).text_color(t.foreground))
+            .on_click((_event, cx) => this.resetLayoutShortcuts(activeLayout, cx))
+            .child("Reset layout overrides")))
+          .child(div().id("st-keys-reset-defaults")
+            .px(8).py(4).rounded(6).cursor_pointer().text_size(12)
+            .when(this.shortcutDefaultsConfirm, (el) => el.border_1().border_color(t.blocked).bg(t.raised).font_medium().text_color(t.blocked))
+            .when(!this.shortcutDefaultsConfirm, (el) => el.text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+            .on_click((_event, cx) => this.resetDefaultShortcuts(cx))
+            .child(this.shortcutDefaultsConfirm ? "Confirm restore defaults" : "Restore platform defaults"))
+          .when(!config.locked, (el) => el.child(div().id("st-keys-add")
+            .px(10).py(4).rounded(6).border_1().border_color(t.border).bg(t.raised)
+            .cursor_pointer().text_size(12).font_medium().text_color(t.foreground)
+            .hover((st) => st.bg(t.hover))
+            .on_click((_event, cx) => this.newShortcut(t, cx))
+            .child("Add shortcut")))))
       .child(v_flex().id("st-keys-search").gap(5)
-        .child(h_flex().w_full().gap(6).items_center()
-          .child(h_flex().flex_1().min_w(0).h(34).px(10).gap(8).items_center().rounded(8).border_1()
-            .border_color(searchingByKey || this.shortcutSearchFocused ? t.accent : t.border)
-            .bg(t.background)
-            .child(svg("mods/workspace-chrome/search.svg").size(14).flex_none().text_color(t.dim))
-            .child(Input.new(this.shortcutInput).flex_1().h_full().text_size(13).text_color(t.foreground))
-            .when(Boolean(query), (el) => el.child(div().id("st-keys-search-clear").px(5).py(1).rounded(4).text_size(12).text_color(t.muted)
-              .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_event, cx) => { this.shortcutInput.set_value(""); cx.notify(); }).child("×"))))
-          .child(this.button(t, "st-keys-search-record", searchingByKey ? "Stop" : "Search by key", (_event, cx) => this.startShortcutSearchCapture(cx))
-            .when(searchingByKey, (el) => el.bg(t.accent).text_color(t.accent_foreground))))
-        .when(searchingByKey, (el) => el.child(div().id("st-keys-search-hint").text_size(12).text_color(t.accent).child("Press shortcut to search… (Esc to cancel)"))))
-      .child(h_flex().items_center().gap(6).flex_wrap().child(div().text_size(12).text_color(t.muted).child("Scope"))
-        .children(pills.map((pill) => this.button(t, `st-keys-scope-${pill.toLowerCase()}`, pill, select(pill))
-          .rounded(14).bg(pill === scope ? t.accent : t.surface).text_color(pill === scope ? t.accent_foreground : t.foreground))))
-      .child(h_flex().items_center().gap(6).flex_wrap()
-        .when(!config.locked, (el) => el.child(this.button(t, "st-keys-add", "Add shortcut", (_event, cx) => this.newShortcut(t, cx))))
-        .when(!config.locked && hasActiveLayoutOverrides, (el) => el.child(this.button(t, "st-keys-reset-layout", "Reset layout overrides", (_event, cx) => this.resetLayoutShortcuts(activeLayout, cx))))
-        .child(this.button(t, "st-keys-reset-defaults", this.shortcutDefaultsConfirm ? "Confirm restore defaults" : "Restore platform defaults", (_event, cx) => this.resetDefaultShortcuts(cx))))
-      .when(Boolean(this.shortcutConflict), (el) => el.child(h_flex().id("st-keys-conflict").gap(8).p(10).items_center().flex_wrap().rounded(7).bg(t.raised)
-        .child(div().text_size(13).text_color(t.foreground).child(`Shortcut ${this.shortcutConflict.keys} conflicts with ${this.shortcutConflict.conflicts.map((item) => item.keys).join(", ")}`))
-        .child(this.button(t, "st-keys-conflict-replace", "Replace", (_event, cx) => this.replaceShortcut(cx)))
-        .child(this.button(t, "st-keys-conflict-cancel", "Cancel", (_event, cx) => { this.shortcutConflict = null; cx.notify(); }))))
-      .when(config.locked, (el) => el.child(v_flex().id("st-keys-error").gap(5).p(10).rounded(7).bg(t.raised)
-        .child(div().text_size(13).font_semibold().text_color(t.accent).child("Shortcuts locked · Click Keyboard to reload after fixing the error"))
+        .child(h_flex().w_full().h(36).pl(10).pr(5).gap(8).items_center().rounded(8).border_1()
+          .border_color(searchingByKey || this.shortcutSearchFocused ? t.accent : t.border)
+          .bg(t.background)
+          .child(svg("mods/workspace-chrome/search.svg").size(14).flex_none().text_color(t.dim))
+          .child(Input.new(this.shortcutInput).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .when(Boolean(query), (el) => el.child(div().id("st-keys-search-clear").px(6).py(2).rounded(4).text_size(12).text_color(t.muted)
+            .cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
+            .on_click((_event, cx) => { this.shortcutInput.set_value(""); cx.notify(); }).child("×")))
+          .child(div().id("st-keys-search-record").px(9).py(4).rounded(6).cursor_pointer().text_size(12).font_medium()
+            .when(searchingByKey, (el) => el.bg(t.accent).text_color(t.accent_foreground))
+            .when(!searchingByKey, (el) => el.bg(t.surface).border_1().border_color(t.border).text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+            .on_click((_event, cx) => this.startShortcutSearchCapture(cx))
+            .child(searchingByKey ? "Listening…" : "Search by key")))
+        .when(searchingByKey, (el) => el.child(div().id("st-keys-search-hint").text_size(11.5).text_color(t.accent)
+          .child("Press any shortcut to filter… (Esc to cancel)"))))
+      .child(h_flex().w_full().p(3).gap(2).flex_wrap().items_center().rounded(8).border_1().border_color(t.border).bg(t.surface)
+        .children(pills.map((pill) => {
+          const active = pill === scope;
+          const isIssues = pill === "Issues";
+          return div()
+            .id(`st-keys-scope-${pill.toLowerCase()}`)
+            .px(10)
+            .py(4)
+            .rounded(6)
+            .cursor_pointer()
+            .text_size(12)
+            .when(active, (el) => el.border_1().border_color(t.border).bg(t.background).font_medium().text_color(isIssues ? t.blocked : t.foreground))
+            .when(!active, (el) => el.text_color(isIssues ? t.blocked : t.muted).hover((st) => st.text_color(t.foreground)))
+            .on_click(select(pill))
+            .child(pill);
+        })))
+      .when(Boolean(this.shortcutConflict), (el) => el.child(h_flex().id("st-keys-conflict").gap(8).px(12).py(9).items_center().justify_between().flex_wrap()
+        .rounded(8).border_1().border_color(t.blocked).bg(t.raised)
+        .child(div().text_size(12.5).text_color(t.foreground).child(`Shortcut ${this.shortcutConflict.keys} conflicts with ${this.shortcutConflict.conflicts.map((item) => item.keys).join(", ")}`))
+        .child(h_flex().gap(6).items_center()
+          .child(div().id("st-keys-conflict-cancel").px(9).py(4).rounded(6).cursor_pointer().text_size(12).text_color(t.muted)
+            .hover((st) => st.bg(t.hover).text_color(t.foreground))
+            .on_click((_event, cx) => { this.shortcutConflict = null; cx.notify(); }).child("Cancel"))
+          .child(div().id("st-keys-conflict-replace").px(10).py(4).rounded(6).cursor_pointer().text_size(12).font_medium()
+            .bg(t.accent).text_color(t.accent_foreground)
+            .on_click((_event, cx) => this.replaceShortcut(cx)).child("Replace")))))
+      .when(config.locked, (el) => el.child(v_flex().id("st-keys-error").gap(6).p(12).rounded(8).border_1().border_color(t.blocked).bg(t.raised)
+        .child(div().text_size(13).font_semibold().text_color(t.blocked).child("Shortcuts locked · Fix keys.json or restore platform defaults"))
         .child(div().text_size(12).text_color(t.foreground).child(config.error))
-        .child(this.button(t, "st-keys-reload", "Reload shortcuts", (_event, cx) => this.refreshShortcuts(cx)))))
-      .when(layoutIssues > 0, (el) => el.child(h_flex().id("st-keys-issues-banner").gap(8).p(10).items_center().flex_wrap().rounded(7).bg(t.raised)
-        .child(div().text_size(13).text_color(t.foreground).child(`${layoutIssues} layout binding ${layoutIssues === 1 ? "issue" : "issues"} · ${activeLayout}`))
-        .child(this.button(t, "st-keys-show-issues", "Show issues", select("Issues")))))
+        .child(h_flex().child(this.button(t, "st-keys-reload", "Reload shortcuts", (_event, cx) => this.refreshShortcuts(cx))))))
+      .when(layoutIssues > 0, (el) => el.child(h_flex().id("st-keys-issues-banner").gap(8).px(12).py(9).items_center().justify_between().flex_wrap()
+        .rounded(8).border_1().border_color(t.border).bg(t.raised)
+        .child(div().text_size(12.5).text_color(t.foreground).child(`${layoutIssues} layout binding ${layoutIssues === 1 ? "issue" : "issues"} · ${activeLayout}`))
+        .child(div().id("st-keys-show-issues").px(10).py(4).rounded(6).border_1().border_color(t.border).bg(t.background)
+          .cursor_pointer().text_size(12).font_medium().text_color(t.blocked)
+          .hover((st) => st.bg(t.hover))
+          .on_click(select("Issues")).child("Show issues"))))
       .when(this.shortcutNew && !config.locked, (el) => el.child(this.shortcutEditor(t, {
         scope: "global", keys: "", rawAction: "app.help", actionInfo: { command: "app.help", type: "command" }, locked: false, isNew: true,
       }, mac)))
-      .child(matches.length ? this.card(t, matches.map((entry) => {
-        const row = this.shortcutRow(t, entry, mac);
-        const editor = !config.locked && this.shortcutEdits[`${entry.scope}:${entry.keys}`] ? this.shortcutEditor(t, entry, mac) : null;
-        if (!entry.issue?.layout || entry.locked || config.locked) return editor ? v_flex().child(row).child(editor) : row;
-        const repairCandidates = entry.actionInfo.command === "layout.select"
-          ? [
-            ...index.stacks.flatMap((stack) => (index.children[stack] ?? []).map((child) => ({
-              type: "layout-select", key: `select-${stack}-${child}`, label: `${stack} → ${child}`, stack, child,
-            }))),
-            { type: "terminal", key: "terminal", label: "terminal" },
-          ]
-          : [...index.nodes.map((id) => ({ type: "node", key: `node-${id}`, label: id, id })), { type: "terminal", key: "terminal", label: "terminal" }];
-        return v_flex().child(row).child(h_flex().gap(5).px(12).pb(8).children(repairCandidates.map((candidate) => this.button(
-          t,
-          `st-keys-fix-${entry.keys}-${candidate.key}-${entry.scope}`,
-          candidate.label,
-          repair(entry, candidate),
-        )))).when(Boolean(editor), (el) => el.child(editor));
-      })) : this.caption(t, "No shortcuts match.")));
+      .child(matches.length ? this.card(t, [
+        tableHeader,
+        ...matches.map((entry) => {
+          const row = this.shortcutRow(t, entry, mac);
+          const editor = !config.locked && this.shortcutEdits[`${entry.scope}:${entry.keys}`] ? this.shortcutEditor(t, entry, mac) : null;
+          if (!entry.issue?.layout || entry.locked || config.locked) return editor ? v_flex().child(row).child(editor) : row;
+          const repairCandidates = entry.actionInfo.command === "layout.select"
+            ? [
+              ...index.stacks.flatMap((stack) => (index.children[stack] ?? []).map((child) => ({
+                type: "layout-select", key: `select-${stack}-${child}`, label: `${stack} → ${child}`, stack, child,
+              }))),
+              { type: "terminal", key: "terminal", label: "terminal" },
+            ]
+            : [...index.nodes.map((id) => ({ type: "node", key: `node-${id}`, label: id, id })), { type: "terminal", key: "terminal", label: "terminal" }];
+          const repairBar = h_flex().w_full().gap(5).px(14).pb(10).items_center().flex_wrap()
+            .child(div().text_size(11.5).text_color(t.dim).mr(2).child(`Bind in layout:${activeLayout}:`))
+            .children(repairCandidates.map((candidate) => div()
+              .id(`st-keys-fix-${entry.keys}-${candidate.key}-${entry.scope}`)
+              .px(8).py(3).rounded(6).border_1().border_color(t.border).bg(t.background)
+              .cursor_pointer().text_size(11.5).text_color(t.foreground)
+              .hover((st) => st.bg(t.hover).border_color(t.muted))
+              .on_click(repair(entry, candidate))
+              .child(candidate.label)));
+          return v_flex().child(row).child(repairBar).when(Boolean(editor), (el) => el.child(editor));
+        }),
+      ]) : this.caption(t, "No shortcuts match.")));
   }
 
   // Machines -------------------------------------------------------------
