@@ -3,12 +3,15 @@ const MODIFIERS = ["control", "alt", "shift", "platform", "function"];
 const MODIFIER_KEYS = ["shift", "control", "alt", "platform", "function"];
 const MODIFIER_ALIASES = new Map([
   ["ctrl", "control"],
+  ["control", "control"],
   ["alt", "alt"],
   ["shift", "shift"],
   ["fn", "function"],
+  ["function", "function"],
   ["cmd", "platform"],
   ["super", "platform"],
   ["win", "platform"],
+  ["platform", "platform"],
 ]);
 const DISPLAY_MODIFIERS = {
   control: ["⌃", "Ctrl"],
@@ -90,6 +93,11 @@ export function normalizeKeyChord(value, mac = false) {
   return String(value ?? "").split(/\s+/u).filter(Boolean).map((stroke) => canonicalStroke(stroke, mac)).join(" ");
 }
 
+function validKeyChord(value, mac = false) {
+  const strokes = String(value ?? "").split(/\s+/u).filter(Boolean);
+  return strokes.length > 0 && strokes.every((stroke) => parseStroke(stroke, mac));
+}
+
 function displayStroke(stroke, mac) {
   const parsed = parseStroke(stroke, mac);
   if (!parsed) return stroke;
@@ -152,7 +160,7 @@ function actionInfo(action, commands) {
 function invalidObjectAction(action, command, commands) {
   return !command.trim() || (commands.size > 0 && !commands.has(command))
     || Object.keys(action).some((field) => field !== "command" && field !== "args")
-    || (action.args != null && !plainObject(action.args));
+    || (Object.hasOwn(action, "args") && !plainObject(action.args));
 }
 
 function reservedEntry() {
@@ -170,10 +178,20 @@ function reservedEntry() {
   };
 }
 
-export function parseKeysConfig(text, errorText, commands, mac = false) {
+export function parseKeysConfig(text, errorText, commands, mac = false, validator) {
   commands = knownCommands(commands);
   const externalError = errorText?.trim() ? errorText : null;
   const invalid = (message) => ({ entries: [reservedEntry()], locked: true, error: externalError ?? message });
+  if (validator === null) return invalid("Shortcut validator unavailable; editing is disabled");
+  let native = null;
+  if (typeof validator === "function") {
+    try {
+      native = validator(text ?? "{}");
+    } catch (error) {
+      return invalid(`Shortcut validation failed: ${String(error?.message ?? error)}`);
+    }
+    if (!native || typeof native !== "object") return invalid("Shortcut validator returned an invalid result");
+  }
   let root;
   try {
     root = text == null ? {} : JSON.parse(text);
@@ -207,9 +225,13 @@ export function parseKeysConfig(text, errorText, commands, mac = false) {
       if (!keys.trim() || keys.trim().split(/\s+/u).some((stroke) => !parseStroke(stroke, mac))) {
         entry.issue = { message: "Invalid shortcut" };
       }
-      if (normalizeKeyChord(keys, mac) === reserved) {
+      if (normalizeKeyChord(keys, mac) === reserved && normalized !== "app.reset") {
         entry.issue = { message: "Blocked by the system-reserved app.reset shortcut" };
       }
+      if (keys === ESCAPE_HATCH && normalized === "app.reset") entry.locked = true;
+      const nativeEntry = native?.entries?.find((candidate) => candidate.section === scope && candidate.keys === keys);
+      if (nativeEntry?.normalized) entry.normalized = normalizeKeyChord(nativeEntry.normalized, mac);
+      if (nativeEntry?.error) entry.issue = { message: nativeEntry.error };
       entries.push(entry);
     }
   }
@@ -223,7 +245,10 @@ export function computeOverrides(entries, activeLayout, mac = false) {
   const activeKeys = new Set();
   const focusScopes = new Map();
   for (const entry of entries) {
-    if (entry.locked || entry.issue) continue;
+    if (entry.locked) continue;
+    const validBinding = validKeyChord(entry.keys, mac) && (plainObject(entry.rawAction)
+      || (!entry.issue && ["command", "send", "terminal", "mod"].includes(entry.actionInfo.type)));
+    if (!validBinding) continue;
     if (entry.scope === activeScope) activeKeys.add(chord(entry));
     if (entry.scope === "terminal" || (entry.scope.startsWith("mod:") && entry.scope.length > 4)) {
       const key = chord(entry);
@@ -232,7 +257,10 @@ export function computeOverrides(entries, activeLayout, mac = false) {
     }
   }
   return entries.map((entry) => {
-    if (entry.locked || entry.issue || (entry.scope !== "global" && entry.scope !== activeScope)) return entry;
+    if (entry.locked || (entry.scope !== "global" && entry.scope !== activeScope)) return entry;
+    const validBinding = validKeyChord(entry.keys, mac) && (plainObject(entry.rawAction)
+      || (!entry.issue && ["command", "send", "terminal", "mod"].includes(entry.actionInfo.type)));
+    if (!validBinding) return entry;
     if (entry.scope === "global" && entry.actionInfo.type === "terminal") return entry;
     const key = chord(entry);
     const focuses = focusScopes.get(key);
@@ -240,6 +268,65 @@ export function computeOverrides(entries, activeLayout, mac = false) {
     const focusOverrideText = focuses ? `Overridden in focus: ${[...focuses].join(", ")}` : undefined;
     return { ...entry, overrideText, focusOverrideText };
   });
+}
+
+function cloneKeysRoot(text) {
+  const root = text == null ? {} : JSON.parse(text);
+  if (!plainObject(root)) throw new Error("keys.json root must be an object");
+  for (const [scope, bindings] of Object.entries(root)) {
+    if (!plainObject(bindings)) throw new Error(`${scope} must be an object`);
+  }
+  return root;
+}
+
+export function findChordConflicts(entries, scope, keys, mac = false, exceptKeys) {
+  const wanted = normalizeKeyChord(keys, mac);
+  if (!wanted) return [];
+  const hasExactExcept = exceptKeys != null && entries.some((entry) => entry.scope === scope && !entry.locked && entry.keys === exceptKeys);
+  const except = exceptKeys == null ? null : normalizeKeyChord(exceptKeys, mac);
+  return entries.filter((entry) => entry.scope === scope && !entry.locked
+    && (hasExactExcept ? entry.keys !== exceptKeys : normalizeKeyChord(entry.keys, mac) !== except)
+    && (entry.normalized === wanted || (!entry.normalized && normalizeKeyChord(entry.keys, mac) === wanted)));
+}
+
+export function patchKeysText(text, { scope, oldKeys, keys, action, remove = false, mac = false }) {
+  const root = cloneKeysRoot(text);
+  if (!scope) throw new Error("A shortcut scope is required");
+  const isEscapeHatch = (value) => normalizeKeyChord(value, mac) === normalizeKeyChord(ESCAPE_HATCH, mac);
+  const findRawKey = (map, targetKey) => (
+    Object.hasOwn(map, targetKey)
+      ? targetKey
+      : Object.keys(map).find((candidate) => normalizeKeyChord(candidate, mac) === normalizeKeyChord(targetKey, mac))
+  );
+  const bindings = root[scope];
+  if (remove) {
+    if (!bindings) return JSON.stringify(root, null, 2) + "\n";
+    if (!plainObject(bindings)) throw new Error(`${scope} must be an object`);
+    const old = oldKeys ?? keys;
+    const raw = findRawKey(bindings, old);
+    if (isEscapeHatch(old) && (raw === ESCAPE_HATCH || (raw === undefined && old === ESCAPE_HATCH))) {
+      throw new Error("The system escape hatch cannot be changed");
+    }
+    if (raw !== undefined) delete bindings[raw];
+    if (scope !== "global" && Object.keys(bindings).length === 0) delete root[scope];
+    return JSON.stringify(root, null, 2) + "\n";
+  }
+  if (isEscapeHatch(keys)) throw new Error("The system escape hatch cannot be changed");
+  if (!String(keys ?? "").trim()) throw new Error("key shortcut cannot be empty");
+  const target = bindings ?? (root[scope] = {});
+  if (!plainObject(target)) throw new Error(`${scope} must be an object`);
+  if (oldKeys != null && oldKeys !== keys) {
+    const raw = findRawKey(target, oldKeys);
+    if (raw !== undefined) delete target[raw];
+  }
+  target[keys] = action;
+  return JSON.stringify(root, null, 2) + "\n";
+}
+
+export function resetLayoutOverrides(text, activeLayout) {
+  const root = cloneKeysRoot(text);
+  delete root[`layout:${activeLayout}`];
+  return JSON.stringify(root, null, 2) + "\n";
 }
 
 export function collectLayoutIndex(tree) {
