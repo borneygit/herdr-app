@@ -1365,3 +1365,7 @@ test("Keyboard inline Replace button overwrites conflicting binding in one click
     harness.cleanup();
   }
 });
+
+test("Settings uses t.border rather than fill token t.input for borders", () => {
+  expect(source).not.toMatch(/\.border_color\([^)]*\bt\.input\b/);
+});
