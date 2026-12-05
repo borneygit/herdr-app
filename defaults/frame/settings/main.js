@@ -64,6 +64,7 @@ export default class Settings extends View {
     const previous = this.section;
     this.picking = null;
     this.stack.length = 0;
+    this.shortcutDefaultsConfirm = false;
     this.cancelHerdEdit();
     if (previous !== section) {
       if (previous === "machines") this.leaveHerd();

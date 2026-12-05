@@ -1425,7 +1425,28 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
 }
 
 fn settings_frame_declarations() -> String {
-    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
+    format!(
+        "{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function defaultKeysText(): string;\nexport function validateKeysText(text: string): unknown;"
+    )
+}
+
+pub(super) fn finish_settings_frame_module(module: HostModule) -> HostModule {
+    settings_frame_bridge(module, false).declarations(settings_frame_declarations())
+}
+
+pub(super) fn settings_frame_bridge(module: HostModule, require_app_scope: bool) -> HostModule {
+    module
+        .function("defaultKeysText", |_| Ok(HostValue::Str(crate::keys::DEFAULTS.into())))
+        .function("validateKeysText", move |a| {
+            let text = a.string(0)?.to_owned();
+            let result = herdr_shell::with_current_app(|cx| crate::keys::validate_keys_text(&text, cx));
+            let result = match result {
+                Some(result) => result,
+                None if require_app_scope => panic!("settings render fixture must execute the native key validator in app scope"),
+                None => json!({"ok": false, "loadable": false, "error": "Herdr app is not ready", "entries": []}),
+            };
+            Ok(to_host(&result))
+        })
 }
 
 fn module(inst: Instance, copy: u64) -> HostModule {
@@ -1750,9 +1771,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             })
         });
     if settings_frame {
-        module
-            .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
-            .declarations(settings_frame_declarations())
+        let module = module
+            .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options));
+        finish_settings_frame_module(module)
     } else {
         module.declarations(DECLARATIONS)
     }
