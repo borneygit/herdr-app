@@ -306,6 +306,141 @@ pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
     if problems.is_empty() { Ok(out) } else { Err(problems.join("; ")) }
 }
 
+/// Validates keys text for the settings editor without installing bindings.
+/// The result deliberately stays JSON-shaped because it is a private mod
+/// bridge, not part of the public mod API.
+pub fn validate_keys_text(text: &str, cx: &App) -> serde_json::Value {
+    use serde_json::json;
+
+    let sections: Sections = match serde_json::from_str(text) {
+        Ok(sections) => sections,
+        Err(error) => return json!({"ok": false, "loadable": false, "error": error.to_string(), "entries": []}),
+    };
+    let os = cx.platform_info().os;
+    let mut entry_errors = Vec::new();
+    let mut reserved_error = false;
+    let mut entries = Vec::new();
+    for (section, keys) in &sections {
+        let predicate = match tab(section) {
+            Ok(predicate) => Some(Rc::new(predicate)),
+            Err(error) => {
+                for raw_key in keys.keys() {
+                    entries.push(json!({"section": section, "keys": raw_key, "normalized": null, "error": error}));
+                }
+                continue;
+            }
+        };
+        for (raw_key, action) in keys {
+            let mut error = None;
+            let normalized = match KeyBinding::load_with_dummy_mapper(
+                raw_key,
+                Box::new(NoAction),
+                predicate.clone(),
+                false,
+                None,
+                os,
+            ) {
+                Ok(binding) => {
+                    if binding.keystrokes().is_empty() {
+                        error = Some("key shortcut cannot be empty".to_owned());
+                    }
+                    Some(
+                        binding
+                            .keystrokes()
+                            .iter()
+                            .map(|stroke| {
+                                let inner = stroke.inner();
+                                let mut parts = Vec::new();
+                                if inner.modifiers.control {
+                                    parts.push("ctrl");
+                                }
+                                if inner.modifiers.alt {
+                                    parts.push("alt");
+                                }
+                                if inner.modifiers.shift {
+                                    parts.push("shift");
+                                }
+                                if inner.modifiers.platform {
+                                    parts.push("platform");
+                                }
+                                if inner.modifiers.function {
+                                    parts.push("fn");
+                                }
+                                parts.push(inner.key.as_str());
+                                parts.join("-")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                }
+                Err(parse_error) => {
+                    error = Some(parse_error.to_string());
+                    None
+                }
+            };
+            if normalized.as_deref() == Some(ESCAPE_HATCH) {
+                error = Some(format!("{ESCAPE_HATCH} is reserved for resetting Herdr"));
+                reserved_error = true;
+            }
+            match action {
+                Binding::String(action) => {
+                    let action = current(action);
+                    if gone_mod(&action) {
+                        // A removed mod is intentionally ignored by the loader.
+                    } else if !valid_action(&action) {
+                        error = Some(format!("unknown action {action:?}"));
+                    } else {
+                        let base = action
+                            .split_once(':')
+                            .map_or(action.as_str(), |(name, _)| name);
+                        if crate::commands::find(base).is_some_and(|command| command.control_only) {
+                            error = Some(format!(
+                                "{base}: control-only command cannot be bound to a key"
+                            ));
+                        }
+                    }
+                }
+                Binding::Object(value) => {
+                    let binding = CommandBinding {
+                        value: value.clone(),
+                    };
+                    if let Err(message) = binding.command() {
+                        error = Some(message);
+                    }
+                }
+            }
+            if let Some(message) = &error {
+                entry_errors.push(format!("{section}.{raw_key}: {message}"));
+            }
+            entries.push(json!({
+                "section": section,
+                "keys": raw_key,
+                "normalized": normalized,
+                "error": error,
+            }));
+        }
+    }
+    let mut loadable_errors = parse(text, cx).err().into_iter().collect::<Vec<_>>();
+    if reserved_error && !loadable_errors.iter().any(|error| error.contains("reserved")) {
+        loadable_errors.push(format!("{ESCAPE_HATCH} is reserved for resetting Herdr"));
+    }
+    let loadable = loadable_errors.is_empty();
+    let mut errors = Vec::new();
+    for error in loadable_errors.into_iter().chain(entry_errors) {
+        for fragment in error.split("; ").filter(|fragment| !fragment.is_empty()) {
+            if !errors.iter().any(|existing| existing == fragment) {
+                errors.push(fragment.to_owned());
+            }
+        }
+    }
+    json!({
+        "ok": loadable && errors.is_empty(),
+        "loadable": loadable,
+        "error": (!errors.is_empty()).then(|| errors.join("; ")),
+        "entries": entries,
+    })
+}
+
 /// The UI kit's own keys (text editing in inputs, lists): bound at its init,
 /// kept across every reload of keys.json.
 struct KitKeys(Vec<KeyBinding>);
@@ -529,6 +664,87 @@ mod tests {
                 .unwrap_err();
             assert!(object_error.contains("control-only"), "{command} object: {object_error}");
         }
+    }
+
+    #[gpui::test]
+    fn validate_keys_text_reports_native_key_contract_errors(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+
+        let valid = cx.read(|cx| {
+            super::validate_keys_text(
+                r#"{
+                    "global": {"secondary-b":"app.help", "ctrl-c":"send:literal"},
+                    "terminal": {"ctrl-t":"terminal"},
+                    "layout:main": {"ctrl-l":{"command":"layout.show","args":{"id":"sidebar"}}},
+                    "mod:editor": {"ctrl-e":"<gone-mod>.save"}
+                }"#,
+                cx,
+            )
+        });
+        assert_eq!(valid["ok"], json!(true));
+        assert_eq!(valid["loadable"], json!(true));
+        let secondary = valid["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["keys"] == "secondary-b")
+            .unwrap();
+        assert!(secondary["normalized"].as_str().unwrap().ends_with("-b"));
+        assert_eq!(secondary["error"], json!(null));
+
+        for (text, needle) in [
+            (r#"{"global":{"":"app.help"}}"#, "key shortcut cannot be empty"),
+            (r#"{"global":{"   ":"app.help"}}"#, "key shortcut cannot be empty"),
+            (r#"{"global":{"\t\n":"app.help"}}"#, "key shortcut cannot be empty"),
+            (r#"{"global":{"hyper-a":"app.help"}}"#, "Invalid keystroke"),
+            (r#"{"unknown":{"ctrl-a":"app.help"}}"#, "unknown section"),
+            (r#"{"global":{"ctrl-a":"not-a-command"}}"#, "unknown action"),
+            (r#"{"global":{"ctrl-a":"browser.list"}}"#, "control-only"),
+            (
+                r#"{"global":{"ctrl-a":{"command":"app.help","args":null}}}"#,
+                "args",
+            ),
+            (
+                r#"{"global":{"shift-alt-ctrl-escape":"app.help"}}"#,
+                "reserved",
+            ),
+        ] {
+            let result = cx.read(|cx| super::validate_keys_text(text, cx));
+            assert_eq!(result["ok"], json!(false), "{text}: {result}");
+            assert!(
+                result["error"].as_str().unwrap().contains(needle),
+                "{text}: {result}"
+            );
+        }
+
+        let empty = cx.read(|cx| super::validate_keys_text(r#"{"global":{"":"app.help"}}"#, cx));
+        assert_eq!(empty["loadable"], json!(true));
+        assert_eq!(empty["entries"][0]["error"], json!("key shortcut cannot be empty"));
+
+        let duplicate = cx.read(|cx| {
+            super::validate_keys_text(r#"{"global":{"ctrl-a":"bad-one","ctrl-b":"bad-two"}}"#, cx)
+        });
+        let duplicate_error = duplicate["error"].as_str().unwrap();
+        assert_eq!(duplicate_error.matches("unknown action").count(), 2, "{duplicate}");
+        assert_eq!(duplicate_error.matches("bad-one").count(), 1, "{duplicate}");
+        assert_eq!(duplicate_error.matches("bad-two").count(), 1, "{duplicate}");
+
+        let chord = cx.read(|cx| super::validate_keys_text(r#"{"global":{"ctrl-k ctrl-s":"app.help"}}"#, cx));
+        assert_eq!(chord["ok"], json!(true));
+
+        let object_error = cx.read(|cx| {
+            super::validate_keys_text(
+                r#"{"global":{"ctrl-a":"app.help","ctrl-b":{"command":"app.help","args":null}}}"#,
+                cx,
+            )
+        });
+        assert_eq!(object_error["loadable"], json!(true));
+        assert_eq!(object_error["ok"], json!(false));
+        assert!(object_error["error"].as_str().unwrap().contains("args"));
+
+        let malformed = cx.read(|cx| super::validate_keys_text("{", cx));
+        assert_eq!(malformed["loadable"], json!(false));
+        assert_eq!(malformed["ok"], json!(false));
     }
 
     #[gpui::test]

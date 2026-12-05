@@ -7,9 +7,12 @@ import {
   diagnoseLayoutBindings,
   filterShortcuts,
   formatShortcut,
+  findChordConflicts,
   normalizeAction,
   normalizeKeyChord,
+  patchKeysText,
   parseKeysConfig,
+  resetLayoutOverrides,
 } from "../defaults/frame/settings/shortcuts.js";
 
 const commands = new Set([
@@ -25,6 +28,9 @@ test("normalizes and formats modifier order, secondary, dashes, and sequences", 
   expect(normalizeKeyChord("CTRL--", false)).toBe("control--");
   expect(formatShortcut("secondary-k ctrl-shift-s", true)).toBe("⌘K, ⌃⇧S");
   expect(formatShortcut("secondary-k ctrl-shift-s", false)).toBe("Ctrl K, Ctrl ⇧ S");
+  expect(normalizeKeyChord("ctrl-alt-shift-platform-fn-a")).toBe("control-alt-shift-platform-function-a");
+  expect(normalizeKeyChord("ctrl-platform-a")).toBe("control-platform-a");
+  expect(normalizeKeyChord("control-function-a")).toBe("control-function-a");
 });
 
 test("parses every supported action and protects the reserved escape hatch", () => {
@@ -82,11 +88,11 @@ test("invalid actions and shortcuts do not override valid global bindings", () =
     ...Object.keys(invalidActions).map((key) => [key, "Invalid binding action"]),
     ["hyper-a", "Invalid shortcut"],
     ["ctrl-i", undefined],
-    ["ctrl-j", undefined],
+    ["ctrl-j", "Invalid binding action"],
   ]);
   const overrides = computeOverrides(entries, "idea").filter((entry) => entry.scope === "global" && !entry.locked);
   expect(overrides.map(({ keys, overrideText }) => [keys, overrideText])).toEqual(
-    Object.keys(global).map((key) => [key, undefined]),
+    Object.keys(global).map((key) => [key, key === "ctrl-a" ? undefined : "Overridden by layout:idea"]),
   );
 });
 
@@ -200,4 +206,87 @@ test("locks invalid JSON, invalid roots, invalid scopes, and keys.error", () => 
     error: " disk error\n",
   });
   expect(fromDisk.entries.map((entry) => entry.action)).toEqual(["app.help", "app.reset"]);
+  expect(parseKeysConfig('{"global":{"ctrl-a":"app.help"}}', null, commands, false, null)).toMatchObject({
+    locked: true,
+    error: "Shortcut validator unavailable; editing is disabled",
+  });
+});
+
+test("uses the injected validator for missing files and native normalized entries", () => {
+  const calls: string[] = [];
+  const result = parseKeysConfig(null, null, commands, false, (text) => {
+    calls.push(text);
+    return { ok: true, entries: [{ section: "global", keys: "CTRL-A", normalized: "control-a" }] };
+  });
+  expect(calls).toEqual(["{}"]);
+  expect(result.entries).toHaveLength(1);
+
+  const normalized = parseKeysConfig('{"global":{"ctrl-a":"app.help"}}', null, commands, false,
+    () => ({ ok: true, loadable: true, entries: [{ section: "global", keys: "ctrl-a", normalized: "ctrl-a" }] }));
+  expect(normalized.entries.find((entry) => entry.keys === "ctrl-a")?.normalized).toBe("control-a");
+
+  const invalid = parseKeysConfig('{"global":{"ctrl-a":"app.help"}}', null, commands, false,
+    () => ({ ok: false, entries: [{ section: "global", keys: "ctrl-a", error: "native rejection" }] }));
+  expect(invalid.entries.find((entry) => entry.keys === "ctrl-a")?.issue?.message).toBe("native rejection");
+});
+
+test("patches missing and scoped files without dropping global bindings", () => {
+  const created = patchKeysText(null, { scope: "global", oldKeys: "", keys: "ctrl-a", action: "app.help" });
+  expect(JSON.parse(created)).toEqual({ global: { "ctrl-a": "app.help" } });
+
+  const source = '{"global":{"ctrl-a":"app.help"},"layout:idea":{"ctrl-b":"tab.new"}}';
+  const removed = patchKeysText(source, { scope: "layout:idea", oldKeys: "ctrl-b", keys: "ctrl-b", remove: true });
+  expect(JSON.parse(removed)).toEqual({ global: { "ctrl-a": "app.help" } });
+  expect(JSON.parse(resetLayoutOverrides(source, "idea"))).toEqual({ global: { "ctrl-a": "app.help" } });
+  expect(JSON.parse(patchKeysText(source, { scope: "global", oldKeys: "CTRL-ALT-SHIFT-ESCAPE", keys: "ctrl-a", remove: true }))).toEqual(JSON.parse(source));
+  expect(() => patchKeysText(source, { scope: "global", oldKeys: "", keys: "ctrl-alt-shift-escape", action: "app.help" })).toThrow();
+  const userHatch = '{"global":{"SHIFT-CTRL-ALT-ESCAPE":"app.help"}}';
+  expect(JSON.parse(patchKeysText(userHatch, { scope: "global", oldKeys: "ctrl-alt-shift-escape", keys: "ctrl-alt-shift-escape", action: "app.help", remove: true }))).toEqual({ global: {} });
+  const reorderedReset = parse({ global: { "shift-ctrl-alt-escape": "app.reset" } }).entries.find((entry) => entry.keys === "shift-ctrl-alt-escape");
+  expect(reorderedReset).toMatchObject({ locked: false });
+  expect(JSON.parse(patchKeysText('{"global":{"shift-ctrl-alt-escape":"app.reset"}}', { scope: "global", oldKeys: "shift-ctrl-alt-escape", keys: "shift-ctrl-alt-escape", action: "app.reset", remove: true }))).toEqual({ global: {} });
+  const builtInHatch = '{"global":{"ctrl-alt-shift-escape":"app.reset"}}';
+  expect(parse({ global: { "ctrl-alt-shift-escape": "app.reset" } }).entries.find((entry) => entry.keys === "ctrl-alt-shift-escape" && entry.action === "app.reset")).toMatchObject({ locked: true });
+  expect(() => patchKeysText(builtInHatch, { scope: "global", oldKeys: "shift-ctrl-alt-escape", keys: "shift-ctrl-alt-escape", action: "app.reset", remove: true })).toThrow();
+  expect(() => patchKeysText('{"global":{}}', { scope: "global", oldKeys: "ctrl-alt-shift-escape", keys: "ctrl-alt-shift-escape", remove: true })).toThrow();
+});
+
+test("patches the requested raw chord on macOS and removes legacy empty keys", () => {
+  const secondary = '{"global":{"ctrl-a":"app.help","secondary-a":"tab.new"}}';
+  expect(JSON.parse(patchKeysText(secondary, {
+    scope: "global", oldKeys: "secondary-a", keys: "secondary-a", remove: true, mac: true,
+  }))).toEqual({ global: { "ctrl-a": "app.help" } });
+  expect(JSON.parse(patchKeysText(secondary, {
+    scope: "global", oldKeys: "cmd-a", keys: "cmd-a", remove: true, mac: true,
+  }))).toEqual({ global: { "ctrl-a": "app.help" } });
+
+  const aliases = '{"global":{"ctrl-cmd-a":"app.help","cmd-ctrl-a":"tab.new"}}';
+  expect(JSON.parse(patchKeysText(aliases, {
+    scope: "global", oldKeys: "cmd-ctrl-a", keys: "cmd-ctrl-a", remove: true, mac: true,
+  }))).toEqual({ global: { "ctrl-cmd-a": "app.help" } });
+  expect(JSON.parse(patchKeysText(aliases, {
+    scope: "global", oldKeys: "cmd-ctrl-a", keys: "ctrl-h", action: "tab.new", mac: true,
+  }))).toEqual({ global: { "ctrl-cmd-a": "app.help", "ctrl-h": "tab.new" } });
+
+  const empty = '{"global":{"":"app.help"}}';
+  expect(JSON.parse(patchKeysText(empty, {
+    scope: "global", oldKeys: "", keys: "ctrl-h", action: "app.help",
+  }))).toEqual({ global: { "ctrl-h": "app.help" } });
+  for (const keys of ["", "   ", "\t\n"]) {
+    expect(() => patchKeysText("{}", { scope: "global", oldKeys: undefined, keys, action: "app.help" })).toThrow("key shortcut cannot be empty");
+  }
+});
+
+test("protects normalized same-scope conflicts and masks repaired layout issues", () => {
+  const { entries } = parse({ global: { "ctrl-a": "layout.show:missing" }, "layout:idea": { "ctrl-a": "layout.show:sidebar", "shift-ctrl-a": "layout.show:sidebar" } });
+  expect(findChordConflicts(entries, "layout:idea", "shift-secondary-a")).toHaveLength(1);
+  expect(findChordConflicts(entries, "layout:idea", "SHIFT-CTRL-A", false, "shift-ctrl-a")).toHaveLength(0);
+  const aliasEntries = parse({ global: { "ctrl-cmd-a": "app.help", "cmd-ctrl-a": "tab.new" } }, null, true).entries;
+  expect(findChordConflicts(aliasEntries, "global", "cmd-ctrl-a", true, "ctrl-cmd-a").map((entry) => entry.keys)).toEqual(["cmd-ctrl-a"]);
+  const tree = { type: "block", id: "sidebar" };
+  const diagnosed = diagnoseLayoutBindings(computeOverrides(entries, "idea"), tree, "idea");
+  expect(diagnosed.find((entry) => entry.scope === "global" && entry.keys === "ctrl-a")).toMatchObject({
+    overrideText: "Overridden by layout:idea",
+  });
+  expect(diagnosed.find((entry) => entry.scope === "global" && entry.keys === "ctrl-a")?.issue).toBeUndefined();
 });

@@ -337,7 +337,8 @@ fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> Hos
         });
     }
     if settings_frame {
-        module.declarations(super::settings_frame_declarations())
+        module = super::settings_frame_bridge(module, true).declarations(super::settings_frame_declarations());
+        module
     } else {
         module.declarations(DECLARATIONS)
     }
@@ -1481,6 +1482,10 @@ fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
         for needle in [
             "st-s-keyboard",
             "st-keys-search",
+            "st-keys-add",
+            "st-keys-reset-defaults",
+            "st-keys-edit-global-ctrl-a",
+            "st-keys-remove-global-ctrl-a",
             "app.help",
             "global · Send text",
             "fixture text",
@@ -1500,7 +1505,86 @@ fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
             );
         }
         assert!(!tree.contains("st-keys-scope-issues"), "{platform}: {tree}");
+        assert!(
+            !tree.contains("st-keys-edit-global-ctrl-alt-shift-escape"),
+            "{platform}: reserved escape hatch must hide edit: {tree}"
+        );
+        assert!(
+            !tree.contains("st-keys-remove-global-ctrl-alt-shift-escape"),
+            "{platform}: reserved escape hatch must hide remove: {tree}"
+        );
     }
+}
+
+#[gpui::test]
+fn settings_keyboard_renders_native_validator_issues_without_fallback(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "frame/settings",
+        keyboard_values("linux", r#"{"global":{"hyper-a":"app.help"}}"#, None),
+        None,
+    )
+    .unwrap();
+    assert!(tree.contains("Issue · Invalid keystroke"), "native validator issue missing: {tree}");
+}
+
+#[gpui::test]
+fn settings_keyboard_creates_editor_inputs_before_rendering(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let values = keyboard_values("linux", r#"{"global":{"ctrl-a":"app.help"}}"#, None);
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "frame/settings",
+        values,
+        Some("this.newShortcut({}, { notify() {} });"),
+    )
+    .unwrap();
+    for needle in [
+        "st-keys-edit-key",
+        "st-keys-edit-action",
+        "st-keys-save-edit",
+        "st-keys-cancel-edit",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}: {tree}");
+    }
+    let values = keyboard_values("linux", r#"{"global":{"ctrl-a":"app.help"}}"#, None);
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "frame/settings",
+        values,
+        Some("this.openShortcutEditor({ scope: 'global', keys: 'ctrl-a', rawAction: 'app.help', actionInfo: { type: 'command', command: 'app.help' }, locked: false }, { notify() {} }); this.shortcutConflict = { keys: 'ctrl-b', conflicts: [{ keys: 'ctrl-a' }] };"),
+    )
+    .unwrap();
+    for needle in [
+        "st-keys-editor-global-ctrl-a",
+        "st-keys-edit-key",
+        "st-keys-edit-action",
+        "st-keys-save-edit",
+        "st-keys-cancel-edit",
+        "st-keys-conflict",
+    ] {
+        assert!(tree.contains(needle), "edit missing {needle}: {tree}");
+    }
+    assert!(
+        !tree.contains("st-keys-edit-scope"),
+        "existing shortcut editor must not render scope input: {tree}"
+    );
+    let values = keyboard_values("linux", r#"{"global":{"ctrl-a":"app.help"}}"#, None);
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "frame/settings",
+        values,
+        Some("const render = this.render; this.render = function(cx) { this.shortcutDefaultsConfirm = true; return render.call(this, cx); };"),
+    )
+    .unwrap();
+    assert!(tree.contains("Confirm restore defaults"), "missing defaults confirmation: {tree}");
 }
 
 #[gpui::test]
@@ -1551,7 +1635,7 @@ fn settings_keyboard_diagnoses_active_layout_bindings(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let keys = r#"{
-        "global": {"ctrl-a":"layout.toggle:shadowed", "ctrl-b":"layout.hide:missing"},
+        "global": {"ctrl-a":"layout.toggle:shadowed", "ctrl-b":"layout.hide:missing", "ctrl-c":{"command":"layout.select","args":{"stack":"panel-body","child":"missing"}}},
         "layout:main": {"secondary-a":"terminal"},
         "layout:other": {"ctrl-c":"layout.show:inactive"},
         "mod:editor": {"ctrl-b":"editor.save"}
@@ -1560,7 +1644,11 @@ fn settings_keyboard_diagnoses_active_layout_bindings(cx: &mut TestAppContext) {
     let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
     for needle in [
         "st-keys-issues-banner",
-        "1 layout binding issue · main",
+        "st-keys-reset-layout",
+        "st-keys-fix-ctrl-b-terminal-global",
+        "st-keys-fix-ctrl-c-select-panel-body-files-global",
+        "st-keys-fix-ctrl-b-node-panel-body-global",
+        "2 layout binding issues · main",
         "st-keys-show-issues",
         r#"Issue · Layout node \"missing\" is missing from the active layout"#,
         "Overridden by layout:main",
@@ -1597,9 +1685,13 @@ fn settings_keyboard_locks_shortcuts_when_keys_fail_to_load(cx: &mut TestAppCont
             detail,
             "app.reset",
             "Locked · System shortcut",
+            "st-keys-reset-defaults",
         ] {
             assert!(tree.contains(needle), "missing {needle}: {tree}");
         }
+        assert!(!tree.contains("st-keys-add"), "locked shortcuts must hide add");
+        assert!(!tree.contains("st-keys-edit-global-ctrl-a"), "locked shortcuts must hide edit");
+        assert!(!tree.contains("st-keys-remove-global-ctrl-alt-shift-escape"), "locked escape hatch must hide remove");
         assert_eq!(tree.contains("app.help"), show_binding, "{tree}");
     }
 }

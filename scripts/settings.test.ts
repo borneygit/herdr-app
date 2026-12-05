@@ -89,11 +89,12 @@ function activeLayout(tree: Rendered, name: string) {
 }
 
 let record = false;
+let rendering = false;
 let platform = "linux";
 let section = "look";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const runCommands: string[] = [];
-let otherLayouts: Record<string, { title?: string; id?: string; type?: string }> = {};
+let otherLayouts: Record<string, { title?: string; id?: string; type?: string; children?: unknown[] }> = {};
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
 let herdHc: ((args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>) | undefined;
@@ -105,8 +106,9 @@ const values: Record<string, any> = {
   svg: makeElement,
   Popup: { new: makeElement },
   Input: { new: makeElement },
-  InputState: { new: () => {
-    let value = "";
+  InputState: { new: (options: { value?: string } = {}) => {
+    if (rendering) throw new TypeError("refuse_creation_in_render");
+    let value = options.value ?? "";
     let change: ((event: unknown, cx: unknown) => void) | undefined;
     return {
       value: () => value,
@@ -130,6 +132,69 @@ const values: Record<string, any> = {
   },
   layoutOptions: () => ({}),
   unavailableLayoutOptions: () => unavailable,
+  defaultKeysText: () => '{"global":{"ctrl-a":"app.help"}}',
+  validateKeysText: (text: string) => {
+    let root: Record<string, Record<string, unknown>>;
+    try { root = JSON.parse(text); }
+    catch (error) { return { ok: false, loadable: false, error: String(error), entries: [] }; }
+    const known = new Set(["app.help", "app.reset", "space.new", "space.focus", "tab.new", "terminal", "terminal.search", "layout.toggle", "layout.show", "layout.hide", "layout.resize", "layout.select"]);
+    const modifiers = new Map([["ctrl", "ctrl"], ["control", "ctrl"], ["alt", "alt"], ["shift", "shift"], ["cmd", "platform"], ["super", "platform"], ["win", "platform"], ["platform", "platform"], ["fn", "fn"], ["function", "fn"]]);
+    const normalize = (keys: string) => {
+      const raw = keys.split(/\s+/u).filter(Boolean);
+      if (!raw.length) return null;
+      const out: string[] = [];
+      for (const stroke of raw) {
+        const parts = stroke.toLowerCase().split("-");
+        const held = new Set<string>();
+        const key = parts.pop();
+        if (!key) return null;
+        for (const part of parts) {
+          const modifier = part === "secondary" ? (platform === "macos" ? "platform" : "ctrl") : modifiers.get(part);
+          if (!modifier) return null;
+          held.add(modifier);
+        }
+        out.push([...["ctrl", "alt", "shift", "platform", "fn"].filter((modifier) => held.has(modifier)), key].join("-"));
+      }
+      return out.join(" ");
+    };
+    const allowedArgs: Record<string, Set<string>> = {
+      "layout.toggle": new Set(["id"]),
+      "layout.show": new Set(["id"]),
+      "layout.hide": new Set(["id"]),
+      "layout.resize": new Set(["id", "px", "percent"]),
+      "layout.select": new Set(["stack", "child"]),
+    };
+    const entries = Object.entries(root).flatMap(([section, bindings]) => Object.entries(bindings).map(([keys, action]) => {
+      const object = action && typeof action === "object" && !Array.isArray(action) ? action as Record<string, unknown> : null;
+      const command = typeof action === "string" ? action.split(":", 1)[0] : typeof object?.command === "string" ? object.command : "";
+      const normalized = normalize(keys);
+      const empty = !keys.trim();
+      const reserved = normalized === "ctrl-alt-shift-escape";
+      const validSection = section === "global" || section === "terminal" || section.startsWith("layout:") || section.startsWith("mod:");
+      const isKnownAction = typeof action === "string"
+        ? action.startsWith("send:") || action === "terminal" || known.has(command) || command.includes(".")
+        : Boolean(object && typeof object.command === "string" && (known.has(command) || command.includes(".")));
+      let malformedObject: string | undefined;
+      if (object) {
+        if (Object.keys(object).some((field) => field !== "command" && field !== "args")) malformedObject = "unknown object field";
+        else if (Object.hasOwn(object, "args")) {
+          const objArgs = object.args;
+          if (!objArgs || typeof objArgs !== "object" || Array.isArray(objArgs)) malformedObject = "args must be an object";
+          else if (allowedArgs[command] && Object.keys(objArgs).some((key) => !allowedArgs[command].has(key))) malformedObject = "unknown argument";
+        }
+      }
+      const error = !validSection ? `unknown section ${section}`
+        : empty ? "key shortcut cannot be empty"
+        : !normalized ? "Invalid keystroke"
+          : malformedObject ? malformedObject
+            : reserved ? "ctrl-alt-shift-escape is reserved for resetting Herdr"
+              : !isKnownAction ? `unknown action ${String(command)}` : undefined;
+      const loadable = validSection && !reserved && isKnownAction && (empty || Boolean(normalized));
+      return { section, keys, normalized, error, loadable };
+    }));
+    const errors = entries.filter((entry) => entry.error).map((entry) => entry.error!);
+    return { ok: errors.length === 0, loadable: entries.every((entry) => entry.loadable), error: errors.join("; ") || null, entries };
+  },
   commands: () => [
     "app.help", "app.reset", "space.new", "tab.new", "terminal.search",
     "layout.toggle", "layout.show", "layout.hide", "layout.resize", "layout.select",
@@ -149,22 +214,30 @@ const values: Record<string, any> = {
     if (path === "/home/keys.error") return disk.keysError;
     return disk.raw;
   },
-  writeTextFile: async (_path: string, text: string, expected: string | null) => {
+  writeTextFile: async (path: string, text: string, expected: string | null) => {
     disk.writes++;
     if (disk.beforeWrite) await disk.beforeWrite();
     if (disk.fail) throw new Error(disk.fail);
     if (disk.race !== undefined) {
-      disk.raw = disk.race;
+      if (path === "/home/keys.json") disk.keysRaw = disk.race;
+      else disk.raw = disk.race;
       disk.race = undefined;
     }
-    if (expected !== disk.raw) throw new Error("changed since read");
-    disk.raw = text;
+    const current = path === "/home/keys.json" ? disk.keysRaw : disk.raw;
+    if (expected !== current) throw new Error("changed since read");
+    if (path === "/home/keys.json") disk.keysRaw = text;
+    else disk.raw = text;
   },
 };
 const names = [...source.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim()));
 Object.assign(values, shortcuts);
-const args = names.map(name => values[name] ?? (() => undefined));
-const Settings = new Function(...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))(...args);
+const makeSettings = (overrides: Record<string, unknown> = {}) => {
+  const merged = { ...values, ...overrides };
+  return new Function(...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))(
+    ...names.map(name => Object.hasOwn(merged, name) ? merged[name] : (() => undefined)),
+  );
+};
+const Settings = makeSettings();
 
 function settled(invoke: (cx: unknown) => void) {
   return new Promise<void>((done) => {
@@ -500,10 +573,11 @@ test("legacy SSH remove stays compatible and switching requires a confirmed herd
   } finally { record = false; herdHc = undefined; }
 });
 
-function keyboardHarness() {
+function keyboardHarness(overrides?: Record<string, unknown>) {
   record = true;
   section = "keyboard";
-  const view = new Settings();
+  const SettingsClass = overrides ? makeSettings(overrides) : Settings;
+  const view = new SettingsClass();
   const tasks: Promise<void>[] = [];
   let redraws = 0;
   const cx = {
@@ -513,7 +587,7 @@ function keyboardHarness() {
     timer: { every() {} },
   };
   const settleTasks = () => Promise.all(tasks.splice(0));
-  const tree = () => view.keyboard({});
+  const tree = () => { rendering = true; try { return view.keyboard({}); } finally { rendering = false; } };
   const text = () => [...renderedItems(tree())].filter((item) => typeof item === "string");
   const cleanup = () => { record = false; section = "look"; };
   view.init({}, cx);
@@ -581,6 +655,27 @@ test("Keyboard loads and reloads shortcuts, searches live, and never writes", as
     delete otherLayouts.withSidebar;
     shown.name = "example";
     cleanup();
+  }
+});
+
+test("Keyboard validator stub mirrors native empty, alias, and action contracts", () => {
+  platform = "macos";
+  try {
+    const empty = values.validateKeysText('{"global":{"   ":"app.help"}}');
+    expect(empty.loadable).toBe(true);
+    expect(empty.entries[0]).toMatchObject({ error: "key shortcut cannot be empty" });
+    expect(values.validateKeysText('{"global":{"   ":"not-a-command"}}').loadable).toBe(false);
+    const send = values.validateKeysText('{"global":{"secondary-a":"send:x"}}');
+    expect(send.ok).toBe(true);
+    expect(send.entries[0]).toMatchObject({ normalized: "platform-a", error: undefined });
+    expect(values.validateKeysText('{"global":{"ctrl-a hyper-b":"app.help"}}')).toMatchObject({ ok: false, loadable: false });
+    expect(values.validateKeysText('{"global":{"ctrl-a":"not-a-command"}}').loadable).toBe(false);
+    expect(values.validateKeysText('{"unknown":{"ctrl-a":"app.help"}}').loadable).toBe(false);
+    expect(values.validateKeysText('{"global":{"ctrl-alt-shift-escape":"app.help"}}').loadable).toBe(false);
+    expect(values.validateKeysText('{"global":{"shift-ctrl-alt-escape":"app.reset"}}').loadable).toBe(false);
+    expect(values.validateKeysText('{"global":{"ctrl-a":{"command":"layout.select","args":{"stack":"s","child":"c","keep":true}}}}').ok).toBe(false);
+  } finally {
+    platform = "linux";
   }
 });
 
@@ -691,5 +786,416 @@ test("Keyboard shows layout and terminal overrides and suppresses the shadowed l
   } finally {
     shown.name = "example";
     cleanup();
+  }
+});
+
+test("Keyboard edits shortcuts, protects conflicts, and resets only the requested scope", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({
+    global: { "ctrl-a": "app.help", "ctrl-b": "tab.new" },
+    "layout:example": { "ctrl-c": "terminal" },
+  });
+  const { view, cx, tree, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    expect(control(tree(), "st-keys-reset-layout")).toBeDefined();
+    const first = view.shortcutConfig.entries.find((entry: any) => entry.scope === "global" && entry.keys === "ctrl-a");
+    expect(first).toBeDefined();
+    const reserved = view.shortcutConfig.entries.find((entry: any) => entry.keys === "ctrl-alt-shift-escape");
+    view.removeShortcut(reserved, cx);
+    expect(disk.writes).toBe(0);
+
+    view.saveShortcut(first, "ctrl-c", "app.help", cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({
+      global: { "ctrl-b": "tab.new", "ctrl-c": "app.help" },
+      "layout:example": { "ctrl-c": "terminal" },
+    });
+
+    const next = view.shortcutConfig.entries.find((entry: any) => entry.scope === "global" && entry.keys === "ctrl-c");
+    view.saveShortcut(next, "ctrl-b", "app.help", cx);
+    expect(view.shortcutConflict?.conflicts.map((entry: any) => entry.keys)).toEqual(["ctrl-b"]);
+    expect(disk.writes).toBe(1);
+    control(tree(), "st-keys-conflict-cancel")!.click!(null, cx);
+    expect(view.shortcutConflict).toBeNull();
+
+    view.saveShortcut(next, "ctrl-b", "app.help", cx);
+    control(tree(), "st-keys-conflict-replace")!.click!(null, cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({
+      global: { "ctrl-b": "app.help" },
+      "layout:example": { "ctrl-c": "terminal" },
+    });
+
+    view.resetLayoutShortcuts("example", cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "ctrl-b": "app.help" } });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Keyboard edits create inputs outside render and reject empty Apply without writing", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({ global: { "ctrl-a": "app.help", "ctrl-b": "tab.new" } });
+  const { view, cx, tree, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    control(tree(), "st-keys-add")!.click!(null, cx);
+    expect(view.shortcutEdits["new:"]).toBeDefined();
+    const before = disk.writes;
+    control(tree(), "st-keys-save-edit")!.click!(null, cx);
+    expect(disk.writes).toBe(before);
+    expect(disk.toasts.at(-1).body).toContain("key shortcut cannot be empty");
+    view.shortcutEdits["new:"].keysInput.type("ctrl-z", cx);
+    control(tree(), "st-keys-cancel-edit")!.click!(null, cx);
+    expect(view.shortcutEdits["new:"]).toBeUndefined();
+
+    const entry = view.shortcutConfig.entries.find((item: any) => item.scope === "global" && item.keys === "ctrl-a");
+    control(tree(), "st-keys-edit-global-ctrl-a")!.click!(null, cx);
+    view.shortcutConflict = { entry, keys: "ctrl-b", action: "app.help", conflicts: [view.shortcutConfig.entries.find((item: any) => item.keys === "ctrl-b")] };
+    view.shortcutEdits["global:ctrl-a"].keysInput.type("ctrl-z", cx);
+    expect(view.shortcutConflict).toBeNull();
+    view.shortcutConflict = { entry, keys: "ctrl-b", action: "app.help", conflicts: [view.shortcutConfig.entries.find((item: any) => item.keys === "ctrl-b")] };
+    view.shortcutEdits["global:ctrl-a"].actionInput.type("tab.new", cx);
+    expect(view.shortcutConflict).toBeNull();
+    view.shortcutConflict = { entry, keys: "ctrl-b", action: "app.help", conflicts: [view.shortcutConfig.entries.find((item: any) => item.keys === "ctrl-b")] };
+    control(tree(), "st-keys-cancel-edit")!.click!(null, cx);
+    expect(view.shortcutConflict).toBeNull();
+    expect(view.shortcutEdits["global:ctrl-a"]).toBeUndefined();
+
+    control(tree(), "st-keys-edit-global-ctrl-a")!.click!(null, cx);
+    view.shortcutEdits["global:ctrl-a"].keysInput.type("ctrl-b", cx);
+    view.shortcutEdits["global:ctrl-a"].actionInput.type("app.help", cx);
+    control(tree(), "st-keys-save-edit")!.click!(null, cx);
+    expect(control(tree(), "st-keys-conflict-replace")).toBeDefined();
+    control(tree(), "st-keys-conflict-replace")!.click!(null, cx);
+    await settleTasks();
+    await settleTasks();
+    expect(view.shortcutConflict).toBeNull();
+    expect(view.shortcutEdits["global:ctrl-a"]).toBeUndefined();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "ctrl-b": "app.help" } });
+  } finally {
+    cleanup();
+  }
+});
+
+test("Keyboard repairs layout.select and layout.resize while preserving valid sibling args", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({
+    global: { "ctrl-a": "app.help" },
+    "layout:repair": {
+      "ctrl-a": { command: "layout.select", args: { stack: "missing", child: "missing" } },
+      "ctrl-b": { command: "layout.resize", args: { id: "missing", px: 240 } },
+    },
+  });
+  shown.name = "repair";
+  otherLayouts.repair = {
+    id: "root",
+    type: "row",
+    children: [{ id: "stack", type: "stack", children: [{ id: "child", type: "block" }] }],
+  };
+  const { view, cx, tree, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    const fix = control(tree(), "st-keys-fix-ctrl-a-select-stack-child-layout:repair");
+    expect(fix).toBeDefined();
+    fix!.click!(null, cx);
+    await settleTasks();
+    await settleTasks();
+    const resizeFix = control(tree(), "st-keys-fix-ctrl-b-node-child-layout:repair");
+    expect(resizeFix).toBeDefined();
+    resizeFix!.click!(null, cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({
+      global: { "ctrl-a": "app.help" },
+      "layout:repair": {
+        "ctrl-a": { command: "layout.select", args: { stack: "stack", child: "child" } },
+        "ctrl-b": { command: "layout.resize", args: { id: "child", px: 240 } },
+      },
+    });
+  } finally {
+    cleanup();
+    shown.name = "example";
+    delete otherLayouts.repair;
+  }
+});
+
+test("Keyboard repairs global issues into the active layout and keeps scoped repairs local", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({
+    global: { "ctrl-a": "layout.hide:missing" },
+    terminal: { "ctrl-b": "layout.hide:missing" },
+  });
+  shown.name = "repair";
+  otherLayouts.repair = { id: "root", type: "row", children: [{ id: "child", type: "block" }] };
+  const { cx, tree, text, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    expect(control(tree(), "st-keys-issues-banner")).toBeDefined();
+    const globalFix = control(tree(), "st-keys-fix-ctrl-a-node-child-global");
+    expect(globalFix).toBeDefined();
+    globalFix!.click!(null, cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({
+      global: { "ctrl-a": "layout.hide:missing" },
+      terminal: { "ctrl-b": "layout.hide:missing" },
+      "layout:repair": { "ctrl-a": "layout.hide:child" },
+    });
+    expect(control(tree(), "st-keys-fix-ctrl-a-node-child-global")).toBeUndefined();
+    expect(text()).toContain("1 layout binding issue · repair");
+
+    const terminalFix = control(tree(), "st-keys-fix-ctrl-b-node-child-terminal");
+    expect(terminalFix).toBeDefined();
+    terminalFix!.click!(null, cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({
+      global: { "ctrl-a": "layout.hide:missing" },
+      terminal: { "ctrl-b": "layout.hide:child" },
+      "layout:repair": { "ctrl-a": "layout.hide:child" },
+    });
+    expect(control(tree(), "st-keys-issues-banner")).toBeUndefined();
+  } finally {
+    cleanup();
+    shown.name = "example";
+    delete otherLayouts.repair;
+  }
+});
+
+test("Keyboard gives immediate draft errors, supports cancel, and allows unrelated edits and reset-layout around bad objects", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({
+    global: {
+      "ctrl-a": "app.help",
+      "ctrl-b": { command: "app.help", args: null },
+      "ctrl-c": { command: "app.help", args: null },
+    },
+    "layout:example": { "ctrl-d": "terminal" },
+  });
+  const { view, cx, tree, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    const good = view.shortcutConfig.entries.find((entry: any) => entry.keys === "ctrl-a");
+    view.saveShortcut(good, "ctrl-z", "app.help", cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toMatchObject({ global: { "ctrl-z": "app.help", "ctrl-b": { args: null }, "ctrl-c": { args: null } } });
+
+    const broken = view.shortcutConfig.entries.find((entry: any) => entry.keys === "ctrl-b");
+    view.removeShortcut(broken, cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!).global["ctrl-b"]).toBeUndefined();
+
+    control(tree(), "st-keys-reset-layout")!.click!(null, cx);
+    await settleTasks();
+    await settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({
+      global: { "ctrl-z": "app.help", "ctrl-c": { command: "app.help", args: null } },
+    });
+
+    view.newShortcut({}, cx);
+    tree();
+    const draft = view.shortcutEdits["new:"];
+    draft.keysInput.type("ctrl-y", cx);
+    draft.actionInput.type('{"command":"app.help","args":null}', cx);
+    expect(control(tree(), "st-keys-edit-error")).toBeDefined();
+    const writesBeforeBadApply = disk.writes;
+    control(tree(), "st-keys-save-edit")!.click!(null, cx);
+    expect(disk.writes).toBe(writesBeforeBadApply);
+    expect(disk.toasts.at(-1).title).toBe("Invalid shortcut");
+    control(tree(), "st-keys-cancel-edit")!.click!(null, cx);
+    expect(view.shortcutNew).toBe(false);
+    expect(view.shortcutEdits["new:"]).toBeUndefined();
+  } finally {
+    cleanup();
+  }
+});
+
+test("Keyboard restores defaults via UI confirmation without app.reset and fails closed without native validation", async () => {
+  resetDisk(null);
+  runCommands.length = 0;
+  disk.keysRaw = JSON.stringify({ global: { "ctrl-a": "tab.new" } });
+  const { view, cx, tree, settleTasks, cleanup } = keyboardHarness();
+  try {
+    await settleTasks();
+    const resetButton = () => control(tree(), "st-keys-reset-defaults")!;
+    expect([...renderedItems(resetButton())]).toContain("Restore platform defaults");
+
+    resetButton().click!(null, cx);
+    expect(view.shortcutDefaultsConfirm).toBe(true);
+    expect(disk.writes).toBe(0);
+    expect(runCommands).toEqual([]);
+    expect([...renderedItems(resetButton())]).toContain("Confirm restore defaults");
+
+    control(tree(), "st-keys-edit-global-ctrl-a")!.click!(null, cx);
+    expect(view.shortcutDefaultsConfirm).toBe(false);
+    expect([...renderedItems(resetButton())]).toContain("Restore platform defaults");
+    control(tree(), "st-keys-cancel-edit")!.click!(null, cx);
+
+    resetButton().click!(null, cx);
+    expect(view.shortcutDefaultsConfirm).toBe(true);
+    view.refreshShortcuts(cx);
+    await settleTasks();
+    expect(view.shortcutDefaultsConfirm).toBe(false);
+    expect(disk.writes).toBe(0);
+
+    resetButton().click!(null, cx);
+    expect([...renderedItems(resetButton())]).toContain("Confirm restore defaults");
+    resetButton().click!(null, cx);
+    await settleTasks();
+    await settleTasks();
+    expect(disk.writes).toBe(1);
+    expect(runCommands).toEqual([]);
+    expect(disk.keysRaw).toBe(JSON.stringify({ global: { "ctrl-a": "app.help" } }));
+    expect([...renderedItems(resetButton())]).toContain("Restore platform defaults");
+  } finally {
+    cleanup();
+  }
+
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({ global: { "ctrl-a": "tab.new" } });
+  const missingValidator = keyboardHarness({ validateKeysText: undefined });
+  try {
+    await missingValidator.settleTasks();
+    expect(missingValidator.view.shortcutConfig.locked).toBe(true);
+    expect(control(missingValidator.tree(), "st-keys-error")).toBeDefined();
+    expect(control(missingValidator.tree(), "st-keys-add")).toBeUndefined();
+    missingValidator.view.saveShortcut({ scope: "global", keys: "ctrl-a", locked: false }, "ctrl-z", "app.help", missingValidator.cx);
+    expect(disk.writes).toBe(0);
+    expect(disk.toasts.at(-1).title).toBe("Shortcuts locked");
+  } finally {
+    missingValidator.cleanup();
+  }
+});
+
+test("Keyboard guards concurrent saves, handles alias/macOS conflicts, prunes orphan drafts, and unlocks reordered escape hatch", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({ global: { "ctrl-a": "app.help", "ctrl-b": "tab.new" } });
+  const guard = keyboardHarness();
+  try {
+    await guard.settleTasks();
+    const pending = delayNextWrite();
+    const first = guard.view.shortcutConfig.entries.find((item: any) => item.keys === "ctrl-a");
+    guard.view.saveShortcut(first, "ctrl-z", "app.help", guard.cx);
+    await pending.started;
+    expect(guard.view.shortcutSaving).toBe(true);
+    guard.view.saveShortcut(first, "ctrl-y", "app.help", guard.cx);
+    guard.view.removeShortcut(first, guard.cx);
+    guard.view.resetDefaultShortcuts(guard.cx);
+    expect(disk.writes).toBe(1);
+    pending.release();
+    await guard.settleTasks();
+    await guard.settleTasks();
+    expect(guard.view.shortcutSaving).toBe(false);
+    expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "ctrl-b": "tab.new", "ctrl-z": "app.help" } });
+  } finally {
+    guard.cleanup();
+  }
+
+  resetDisk(null);
+  platform = "macos";
+  disk.keysRaw = JSON.stringify({ global: { "ctrl-cmd-a": "app.help", "cmd-ctrl-a": "tab.new", "secondary-b": "space.new" } });
+  const aliasHarness = keyboardHarness();
+  try {
+    await aliasHarness.settleTasks();
+    expect(control(aliasHarness.tree(), "st-keys-edit-global-ctrl-alt-shift-escape")).toBeUndefined();
+    expect(control(aliasHarness.tree(), "st-keys-remove-global-ctrl-alt-shift-escape")).toBeUndefined();
+
+    control(aliasHarness.tree(), "st-keys-edit-global-ctrl-cmd-a")!.click!(null, aliasHarness.cx);
+    aliasHarness.view.shortcutEdits["global:ctrl-cmd-a"].keysInput.type("cmd-ctrl-a", aliasHarness.cx);
+    control(aliasHarness.tree(), "st-keys-save-edit")!.click!(null, aliasHarness.cx);
+    expect(control(aliasHarness.tree(), "st-keys-conflict-replace")).toBeDefined();
+    control(aliasHarness.tree(), "st-keys-conflict-replace")!.click!(null, aliasHarness.cx);
+    await aliasHarness.settleTasks();
+    await aliasHarness.settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "cmd-ctrl-a": "app.help", "secondary-b": "space.new" } });
+    expect(disk.toasts.some((toast) => toast.title === "Edited shortcut removed")).toBe(false);
+
+    control(aliasHarness.tree(), "st-keys-add")!.click!(null, aliasHarness.cx);
+    aliasHarness.view.shortcutEdits["new:"].keysInput.type("cmd-b", aliasHarness.cx);
+    aliasHarness.view.shortcutEdits["new:"].actionInput.type("app.help", aliasHarness.cx);
+    control(aliasHarness.tree(), "st-keys-save-edit")!.click!(null, aliasHarness.cx);
+    expect(aliasHarness.view.shortcutConflict?.conflicts.map((item: any) => item.keys)).toEqual(["secondary-b"]);
+    control(aliasHarness.tree(), "st-keys-conflict-replace")!.click!(null, aliasHarness.cx);
+    await aliasHarness.settleTasks();
+    await aliasHarness.settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "cmd-ctrl-a": "app.help", "cmd-b": "app.help" } });
+
+    control(aliasHarness.tree(), "st-keys-edit-global-cmd-ctrl-a")!.click!(null, aliasHarness.cx);
+    aliasHarness.view.shortcutEdits["global:cmd-ctrl-a"].keysInput.type("cmd-b", aliasHarness.cx);
+    control(aliasHarness.tree(), "st-keys-save-edit")!.click!(null, aliasHarness.cx);
+    expect(control(aliasHarness.tree(), "st-keys-conflict")).toBeDefined();
+    disk.keysRaw = JSON.stringify({ global: { "cmd-b": "app.help" } });
+    aliasHarness.view.refreshShortcuts(aliasHarness.cx);
+    await aliasHarness.settleTasks();
+    expect(aliasHarness.view.shortcutEdits["global:cmd-ctrl-a"]).toBeUndefined();
+    expect(aliasHarness.view.shortcutConflict).toBeNull();
+    expect(control(aliasHarness.tree(), "st-keys-conflict")).toBeUndefined();
+    expect(disk.toasts.at(-1).title).toBe("Edited shortcut removed");
+  } finally {
+    platform = "linux";
+    aliasHarness.cleanup();
+  }
+
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({ global: { "shift-ctrl-alt-escape": "app.reset", "ctrl-a": "app.help" } });
+  const hatchHarness = keyboardHarness();
+  try {
+    await hatchHarness.settleTasks();
+    expect(control(hatchHarness.tree(), "st-keys-edit-global-ctrl-alt-shift-escape")).toBeUndefined();
+    expect(control(hatchHarness.tree(), "st-keys-remove-global-ctrl-alt-shift-escape")).toBeUndefined();
+    const removeReordered = control(hatchHarness.tree(), "st-keys-remove-global-shift-ctrl-alt-escape");
+    expect(removeReordered).toBeDefined();
+    removeReordered!.click!(null, hatchHarness.cx);
+    await hatchHarness.settleTasks();
+    await hatchHarness.settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "ctrl-a": "app.help" } });
+    expect(values.validateKeysText(disk.keysRaw!).ok).toBe(true);
+  } finally {
+    hatchHarness.cleanup();
+  }
+});
+
+test("Keyboard stops a stale optimistic write and can recover a locked file with defaults", async () => {
+  resetDisk(null);
+  disk.keysRaw = JSON.stringify({ global: { "ctrl-a": "app.help" } });
+  const firstHarness = keyboardHarness();
+  try {
+    await firstHarness.settleTasks();
+    disk.race = JSON.stringify({ global: { "ctrl-a": "tab.new" } });
+    const entry = firstHarness.view.shortcutConfig.entries.find((item: any) => item.scope === "global" && item.keys === "ctrl-a");
+    firstHarness.view.saveShortcut(entry, "ctrl-b", "app.help", firstHarness.cx);
+    await firstHarness.settleTasks();
+    await firstHarness.settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "ctrl-a": "tab.new" } });
+    expect(disk.toasts.at(-1).body).toContain("Reload shortcuts before trying again");
+  } finally {
+    firstHarness.cleanup();
+  }
+
+  resetDisk(null);
+  disk.keysRaw = "{";
+  disk.keysError = "keys.json was not applied";
+  const lockedHarness = keyboardHarness();
+  try {
+    await lockedHarness.settleTasks();
+    expect(lockedHarness.view.shortcutConfig.locked).toBe(true);
+    lockedHarness.view.resetDefaultShortcuts(lockedHarness.cx);
+    lockedHarness.view.resetDefaultShortcuts(lockedHarness.cx);
+    await lockedHarness.settleTasks();
+    await lockedHarness.settleTasks();
+    expect(disk.keysRaw).toBe(JSON.stringify({ global: { "ctrl-a": "app.help" } }));
+    expect(lockedHarness.view.shortcutConfig.locked).toBe(false);
+    expect(control(lockedHarness.tree(), "st-keys-error")).toBeUndefined();
+    expect(control(lockedHarness.tree(), "st-keys-add")).toBeDefined();
+  } finally {
+    lockedHarness.cleanup();
   }
 });

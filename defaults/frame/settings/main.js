@@ -2,8 +2,8 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, commands } from "herdr";
-import { buildScopePills, computeOverrides, diagnoseLayoutBindings, filterShortcuts, parseKeysConfig } from "./shortcuts.js";
+import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, commands, defaultKeysText, validateKeysText } from "herdr";
+import { buildScopePills, computeOverrides, diagnoseLayoutBindings, filterShortcuts, parseKeysConfig, findChordConflicts, patchKeysText, resetLayoutOverrides, collectLayoutIndex, normalizeKeyChord } from "./shortcuts.js";
 
 const I = (name) => `frame/settings/${name}.svg`;
 const NODE_CANDIDATES = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node"];
@@ -61,6 +61,14 @@ export default class Settings extends View {
     this.shortcutInput = InputState.new({ placeholder: "Shortcut, command, or scope" });
     this.shortcutInput.on("change", (_e, cx) => cx.notify());
     this.shortcutScope = "All";
+    this.shortcutRaw = undefined;
+    this.shortcutValidator = null;
+    this.shortcutIgnoreErrorRaw = null;
+    this.shortcutSaving = false;
+    this.shortcutEdits = Object.create(null);
+    this.shortcutConflict = null;
+    this.shortcutNew = false;
+    this.shortcutDefaultsConfirm = false;
     this.renameInput = InputState.new();
     this.renameInput.on("focus", (_e, cx) => { this.renameFocused = true; cx.notify(); });
     this.renameInput.on("blur", (_e, cx) => { this.renameFocused = false; cx.notify(); });
@@ -708,6 +716,7 @@ export default class Settings extends View {
   }
 
   refreshShortcuts(cx) {
+    this.shortcutDefaultsConfirm = false;
     const request = (this.shortcutRequest ?? 0) + 1;
     this.shortcutRequest = request;
     cx.spawn(async (cx) => {
@@ -717,12 +726,243 @@ export default class Settings extends View {
       ]);
       if (request !== this.shortcutRequest) return;
       const readError = (file, result) => `Could not read ${file}: ${String(result.reason?.message ?? result.reason)}`;
-      const errorText = keys.status === "rejected" ? readError("keys.json", keys)
+      let errorText = keys.status === "rejected" ? readError("keys.json", keys)
         : error.status === "rejected" ? readError("keys.error", error) : error.value;
+      if (keys.status === "fulfilled" && keys.value === this.shortcutIgnoreErrorRaw) {
+        errorText = null;
+        this.shortcutIgnoreErrorRaw = null;
+      }
       const names = new Set(commands().map(({ name }) => name));
-      this.shortcutConfig = parseKeysConfig(keys.value, errorText, names, window()?.platform === "macos");
+      const previousRaw = this.shortcutRaw;
+      this.shortcutRaw = keys.status === "fulfilled" ? keys.value : null;
+      this.shortcutValidator = typeof validateKeysText === "function" ? validateKeysText : null;
+      this.shortcutConfig = parseKeysConfig(keys.status === "fulfilled" ? keys.value : null, errorText, names, window()?.platform === "macos", this.shortcutValidator);
+      this.shortcutDefaultsConfirm = false;
+      if ((previousRaw !== undefined && this.shortcutRaw !== previousRaw) || this.shortcutConfig?.locked) this.shortcutConflict = null;
+      if (this.shortcutConfig && !this.shortcutConfig.locked) {
+        const live = new Set(this.shortcutConfig.entries.map((entry) => `${entry.scope}:${entry.keys}`));
+        for (const key of Object.keys(this.shortcutEdits)) {
+          if (key === "new:" || live.has(key)) continue;
+          delete this.shortcutEdits[key];
+          this.shortcutConflict = null;
+          notify({ title: "Edited shortcut removed", body: "That binding was removed from keys.json.", level: "info" });
+        }
+      }
       cx.notify();
     });
+  }
+
+  shortcutWrite(next, cx, title = "Shortcuts not saved", allowLocked = false, requireOk = false, onSuccess) {
+    if (this.shortcutSaving) return;
+    this.shortcutDefaultsConfirm = false;
+    if ((!allowLocked && this.shortcutConfig?.locked) || this.shortcutRaw === undefined) {
+      notify({ title: "Shortcuts locked", body: "Load shortcuts before editing.", level: "error" });
+      return;
+    }
+    if (typeof this.shortcutValidator !== "function") {
+      notify({ title: "Shortcuts locked", body: "The native shortcut validator is unavailable.", level: "error" });
+      return;
+    }
+    try {
+      const result = this.shortcutValidator(next);
+      if (!(requireOk ? result?.ok : result?.loadable)) throw new Error(result?.error || "The native validator rejected this file");
+    } catch (error) {
+      notify({ title: "Invalid shortcuts", body: String(error?.message ?? error), level: "error" });
+      return;
+    }
+    const expected = this.shortcutRaw;
+    this.shortcutSaving = true;
+    cx.spawn(async (cx) => {
+      try {
+        await writeTextFile(`${appHome()}/keys.json`, next, expected);
+        this.shortcutRaw = next;
+        if (allowLocked) this.shortcutIgnoreErrorRaw = next;
+        onSuccess?.();
+        this.refreshShortcuts(cx);
+      } catch (error) {
+        notify({ title, body: `${String(error?.message ?? error)} Reload shortcuts before trying again.`, level: "error" });
+        this.refreshShortcuts(cx);
+      } finally {
+        this.shortcutSaving = false;
+      }
+      cx.notify();
+    });
+  }
+
+  shortcutChangeResult(next, scope, keys, previousErrors) {
+    let result;
+    try { result = this.shortcutValidator(next); }
+    catch (error) { return { error: String(error?.message ?? error) }; }
+    const target = result?.entries?.find((entry) => entry.section === scope && entry.keys === keys);
+    const errors = result?.entries?.filter((entry) => entry.error).length ?? Number.POSITIVE_INFINITY;
+    if (!result?.loadable || target?.error || errors > previousErrors) {
+      return { error: target?.error || result?.error || "Invalid shortcut" };
+    }
+    return { result };
+  }
+
+  saveShortcut(entry, keys, action, cx) {
+    if (this.shortcutSaving) return;
+    if (this.shortcutConfig?.locked || this.shortcutRaw === undefined || !this.shortcutValidator) {
+      notify({ title: "Shortcuts locked", body: "The native shortcut validator is unavailable.", level: "error" });
+      return;
+    }
+    const mac = window()?.platform === "macos";
+    const conflicts = findChordConflicts(this.shortcutConfig.entries, entry.scope, keys, mac, entry.isNew ? undefined : entry.keys);
+    if (conflicts.length) {
+      this.shortcutConflict = { entry, keys, action, conflicts };
+      notify({ title: "Shortcut already used", body: `Choose Replace to remove ${conflicts.map((item) => item.keys).join(", ")}.`, level: "error" });
+      cx.notify();
+      return;
+    }
+    let next;
+    try { next = patchKeysText(this.shortcutRaw, { scope: entry.scope, oldKeys: entry.isNew ? undefined : entry.keys, keys, action, mac }); }
+    catch (error) { notify({ title: "Invalid shortcut", body: String(error?.message ?? error), level: "error" }); return; }
+    const previousErrors = this.shortcutConfig.entries.filter((item) => item.issue).length;
+    const validation = this.shortcutChangeResult(next, entry.scope, keys, previousErrors);
+    if (validation.error) {
+      notify({ title: "Invalid shortcut", body: validation.error, level: "error" });
+      return;
+    }
+    this.shortcutConflict = null;
+    const draftKey = `${entry.isNew ? "new" : entry.scope}:${entry.keys}`;
+    this.shortcutWrite(next, cx, "Shortcuts not saved", false, false, () => {
+      delete this.shortcutEdits[draftKey];
+      if (entry.isNew) this.shortcutNew = false;
+    });
+  }
+
+  replaceShortcut(cx) {
+    const conflict = this.shortcutConflict;
+    if (this.shortcutSaving || this.shortcutConfig?.locked || !conflict || this.shortcutRaw == null) return;
+    let next;
+    try {
+      next = this.shortcutRaw;
+      const mac = window()?.platform === "macos";
+      for (const old of conflict.conflicts) next = patchKeysText(next, { scope: old.scope, oldKeys: old.keys, keys: old.keys, remove: true, mac });
+      next = patchKeysText(next, { scope: conflict.entry.scope, oldKeys: conflict.entry.isNew ? undefined : conflict.entry.keys, keys: conflict.keys, action: conflict.action, mac });
+    } catch (error) { notify({ title: "Cannot replace shortcut", body: String(error?.message ?? error), level: "error" }); return; }
+    const previousErrors = this.shortcutConfig.entries.filter((item) => item.issue).length;
+    const validation = this.shortcutChangeResult(next, conflict.entry.scope, conflict.keys, previousErrors);
+    if (validation.error) {
+      notify({ title: "Cannot replace shortcut", body: validation.error, level: "error" });
+      return;
+    }
+    const draftKey = `${conflict.entry.isNew ? "new" : conflict.entry.scope}:${conflict.entry.keys}`;
+    this.shortcutWrite(next, cx, "Shortcuts not saved", false, false, () => {
+      delete this.shortcutEdits[draftKey];
+      if (conflict.entry.isNew) this.shortcutNew = false;
+      this.shortcutConflict = null;
+    });
+  }
+
+  removeShortcut(entry, cx) {
+    if (this.shortcutSaving || this.shortcutConfig?.locked || entry.locked) return;
+    try {
+      const mac = window()?.platform === "macos";
+      this.shortcutWrite(patchKeysText(this.shortcutRaw, { scope: entry.scope, oldKeys: entry.keys, keys: entry.keys, action: entry.rawAction, remove: true, mac }), cx, "Shortcuts not saved", false, false, () => {
+        delete this.shortcutEdits[`${entry.scope}:${entry.keys}`];
+        this.shortcutConflict = null;
+      });
+    }
+    catch (error) { notify({ title: "Cannot remove shortcut", body: String(error?.message ?? error), level: "error" }); }
+  }
+
+  shortcutDraftIssue(entry, draft) {
+    if (typeof this.shortcutValidator !== "function" || this.shortcutRaw === undefined) return "Shortcut validation unavailable";
+    let action = draft.action;
+    try {
+      if (action.trim().startsWith("{")) action = JSON.parse(action);
+    } catch (error) {
+      return `Invalid action: ${String(error?.message ?? error)}`;
+    }
+    try {
+      const next = patchKeysText(this.shortcutRaw, { scope: draft.scope, oldKeys: entry.isNew ? undefined : entry.keys, keys: draft.keys, action, mac: window()?.platform === "macos" });
+      const previousErrors = this.shortcutConfig.entries.filter((item) => item.issue).length;
+      return this.shortcutChangeResult(next, draft.scope, draft.keys, previousErrors).error ?? null;
+    } catch (error) {
+      return String(error?.message ?? error);
+    }
+  }
+
+  openShortcutEditor(entry, cx) {
+    const key = `${entry.isNew ? "new" : entry.scope}:${entry.keys}`;
+    if (this.shortcutEdits[key]?.keysInput) return;
+    const action = typeof entry.rawAction === "string" ? entry.rawAction : JSON.stringify(entry.rawAction);
+    this.shortcutDefaultsConfirm = false;
+    const draft = this.shortcutEdits[key] = {
+      scope: entry.scope,
+      keys: entry.keys,
+      action,
+      scopeInput: entry.isNew ? InputState.new({ value: entry.scope }) : null,
+      keysInput: InputState.new({ value: entry.keys }),
+      actionInput: InputState.new({ value: action }),
+    };
+    draft.refreshIssue = () => { draft.issue = this.shortcutDraftIssue(entry, draft); };
+    draft.keysInput.on("change", (_event, cx) => { draft.keys = draft.keysInput.value(); this.shortcutConflict = null; draft.refreshIssue(); cx.notify(); });
+    draft.actionInput.on("change", (_event, cx) => { draft.action = draft.actionInput.value(); this.shortcutConflict = null; draft.refreshIssue(); cx.notify(); });
+    draft.scopeInput?.on("change", (_event, cx) => { draft.scope = draft.scopeInput.value(); this.shortcutConflict = null; draft.refreshIssue(); cx.notify(); });
+    draft.submit = (_event, cx) => {
+      let action = draft.action;
+      try { if (action.trim().startsWith("{")) action = JSON.parse(action); } catch (error) { notify({ title: "Invalid action", body: String(error), level: "error" }); return; }
+      this.saveShortcut({ ...entry, scope: draft.scope }, draft.keys, action, cx);
+    };
+    draft.keysInput.on("submit", draft.submit);
+    draft.actionInput.on("submit", draft.submit);
+    draft.scopeInput?.on("submit", draft.submit);
+    this.shortcutConflict = null;
+    cx.notify();
+  }
+
+  shortcutEditor(t, entry, mac) {
+    const key = `${entry.isNew ? "new" : entry.scope}:${entry.keys}`;
+    const draft = this.shortcutEdits[key];
+    if (!draft?.keysInput || !draft.actionInput) return null;
+    const submit = draft.submit;
+    return v_flex().id(`st-keys-editor-${entry.scope}-${entry.keys}`).gap(5).px(12).pb(8)
+      .when(Boolean(draft.scopeInput), (el) => el.child(Input.new(draft.scopeInput).id("st-keys-edit-scope").w_full().h(30).px(8).border_1().border_color(t.input)))
+      .child(Input.new(draft.keysInput).id("st-keys-edit-key").w_full().h(30).px(8).border_1().border_color(t.input))
+      .child(Input.new(draft.actionInput).id("st-keys-edit-action").w_full().h(30).px(8).border_1().border_color(t.input))
+      .when(Boolean(draft.issue), (el) => el.child(div().id("st-keys-edit-error").text_size(12).text_color(t.accent).child(draft.issue)))
+      .child(h_flex().gap(6)
+        .child(this.button(t, "st-keys-save-edit", "Apply", submit))
+        .child(this.button(t, "st-keys-cancel-edit", "Cancel", (_event, cx) => {
+          delete this.shortcutEdits[key];
+          if (entry.isNew) this.shortcutNew = false;
+          this.shortcutConflict = null;
+          cx.notify();
+        })));
+  }
+
+  resetLayoutShortcuts(activeLayout, cx) {
+    if (this.shortcutConfig?.locked || this.shortcutRaw === undefined) return;
+    try { this.shortcutWrite(resetLayoutOverrides(this.shortcutRaw, activeLayout), cx, "Layout shortcuts not reset"); }
+    catch (error) { notify({ title: "Cannot reset layout shortcuts", body: String(error?.message ?? error), level: "error" }); }
+  }
+
+  resetDefaultShortcuts(cx) {
+    if (this.shortcutSaving) return;
+    if (typeof defaultKeysText !== "function") {
+      notify({ title: "Defaults unavailable", body: "The native shortcut bridge is unavailable.", level: "error" });
+      return;
+    }
+    if (!this.shortcutDefaultsConfirm) {
+      this.shortcutDefaultsConfirm = true;
+      cx.notify();
+      return;
+    }
+    const next = defaultKeysText();
+    if (!next) return;
+    this.shortcutDefaultsConfirm = false;
+    this.shortcutWrite(next, cx, "Default shortcuts not restored", true, true);
+  }
+
+  newShortcut(t, cx) {
+    if (this.shortcutSaving) return;
+    this.shortcutNew = true;
+    this.openShortcutEditor({
+      scope: "global", keys: "", rawAction: "app.help", actionInfo: { command: "app.help", type: "command" }, locked: false, isNew: true,
+    }, cx);
   }
 
   openSection(section, cx) {
@@ -731,6 +971,7 @@ export default class Settings extends View {
     this.machineEdit = null;
     this.herdConfirm = false;
     this.herdDevice = null;
+    this.shortcutDefaultsConfirm = false;
     this.handle.focus();
     if (section === "keyboard") this.refreshShortcuts(cx);
     if (section === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
@@ -768,15 +1009,22 @@ export default class Settings extends View {
 
   shortcutRow(t, entry, mac) {
     const status = [entry.scope, SHORTCUT_TYPES[entry.actionInfo.type]].join(" · ");
-    return h_flex().w_full().px(12).py(8).gap(10).items_start().flex_wrap()
+    const row = h_flex().w_full().px(12).py(8).gap(10).items_start().flex_wrap()
       .child(div().flex_none().max_w_full().px(7).py(2).rounded(5).border_1().border_color(t.border)
         .bg(t.raised).text_size(12).text_color(t.foreground).child(mac ? entry.formattedMac : entry.formatted))
       .child(v_flex().flex_grow(1).flex_basis(180).min_w(0).gap(3)
         .child(div().text_size(13).text_color(t.foreground).child(entry.actionInfo.command || entry.summary))
         .when(Boolean(entry.actionInfo.command && entry.detail), (el) => el.child(this.caption(t, entry.detail).pt(0)))
         .child(div().text_size(12).text_color(t.muted).child(status))
-        .children([entry.overrideText, entry.focusOverrideText].filter(Boolean).map((label) => div().text_size(12).text_color(t.muted).child(label)))
-        .when(Boolean(entry.issue), (el) => el.child(div().text_size(12).text_color(t.accent).child(`Issue · ${entry.issue.message}`))));
+        .children([entry.overrideText, entry.focusOverrideText].filter(Boolean).map((label) => div().text_size(12).text_color(t.muted).child(label))));
+    if (entry.issue) row.child(div().text_size(12).text_color(t.accent).child(`Issue · ${entry.issue.message}`));
+    if (!entry.locked && !this.shortcutConfig?.locked) {
+      row.child(this.button(t, `st-keys-edit-${entry.scope}-${entry.keys}`, "Edit", (_event, cx) => {
+        this.openShortcutEditor(entry, cx);
+      }));
+      row.child(this.button(t, `st-keys-remove-${entry.scope}-${entry.keys}`, "Remove", (_event, cx) => this.removeShortcut(entry, cx)));
+    }
+    return row;
   }
 
   keyboard(t) {
@@ -791,17 +1039,42 @@ export default class Settings extends View {
     const scope = pills.includes(this.shortcutScope) ? this.shortcutScope : "All";
     const matches = filterShortcuts(entries, this.shortcutInput.value(), scope, mac);
     const layoutIssues = entries.filter((entry) => entry.issue?.layout).length;
+    const hasActiveLayoutOverrides = config.entries.some((entry) => entry.scope === `layout:${activeLayout}`);
     const select = (selection) => (_event, cx) => { this.shortcutScope = selection; cx.notify(); };
 
+    const index = collectLayoutIndex(layout());
+    const repair = (entry, candidate) => (_event, cx) => {
+      const command = entry.actionInfo.command;
+      let action;
+      if (candidate.type === "terminal") action = "terminal";
+      else if (command === "layout.select") {
+        action = entry.actionInfo.type === "object"
+          ? { ...entry.rawAction, args: { ...entry.rawAction.args, stack: candidate.stack, child: candidate.child } }
+          : { command, args: { stack: candidate.stack, child: candidate.child } };
+      } else if (entry.actionInfo.type === "object") {
+        action = { ...entry.rawAction, args: { ...entry.rawAction.args, id: candidate.id } };
+      } else {
+        action = `${command}:${candidate.id}`;
+      }
+      const targetScope = entry.scope === "global" ? `layout:${shared("layout") ?? activeLayout}` : entry.scope;
+      const oldKeys = entry.scope === "global" ? undefined : entry.keys;
+      this.saveShortcut({ ...entry, scope: targetScope, keys: oldKeys }, entry.keys, action, cx);
+    };
     return page.child(v_flex().w_full().gap(8)
       .child(this.heading(t, "Shortcuts").pb(0))
-      .child(this.caption(t, "Read-only shortcut list from keys.json").pt(0))
+      .child(this.caption(t, "Edit keys.json safely. Changes are checked by the native key parser.").pt(0))
+      .when(Boolean(this.shortcutConflict), (el) => el.child(h_flex().id("st-keys-conflict").gap(8).p(10).items_center().flex_wrap().rounded(7).bg(t.raised)
+        .child(div().text_size(13).text_color(t.foreground).child(`Shortcut ${this.shortcutConflict.keys} conflicts with ${this.shortcutConflict.conflicts.map((item) => item.keys).join(", ")}`))
+        .child(this.button(t, "st-keys-conflict-replace", "Replace", (_event, cx) => this.replaceShortcut(cx)))
+        .child(this.button(t, "st-keys-conflict-cancel", "Cancel", (_event, cx) => { this.shortcutConflict = null; cx.notify(); }))))
       .when(config.locked, (el) => el.child(v_flex().id("st-keys-error").gap(5).p(10).rounded(7).bg(t.raised)
         .child(div().text_size(13).font_semibold().text_color(t.accent).child("Shortcuts locked · Click Keyboard to reload after fixing the error"))
-        .child(div().text_size(12).text_color(t.foreground).child(config.error))))
+        .child(div().text_size(12).text_color(t.foreground).child(config.error))
+        .child(this.button(t, "st-keys-reload", "Reload shortcuts", (_event, cx) => this.refreshShortcuts(cx)))))
       .when(layoutIssues > 0, (el) => el.child(h_flex().id("st-keys-issues-banner").gap(8).p(10).items_center().flex_wrap().rounded(7).bg(t.raised)
         .child(div().text_size(13).text_color(t.foreground).child(`${layoutIssues} layout binding ${layoutIssues === 1 ? "issue" : "issues"} · ${activeLayout}`))
         .child(this.button(t, "st-keys-show-issues", "Show issues", select("Issues")))))
+      .when(!config.locked && hasActiveLayoutOverrides, (el) => el.child(this.button(t, "st-keys-reset-layout", "Reset layout overrides", (_event, cx) => this.resetLayoutShortcuts(activeLayout, cx))))
       .child(v_flex().id("st-keys-search").gap(5)
         .child(div().text_size(12).text_color(t.foreground).child("Search shortcuts"))
         .child(Input.new(this.shortcutInput).w_full().h(32).px(10).rounded(7).border_1().border_color(t.input)
@@ -809,7 +1082,30 @@ export default class Settings extends View {
       .child(h_flex().items_center().gap(6).flex_wrap().child(div().text_size(12).text_color(t.muted).child("Scope"))
         .children(pills.map((pill) => this.button(t, `st-keys-scope-${pill.toLowerCase()}`, pill, select(pill))
           .rounded(14).bg(pill === scope ? t.accent : t.surface).text_color(pill === scope ? t.accent_foreground : t.foreground))))
-      .child(matches.length ? this.card(t, matches.map((entry) => this.shortcutRow(t, entry, mac))) : this.caption(t, "No shortcuts match.")));
+      .child(this.button(t, "st-keys-reset-defaults", this.shortcutDefaultsConfirm ? "Confirm restore defaults" : "Restore platform defaults", (_event, cx) => this.resetDefaultShortcuts(cx)))
+      .when(!config.locked, (el) => el.child(this.button(t, "st-keys-add", "Add shortcut", (_event, cx) => this.newShortcut(t, cx))))
+      .when(this.shortcutNew && !config.locked, (el) => el.child(this.shortcutEditor(t, {
+        scope: "global", keys: "", rawAction: "app.help", actionInfo: { command: "app.help", type: "command" }, locked: false, isNew: true,
+      }, mac)))
+      .child(matches.length ? this.card(t, matches.map((entry) => {
+        const row = this.shortcutRow(t, entry, mac);
+        const editor = !config.locked && this.shortcutEdits[`${entry.scope}:${entry.keys}`] ? this.shortcutEditor(t, entry, mac) : null;
+        if (!entry.issue?.layout || entry.locked || config.locked) return editor ? v_flex().child(row).child(editor) : row;
+        const repairCandidates = entry.actionInfo.command === "layout.select"
+          ? [
+            ...index.stacks.flatMap((stack) => (index.children[stack] ?? []).map((child) => ({
+              type: "layout-select", key: `select-${stack}-${child}`, label: `${stack} → ${child}`, stack, child,
+            }))),
+            { type: "terminal", key: "terminal", label: "terminal" },
+          ]
+          : [...index.nodes.map((id) => ({ type: "node", key: `node-${id}`, label: id, id })), { type: "terminal", key: "terminal", label: "terminal" }];
+        return v_flex().child(row).child(h_flex().gap(5).px(12).pb(8).children(repairCandidates.map((candidate) => this.button(
+          t,
+          `st-keys-fix-${entry.keys}-${candidate.key}-${entry.scope}`,
+          candidate.label,
+          repair(entry, candidate),
+        )))).when(Boolean(editor), (el) => el.child(editor));
+      })) : this.caption(t, "No shortcuts match.")));
   }
 
   // Machines -------------------------------------------------------------

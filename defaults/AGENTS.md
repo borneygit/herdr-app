@@ -714,10 +714,22 @@ the build doesn't do.
 
 ## Keys: `keys.json`
 
-Open Settings → Keyboard to browse shortcuts on macOS, Linux, and Windows.
-Search by key, command, or scope. Use Issues to find bindings that need attention
-in the active layout. The list is read-only. After fixing a reported load error,
-click Keyboard again to reload the list.
+Open Settings → Keyboard to search and edit shortcuts on macOS, Linux, and
+Windows. Add, edit, or remove a binding inline, then apply it to rewrite
+formatted `keys.json` while preserving unrelated sections and entries. Every
+edit is checked by the native key parser. Invalid chords, scopes, commands,
+control-only commands, unknown arguments, explicit `args: null`, and the
+reserved escape hatch are rejected before writing. A stale-file error means
+another process changed the file, so reload the list before trying again.
+
+Use Issues to find bindings that need attention in the active layout. Each
+layout issue row offers the live layout's available node IDs (or `stack` →
+`child` pairs for `layout.select`) and a `terminal` passthrough candidate below
+the row. Applying one on a global binding writes a `layout:<active>` override
+and leaves `global` unchanged; applying one on a scoped binding updates that
+scope. Reset layout overrides removes only that active section. Restore platform
+defaults replaces `keys.json` after confirmation and also repairs a broken or
+`keys.error`-locked file. Neither action calls `app.reset`.
 
 On upgrade, an untouched keys file from an earlier release gets the current
 shortcuts. Any edit, even whitespace, keeps the entire file as yours; new default
