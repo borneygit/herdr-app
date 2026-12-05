@@ -716,7 +716,11 @@ the build doesn't do.
 
 Open Settings → Keyboard to search and edit shortcuts on macOS, Linux, and
 Windows. Add, edit, or remove a binding inline, then apply it to rewrite
-formatted `keys.json` while preserving unrelated sections and entries. Every
+formatted `keys.json` while preserving unrelated sections and entries. Click
+Record key to capture a live shortcut (including already-bound keys without
+running their action); press Escape, switch sections, focus an input, or close
+Settings to exit recording, or type the shortcut text directly as fallback.
+`ctrl-alt-shift-escape` (`app.reset`) is never intercepted during recording. Every
 edit is checked by the native key parser. Invalid chords, scopes, commands,
 control-only commands, unknown arguments, explicit `args: null`, and the
 reserved escape hatch are rejected before writing. A stale-file error means

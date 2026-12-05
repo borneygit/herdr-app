@@ -1545,7 +1545,9 @@ fn settings_keyboard_creates_editor_inputs_before_rendering(cx: &mut TestAppCont
     )
     .unwrap();
     for needle in [
+        "st-keys-edit-scope",
         "st-keys-edit-key",
+        "st-keys-record-key",
         "st-keys-edit-action",
         "st-keys-save-edit",
         "st-keys-cancel-edit",
@@ -1564,6 +1566,7 @@ fn settings_keyboard_creates_editor_inputs_before_rendering(cx: &mut TestAppCont
     for needle in [
         "st-keys-editor-global-ctrl-a",
         "st-keys-edit-key",
+        "st-keys-record-key",
         "st-keys-edit-action",
         "st-keys-save-edit",
         "st-keys-cancel-edit",
@@ -1585,6 +1588,18 @@ fn settings_keyboard_creates_editor_inputs_before_rendering(cx: &mut TestAppCont
     )
     .unwrap();
     assert!(tree.contains("Confirm restore defaults"), "missing defaults confirmation: {tree}");
+    let values = keyboard_values("macos", r#"{"global":{"cmd-a":"app.help"}}"#, None);
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "frame/settings",
+        values,
+        Some("this.openShortcutEditor({ scope: 'global', keys: 'cmd-a', rawAction: 'app.help', actionInfo: { type: 'command', command: 'app.help' }, locked: false }, { notify() {} }); this.shortcutCapturing = 'global:cmd-a';"),
+    )
+    .unwrap();
+    for needle in ["st-keys-record-key", "Stop recording", "st-keys-recording-hint"] {
+        assert!(tree.contains(needle), "missing recording state {needle}: {tree}");
+    }
 }
 
 #[gpui::test]

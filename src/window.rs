@@ -621,6 +621,14 @@ pub struct AppWindow {
     place_write: Option<Task<()>>,
     /// Tells mods when the window stops or starts being shown (`window().visible`).
     _visibility: Option<Subscription>,
+    /// Cancels Settings shortcut recording whenever the window loses activation.
+    _activation: Option<Subscription>,
+    /// Window-level keystroke interceptor used only while `key_capture` is armed.
+    _key_capture: Option<Subscription>,
+    /// Pending one-shot keystroke capture initiated by `frame-settings`.
+    key_capture: Option<async_channel::Sender<Option<String>>>,
+    /// Set when `_key_capture` swallowed a keystroke so root `capture_key_down` ignores it.
+    key_capture_swallowed: std::cell::Cell<bool>,
     dock_badge: dock_badge::DockBadge,
 }
 
@@ -743,6 +751,10 @@ impl AppWindow {
             _place: None,
             place_write: None,
             _visibility: None,
+            _activation: None,
+            _key_capture: None,
+            key_capture: None,
+            key_capture_swallowed: std::cell::Cell::new(false),
             dock_badge: dock_badge::DockBadge::default(),
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
@@ -758,6 +770,24 @@ impl AppWindow {
                 this.refresh_snapshot_mods(cx);
             }
             this.reconcile_browser_frame(window);
+        }));
+        w._activation = Some(cx.observe_window_activation(window, |this, window, _cx| {
+            if !window.is_window_active() {
+                this.cancel_key_capture();
+            }
+        }));
+        let capture_window = window.window_handle();
+        let capture_view = cx.weak_entity();
+        w._key_capture = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != capture_window {
+                return;
+            }
+            let stop = capture_view
+                .update(cx, |this, cx| this.intercept_key_capture(&event.keystroke, window, cx))
+                .unwrap_or(false);
+            if stop {
+                cx.stop_propagation();
+            }
         }));
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -4836,6 +4866,9 @@ impl AppWindow {
             }
             self.bounds.borrow_mut().remove(&o.slot);
             self.remove_copy(&o.slot, window, cx);
+            if !self.has_settings_overlay() {
+                self.cancel_key_capture();
+            }
             if o.layout.is_some() {
                 self.sync(window, cx);
             } else {
@@ -4856,6 +4889,7 @@ impl AppWindow {
 
     /// The escape hatch: set the files aside and go back to the default screen.
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_key_capture();
         let layout = format!("layouts/{}.json", self.layout_name);
         for name in [layout.as_str(), "keys.json"] {
             if file(name).exists() {
@@ -4879,6 +4913,60 @@ impl AppWindow {
         self.reload_config(window, cx);
     }
 
+    fn has_settings_overlay(&self) -> bool {
+        self.overlays.iter().any(|overlay| {
+            overlay.id == "settings"
+                || self.copies.get(&overlay.slot).is_some_and(|copy| copy.inst.name == "frame-settings")
+        })
+    }
+
+    fn finish_key_capture(&mut self, value: Option<String>) {
+        if let Some(reply) = self.key_capture.take() {
+            let _ = reply.try_send(value);
+        }
+    }
+
+    fn cancel_key_capture(&mut self) {
+        self.finish_key_capture(None);
+    }
+
+    fn start_key_capture(&mut self, reply: async_channel::Sender<Option<String>>, window: &Window) {
+        self.cancel_key_capture();
+        if !self.has_settings_overlay() || !window.is_window_active() {
+            let _ = reply.try_send(None);
+            return;
+        }
+        self.key_capture = Some(reply);
+    }
+
+    fn intercept_key_capture(&mut self, keystroke: &gpui::Keystroke, window: &Window, cx: &App) -> bool {
+        self.key_capture_swallowed.set(false);
+        if self.key_capture.is_none() {
+            return false;
+        }
+        if !self.has_settings_overlay() || !window.is_window_active() {
+            self.cancel_key_capture();
+            return false;
+        }
+        match crate::keys::classify_captured_keystroke(keystroke, cx.platform_info().os) {
+            crate::keys::CapturedKeystroke::Ignore => true,
+            crate::keys::CapturedKeystroke::EscapeHatch => {
+                self.cancel_key_capture();
+                false
+            }
+            crate::keys::CapturedKeystroke::Cancel => {
+                self.cancel_key_capture();
+                self.key_capture_swallowed.set(true);
+                true
+            }
+            crate::keys::CapturedKeystroke::Captured(chord) => {
+                self.finish_key_capture(Some(chord));
+                self.key_capture_swallowed.set(true);
+                true
+            }
+        }
+    }
+
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
             Request::Run { name, args } => self.run(&name, args, window, cx),
@@ -4886,6 +4974,8 @@ impl AppWindow {
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
             Request::SetBadge(text) => self.dock_badge.apply_mod(text),
+            Request::StartKeyCapture { reply } => self.start_key_capture(reply, window),
+            Request::CancelKeyCapture => self.cancel_key_capture(),
             Request::Refresh => self.refresh_mods(cx),
             Request::Control { cmd, reply } => {
                 self.control(cmd, reply, window, cx);
@@ -5037,6 +5127,7 @@ impl AppWindow {
                 self.sync(window, cx);
             } else {
                 self.looked.clear();
+                self.cancel_key_capture();
             }
             // Tell mods now: render publishes window() too, but a mod it refreshes
             // waits for another frame, which an idle window that just lost focus
@@ -6865,6 +6956,10 @@ impl Render for AppWindow {
                 }
             }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.key_capture_swallowed.replace(false) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     if this.pane_drag.is_some() {
                         this.cancel_pane_drag(cx);
@@ -8308,6 +8403,175 @@ export default class TestSettings extends Settings {
     }
 
     #[test]
+    fn key_capture_intercepts_bound_shortcuts_and_enforces_guardrails() {
+        in_own_process("key_capture_in_real_window");
+    }
+
+    #[gpui::test]
+    fn key_capture_in_real_window(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("key_capture_in_real_window") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "export default () => null;",
+            json!({
+                "id": "root",
+                "type": "row",
+                "children": [{ "id": "child", "type": "block", "content": { "mod": "unused" } }],
+            }),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+
+        // Install bound shortcuts including Cmd+B / Cmd+W / Cmd+, on macOS (or ctrl-shift-* on others).
+        let bound_toggle = if cfg!(target_os = "macos") { "cmd-b" } else { "ctrl-shift-b" };
+        let bound_close = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-shift-w" };
+        let bound_settings = if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-shift-," };
+        let keys_json = json!({
+            "global": {
+                bound_toggle: "layout.hide:child",
+                bound_close: "overlay.close",
+                bound_settings: "app.settings",
+            }
+        })
+        .to_string();
+        std::fs::write(crate::keys::path(), &keys_json).unwrap();
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.files_changed(vec!["keys.json".into()], window, cx)
+            })
+        });
+        cx.run_until_parked();
+
+        // 1. Starting capture while Settings is closed immediately yields None and never arms capture.
+        let (tx, rx) = async_channel::bounded(1);
+        crate::mods::request(crate::mods::Request::StartKeyCapture { reply: tx });
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv().unwrap(), None);
+        assert!(view.update(cx, |this, _| this.key_capture.is_none()));
+
+        // Open Settings overlay and verify it stays mounted during recording.
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| this.run("app.settings", json!({ "section": "keyboard" }), window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        assert!(view.update(cx, |this, _| this.has_settings_overlay()));
+
+        // 2. Capture intercepts bound shortcuts (Cmd+B, Cmd+W, Cmd+,) without firing bound commands,
+        //    and ignores standalone modifier keys while staying armed.
+        for bound in [bound_toggle, bound_close, bound_settings] {
+            let (tx, rx) = async_channel::bounded(1);
+            crate::mods::request(crate::mods::Request::StartKeyCapture { reply: tx });
+            cx.run_until_parked();
+            assert!(view.update(cx, |this, _| this.key_capture.is_some()));
+
+            // Standalone modifier must be ignored and keep capture armed.
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(
+                    gpui::Keystroke { key: "shift".into(), modifiers: gpui::Modifiers::none(), ..Default::default() },
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            assert!(rx.try_recv().is_err(), "standalone modifier must not finish capture");
+            assert!(view.update(cx, |this, _| this.key_capture.is_some()));
+
+            // Bound shortcut must be captured and not execute its bound command.
+            let os = cx.read(|cx| cx.platform_info().os);
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(gpui::Keystroke::parse_with_os(bound, os).unwrap(), cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(rx.try_recv().unwrap().as_deref(), Some(bound));
+            assert!(view.update(cx, |this, _| this.key_capture.is_none()));
+            assert!(view.update(cx, |this, _| this.has_settings_overlay()), "Settings must stay open after capturing {bound}");
+            assert!(
+                view.update(cx, |this, _| this.shown_chrome().find("child").is_some_and(|node| !node.hidden)),
+                "bound layout command must not fire while capturing {bound}"
+            );
+        }
+
+        // 3. Bare Escape cancels capture without closing Settings.
+        let (tx, rx) = async_channel::bounded(1);
+        crate::mods::request(crate::mods::Request::StartKeyCapture { reply: tx });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv().unwrap(), None);
+        assert!(view.update(cx, |this, _| this.key_capture.is_none()));
+        assert!(view.update(cx, |this, _| this.has_settings_overlay()), "Escape during capture must not close Settings");
+
+        // 4. Window deactivation automatically cancels capture and never leaves keys trapped.
+        let (tx, rx) = async_channel::bounded(1);
+        crate::mods::request(crate::mods::Request::StartKeyCapture { reply: tx });
+        cx.run_until_parked();
+        cx.deactivate_window();
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv().unwrap(), None);
+        assert!(view.update(cx, |this, _| this.key_capture.is_none()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        // 5. Closing Settings overlay cancels active capture and restores normal key dispatch.
+        let (tx, rx) = async_channel::bounded(1);
+        crate::mods::request(crate::mods::Request::StartKeyCapture { reply: tx });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| this.close_overlay("settings", window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv().unwrap(), None);
+        assert!(view.update(cx, |this, _| this.key_capture.is_none()));
+
+        // Verify bound shortcut dispatches normally now that capture ended.
+        cx.update(|window, cx| view.update(cx, |this, cx| this.focus.focus(window, cx)));
+        let os = cx.read(|cx| cx.platform_info().os);
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse_with_os(bound_toggle, os).unwrap(), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            view.update(cx, |this, _| this.shown_chrome().find("child").is_some_and(|node| node.hidden)),
+            "bound shortcut must dispatch normally after capture exits"
+        );
+
+        // 6. Escape hatch (ctrl-alt-shift-escape) is NEVER intercepted: exits capture and runs app.reset.
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| this.run("app.settings", json!({ "section": "keyboard" }), window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::mods::request(crate::mods::Request::StartKeyCapture { reply: tx });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse(crate::keys::ESCAPE_HATCH).unwrap(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv().unwrap(), None);
+        assert!(view.update(cx, |this, _| this.key_capture.is_none()));
+        assert_eq!(
+            view.update(cx, |this, _| this.layout_name.clone()),
+            "main",
+            "escape hatch must run app.reset and restore default main layout"
+        );
+        assert!(
+            view.update(cx, |this, _| !this.has_settings_overlay()),
+            "app.reset must close overlays"
+        );
+    }
+
+    #[test]
     fn keys_file_events_reload_even_when_mtime_does_not_advance() {
         in_own_process("keys_file_events_reload");
     }
@@ -8395,7 +8659,9 @@ export default class TestSettings extends Settings {
         cx.update(|window, _| window.refresh());
         cx.update(|window, cx| view.update(cx, |this, cx| this.switch_layout(Some("alternate"), window, cx)));
         cx.run_until_parked();
+        assert_eq!(view.update(cx, |this, _| this.layout_name.clone()), "alternate");
         let before_hidden = view.update(cx, |this, _| this.shown_chrome().find("child").is_some_and(|node| node.hidden));
+        assert!(!before_hidden, "child should start visible in alternate layout");
         cx.update(|window, cx| {
             window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-shift-f8").unwrap(), cx);
         });
