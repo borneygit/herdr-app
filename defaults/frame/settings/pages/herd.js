@@ -253,7 +253,7 @@ export const herdPage = {
         .child(h_flex().gap(6).items_center()
           .child(div().flex_1().min_w(0).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .child(Input.new(this.renameInput).w_full().h(32).px(10).rounded(7).border_1()
-              .border_color(this.renameFocused ? t.accent : t.input).bg(t.rail).text_size(13).text_color(t.foreground)))
+              .border_color(this.renameFocused ? t.accent : t.border).bg(t.rail).text_size(13).text_color(t.foreground)))
           .child(this.button(t, `st-m-cancel-${m.name}`, "Cancel", cancelEdit)).child(this.button(t, `st-m-save-${m.name}`, "Save", (_e, cx) => this.machineAction(m.name, "rename", cx, edit.name)))));
     }
     if (result) row.child(div().text_size(12.5).text_color(result.ok ? t.ansi2 : t.danger).child(result.message));
