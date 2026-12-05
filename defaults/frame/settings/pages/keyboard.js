@@ -1,4 +1,4 @@
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { layout, shared, appHome, readTextFile, writeTextFile, notify, window, commands, defaultKeysText, validateKeysText, captureKeystroke, cancelKeystrokeCapture } from "herdr";
 import { buildScopePills, computeOverrides, diagnoseLayoutBindings, filterShortcuts, parseKeysConfig, findChordConflicts, patchKeysText, resetLayoutOverrides, collectLayoutIndex, normalizeKeyChord } from "../shortcuts.js";
@@ -10,9 +10,11 @@ const SHORTCUT_TYPES = {
 
 export const keyboardPage = {
   initKeyboard() {
-    this.shortcutInput = InputState.new({ placeholder: "Shortcut, command, or scope" });
+    this.shortcutInput = InputState.new({ placeholder: "Search command or shortcut (e.g. pane close, cmd+w)" });
+    this.shortcutSearchFocused = false;
     this.shortcutInput.on("change", (_e, cx) => cx.notify());
-    this.shortcutInput.on("focus", (_e, cx) => { if (this.shortcutCapturing) this.stopShortcutCapture(cx); });
+    this.shortcutInput.on("focus", (_e, cx) => { this.shortcutSearchFocused = true; if (this.shortcutCapturing) this.stopShortcutCapture(cx); cx.notify(); });
+    this.shortcutInput.on("blur", (_e, cx) => { this.shortcutSearchFocused = false; cx.notify(); });
     this.shortcutScope = "All";
     this.shortcutRaw = undefined;
     this.shortcutValidator = null;
@@ -283,6 +285,37 @@ export const keyboardPage = {
     });
   },
 
+  startShortcutSearchCapture(cx) {
+    if (this.shortcutCapturing === "search") {
+      this.stopShortcutCapture(cx);
+      return;
+    }
+    if (typeof captureKeystroke !== "function") {
+      notify({ title: "Key search unavailable", body: "Type the shortcut in the search box instead.", level: "info" });
+      return;
+    }
+    this.stopShortcutCapture(cx);
+    this.shortcutCapturing = "search";
+    const seq = ++this.shortcutCaptureSeq;
+    this.handle?.focus?.();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let captured = null;
+      try {
+        captured = await captureKeystroke();
+      } catch {
+        captured = null;
+      }
+      if (seq !== this.shortcutCaptureSeq) return;
+      this.shortcutCapturing = null;
+      if (typeof captured === "string" && captured) {
+        this.shortcutInput.set_value(captured);
+        this.shortcutScope = "All";
+      }
+      cx.notify();
+    });
+  },
+
   openShortcutEditor(entry, cx) {
     const key = `${entry.isNew ? "new" : entry.scope}:${entry.keys}`;
     if (this.shortcutEdits[key]?.keysInput) return;
@@ -329,13 +362,13 @@ export const keyboardPage = {
     const capturing = this.shortcutCapturing === key;
     const submit = draft.submit;
     return v_flex().id(`st-keys-editor-${entry.scope}-${entry.keys}`).gap(5).px(12).pb(8)
-      .when(Boolean(draft.scopeInput), (el) => el.child(Input.new(draft.scopeInput).id("st-keys-edit-scope").w_full().h(30).px(8).border_1().border_color(t.input)))
+      .when(Boolean(draft.scopeInput), (el) => el.child(Input.new(draft.scopeInput).id("st-keys-edit-scope").w_full().h(30).px(8).rounded(6).border_1().border_color(t.border).bg(t.background).text_color(t.foreground)))
       .child(h_flex().w_full().gap(6).items_center()
-        .child(Input.new(draft.keysInput).id("st-keys-edit-key").flex_1().h(30).px(8).border_1().border_color(capturing ? t.accent : t.input))
+        .child(Input.new(draft.keysInput).id("st-keys-edit-key").flex_1().h(30).px(8).rounded(6).border_1().border_color(capturing ? t.accent : t.border).bg(t.background).text_color(t.foreground))
         .child(this.button(t, "st-keys-record-key", capturing ? "Stop recording" : "Record key", (_event, cx) => this.startShortcutCapture(entry, key, cx))
           .when(capturing, (el) => el.bg(t.accent).text_color(t.accent_foreground))))
       .when(capturing, (el) => el.child(div().id("st-keys-recording-hint").text_size(12).text_color(t.accent).child("Press shortcut now… (Esc to cancel, or type manually)")))
-      .child(Input.new(draft.actionInput).id("st-keys-edit-action").w_full().h(30).px(8).border_1().border_color(t.input))
+      .child(Input.new(draft.actionInput).id("st-keys-edit-action").w_full().h(30).px(8).rounded(6).border_1().border_color(t.border).bg(t.background).text_color(t.foreground))
       .when(Boolean(draft.issue), (el) => el.child(div().id("st-keys-edit-error").text_size(12).text_color(t.accent).child(draft.issue)))
       .when(!draft.issue && Boolean(draft.conflict), (el) => el.child(div().id("st-keys-edit-conflict").text_size(12).text_color(t.accent).child(draft.conflict)))
       .child(h_flex().gap(6)
@@ -402,7 +435,7 @@ export const keyboardPage = {
 
   keyboard(t) {
     const mac = window()?.platform === "macos";
-    const page = v_flex().w_full().gap(18).when(mac, (el) => el.child(this.optionKey(t)));
+    const page = v_flex().w_full().gap(14).when(mac, (el) => el.child(this.optionKey(t)));
     const config = this.shortcutConfig;
     if (!config) return page.child(this.caption(t, "Loading shortcuts…"));
 
@@ -433,9 +466,30 @@ export const keyboardPage = {
       const oldKeys = entry.scope === "global" ? undefined : entry.keys;
       this.saveShortcut({ ...entry, scope: targetScope, keys: oldKeys }, entry.keys, action, cx);
     };
+    const query = this.shortcutInput.value();
+    const searchingByKey = this.shortcutCapturing === "search";
     return page.child(v_flex().w_full().gap(8)
-      .child(this.heading(t, "Shortcuts").pb(0))
-      .child(this.caption(t, "Edit keys.json safely. Changes are checked by the native key parser.").pt(0))
+      .child(this.heading(t, "Shortcuts", matches.length).pb(0))
+      .child(v_flex().id("st-keys-search").gap(5)
+        .child(h_flex().w_full().gap(6).items_center()
+          .child(h_flex().flex_1().min_w(0).h(34).px(10).gap(8).items_center().rounded(8).border_1()
+            .border_color(searchingByKey || this.shortcutSearchFocused ? t.accent : t.border)
+            .bg(t.background)
+            .child(svg("mods/workspace-chrome/search.svg").size(14).flex_none().text_color(t.dim))
+            .child(Input.new(this.shortcutInput).flex_1().h_full().text_size(13).text_color(t.foreground))
+            .when(Boolean(query), (el) => el.child(div().id("st-keys-search-clear").px(5).py(1).rounded(4).text_size(12).text_color(t.muted)
+              .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_event, cx) => { this.shortcutInput.set_value(""); cx.notify(); }).child("×"))))
+          .child(this.button(t, "st-keys-search-record", searchingByKey ? "Stop" : "Search by key", (_event, cx) => this.startShortcutSearchCapture(cx))
+            .when(searchingByKey, (el) => el.bg(t.accent).text_color(t.accent_foreground))))
+        .when(searchingByKey, (el) => el.child(div().id("st-keys-search-hint").text_size(12).text_color(t.accent).child("Press shortcut to search… (Esc to cancel)"))))
+      .child(h_flex().items_center().gap(6).flex_wrap().child(div().text_size(12).text_color(t.muted).child("Scope"))
+        .children(pills.map((pill) => this.button(t, `st-keys-scope-${pill.toLowerCase()}`, pill, select(pill))
+          .rounded(14).bg(pill === scope ? t.accent : t.surface).text_color(pill === scope ? t.accent_foreground : t.foreground))))
+      .child(h_flex().items_center().gap(6).flex_wrap()
+        .when(!config.locked, (el) => el.child(this.button(t, "st-keys-add", "Add shortcut", (_event, cx) => this.newShortcut(t, cx))))
+        .when(!config.locked && hasActiveLayoutOverrides, (el) => el.child(this.button(t, "st-keys-reset-layout", "Reset layout overrides", (_event, cx) => this.resetLayoutShortcuts(activeLayout, cx))))
+        .child(this.button(t, "st-keys-reset-defaults", this.shortcutDefaultsConfirm ? "Confirm restore defaults" : "Restore platform defaults", (_event, cx) => this.resetDefaultShortcuts(cx))))
       .when(Boolean(this.shortcutConflict), (el) => el.child(h_flex().id("st-keys-conflict").gap(8).p(10).items_center().flex_wrap().rounded(7).bg(t.raised)
         .child(div().text_size(13).text_color(t.foreground).child(`Shortcut ${this.shortcutConflict.keys} conflicts with ${this.shortcutConflict.conflicts.map((item) => item.keys).join(", ")}`))
         .child(this.button(t, "st-keys-conflict-replace", "Replace", (_event, cx) => this.replaceShortcut(cx)))
@@ -447,16 +501,6 @@ export const keyboardPage = {
       .when(layoutIssues > 0, (el) => el.child(h_flex().id("st-keys-issues-banner").gap(8).p(10).items_center().flex_wrap().rounded(7).bg(t.raised)
         .child(div().text_size(13).text_color(t.foreground).child(`${layoutIssues} layout binding ${layoutIssues === 1 ? "issue" : "issues"} · ${activeLayout}`))
         .child(this.button(t, "st-keys-show-issues", "Show issues", select("Issues")))))
-      .when(!config.locked && hasActiveLayoutOverrides, (el) => el.child(this.button(t, "st-keys-reset-layout", "Reset layout overrides", (_event, cx) => this.resetLayoutShortcuts(activeLayout, cx))))
-      .child(v_flex().id("st-keys-search").gap(5)
-        .child(div().text_size(12).text_color(t.foreground).child("Search shortcuts"))
-        .child(Input.new(this.shortcutInput).w_full().h(32).px(10).rounded(7).border_1().border_color(t.input)
-          .bg(t.background).text_size(13).text_color(t.foreground)))
-      .child(h_flex().items_center().gap(6).flex_wrap().child(div().text_size(12).text_color(t.muted).child("Scope"))
-        .children(pills.map((pill) => this.button(t, `st-keys-scope-${pill.toLowerCase()}`, pill, select(pill))
-          .rounded(14).bg(pill === scope ? t.accent : t.surface).text_color(pill === scope ? t.accent_foreground : t.foreground))))
-      .child(this.button(t, "st-keys-reset-defaults", this.shortcutDefaultsConfirm ? "Confirm restore defaults" : "Restore platform defaults", (_event, cx) => this.resetDefaultShortcuts(cx)))
-      .when(!config.locked, (el) => el.child(this.button(t, "st-keys-add", "Add shortcut", (_event, cx) => this.newShortcut(t, cx))))
       .when(this.shortcutNew && !config.locked, (el) => el.child(this.shortcutEditor(t, {
         scope: "global", keys: "", rawAction: "app.help", actionInfo: { command: "app.help", type: "command" }, locked: false, isNew: true,
       }, mac)))

@@ -378,19 +378,34 @@ export function diagnoseLayoutBindings(entries, tree, activeLayout) {
 
 export function filterShortcuts(entries, query, scope, mac = false) {
   const wanted = query.trim().toLowerCase();
+  if (!wanted) {
+    return entries.filter((entry) => (scope === "Issues" ? Boolean(entry.issue) : scope === "All" || entry.scope === scope));
+  }
+  const dashQuery = wanted.replace(/\+/g, "-");
+  const joinedChord = wanted.replace(/[\s+]+/g, "-");
+  const normalizedQueries = [...new Set([normalizeKeyChord(dashQuery, mac), normalizeKeyChord(joinedChord, mac)].filter(Boolean))];
+  const tokens = wanted.split(/\s+/).filter(Boolean);
   return entries.filter((entry) => {
     if (scope === "Issues" ? !entry.issue : scope !== "All" && entry.scope !== scope) return false;
-    if (!wanted) return true;
-    return [
+    const normalizedEntry = normalizeKeyChord(entry.keys, mac);
+    if (normalizedEntry && normalizedQueries.includes(normalizedEntry)) return true;
+    const keyFields = [
       entry.keys,
-      normalizeKeyChord(entry.keys, mac),
+      entry.keys.replace(/-/g, "+"),
+      normalizedEntry,
       mac ? entry.formattedMac : entry.formatted,
+    ].filter(Boolean).map((value) => String(value).toLowerCase());
+    const textFields = [
       entry.action,
       typeof entry.rawAction === "string" ? entry.rawAction : entry.rawAction?.command,
       entry.summary,
+      entry.detail,
       entry.scope,
       entry.issue?.message,
-    ].filter(Boolean).some((value) => String(value).toLowerCase().includes(wanted));
+    ].filter(Boolean).map((value) => String(value).toLowerCase());
+    if (keyFields.some((value) => value.includes(wanted) || value.includes(dashQuery))) return true;
+    if (textFields.some((value) => value.includes(wanted))) return true;
+    return tokens.length > 1 && tokens.every((token) => textFields.some((value) => value.includes(token)));
   });
 }
 
