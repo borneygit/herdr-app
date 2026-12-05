@@ -281,7 +281,7 @@ test("protects normalized same-scope conflicts and masks repaired layout issues"
   const { entries } = parse({ global: { "ctrl-a": "layout.show:missing" }, "layout:idea": { "ctrl-a": "layout.show:sidebar", "shift-ctrl-a": "layout.show:sidebar" } });
   expect(findChordConflicts(entries, "layout:idea", "shift-secondary-a")).toHaveLength(1);
   expect(findChordConflicts(entries, "layout:idea", "SHIFT-CTRL-A", false, "shift-ctrl-a")).toHaveLength(0);
-  const aliasEntries = parse({ global: { "ctrl-cmd-a": "app.help", "cmd-ctrl-a": "tab.new" } }, null, true).entries;
+  const aliasEntries = parseKeysConfig(JSON.stringify({ global: { "ctrl-cmd-a": "app.help", "cmd-ctrl-a": "tab.new" } }), null, commands, true).entries;
   expect(findChordConflicts(aliasEntries, "global", "cmd-ctrl-a", true, "ctrl-cmd-a").map((entry) => entry.keys)).toEqual(["cmd-ctrl-a"]);
   const tree = { type: "block", id: "sidebar" };
   const diagnosed = diagnoseLayoutBindings(computeOverrides(entries, "idea"), tree, "idea");

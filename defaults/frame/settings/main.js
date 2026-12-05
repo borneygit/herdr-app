@@ -61,6 +61,7 @@ export default class Settings extends View {
 
   selectSection(asked, cx) {
     const section = sections().some((option) => option.id === asked) ? asked : "look";
+    this.stopShortcutCapture(cx);
     const previous = this.section;
     this.picking = null;
     this.stack.length = 0;
@@ -97,7 +98,8 @@ export default class Settings extends View {
   }
 
   dismiss(cx) {
-    if (this.picking) this.picking = null;
+    if (this.shortcutCapturing) this.stopShortcutCapture(cx);
+    else if (this.picking) this.picking = null;
     else if (!this.cancelHerdEdit()) {
       if (this.stack.length) this.popPage(cx);
       else this.closeWindow();
@@ -108,6 +110,7 @@ export default class Settings extends View {
   }
 
   closeWindow() {
+    this.stopShortcutCapture(null);
     closeOverlay(props().overlay);
   }
 

@@ -24,6 +24,62 @@ use std::collections::BTreeMap;
 /// The reserved shortcut that restores the default layout and keys.
 pub const ESCAPE_HATCH: &str = "ctrl-alt-shift-escape";
 
+/// Outcome of inspecting a live keystroke while Settings shortcut recording is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapturedKeystroke {
+    /// Standalone modifier or unparseable key: ignore and stay in capture mode.
+    Ignore,
+    /// Bare Escape: cancel capture mode without closing Settings.
+    Cancel,
+    /// Reserved `ctrl-alt-shift-escape`: exit capture and let `app.reset` run.
+    EscapeHatch,
+    /// Valid shortcut normalized for `keys.json` and compatible with `Keystroke::parse_with_os`.
+    Captured(String),
+}
+
+pub fn is_escape_hatch(keystroke: &gpui::Keystroke) -> bool {
+    keystroke.modifiers.control
+        && keystroke.modifiers.alt
+        && keystroke.modifiers.shift
+        && !keystroke.modifiers.platform
+        && !keystroke.modifiers.function
+        && keystroke.key.eq_ignore_ascii_case("escape")
+}
+
+pub fn classify_captured_keystroke(
+    keystroke: &gpui::Keystroke,
+    os: gpui::OperatingSystem,
+) -> CapturedKeystroke {
+    if keystroke.key.is_empty()
+        || keystroke.key.chars().any(char::is_whitespace)
+        || keystroke.is_modifier_key()
+    {
+        return CapturedKeystroke::Ignore;
+    }
+    if is_escape_hatch(keystroke) {
+        return CapturedKeystroke::EscapeHatch;
+    }
+    if keystroke.key.eq_ignore_ascii_case("escape")
+        && keystroke.modifiers == gpui::Modifiers::none()
+    {
+        return CapturedKeystroke::Cancel;
+    }
+    let raw = keystroke.unparse(os);
+    if raw.chars().any(char::is_whitespace) {
+        return CapturedKeystroke::Ignore;
+    }
+    match gpui::Keystroke::parse_with_os(&raw, os) {
+        Ok(parsed) if !parsed.is_modifier_key() => {
+            if is_escape_hatch(&parsed) {
+                CapturedKeystroke::EscapeHatch
+            } else {
+                CapturedKeystroke::Captured(parsed.unparse(os))
+            }
+        }
+        _ => CapturedKeystroke::Ignore,
+    }
+}
+
 /// The shipped keys: prefix-free; plain ctrl+letter always stays with the
 /// program. Herdr uses ctrl+shift (defaults/keys.json), or cmd on macOS
 /// (defaults/keys.macos.json, with Mac terminal editing keys).
@@ -781,5 +837,55 @@ mod tests {
         assert_eq!(stroke.key, "/");
         assert!(stroke.modifiers.control);
         assert!(stroke.modifiers.shift);
+    }
+
+    #[test]
+    fn classify_captured_keystroke_normalizes_and_enforces_guardrails() {
+        use super::{CapturedKeystroke, classify_captured_keystroke};
+        use gpui::{Keystroke, Modifiers, OperatingSystem};
+
+        for (raw, os, expected) in [
+            ("cmd-b", OperatingSystem::Mac, "cmd-b"),
+            ("cmd-w", OperatingSystem::Mac, "cmd-w"),
+            ("cmd-,", OperatingSystem::Mac, "cmd-,"),
+            ("cmd--", OperatingSystem::Mac, "cmd--"),
+            ("cmd-shift-p", OperatingSystem::Mac, "cmd-shift-p"),
+            ("cmd-escape", OperatingSystem::Mac, "cmd-escape"),
+            ("ctrl-shift-f8", OperatingSystem::Linux, "ctrl-shift-f8"),
+            ("super-b", OperatingSystem::Linux, "super-b"),
+            ("win-b", OperatingSystem::Windows, "win-b"),
+            ("alt-1", OperatingSystem::Mac, "alt-1"),
+            ("f5", OperatingSystem::Mac, "f5"),
+        ] {
+            let stroke = Keystroke::parse_with_os(raw, os).unwrap();
+            let got = classify_captured_keystroke(&stroke, os);
+            assert_eq!(got, CapturedKeystroke::Captured(expected.to_owned()), "raw={raw}");
+            assert!(Keystroke::parse_with_os(expected, os).is_ok());
+        }
+
+        let escape = Keystroke::parse_with_os("escape", OperatingSystem::Mac).unwrap();
+        assert_eq!(
+            classify_captured_keystroke(&escape, OperatingSystem::Mac),
+            CapturedKeystroke::Cancel
+        );
+
+        let hatch = Keystroke::parse_with_os(super::ESCAPE_HATCH, OperatingSystem::Mac).unwrap();
+        assert_eq!(
+            classify_captured_keystroke(&hatch, OperatingSystem::Mac),
+            CapturedKeystroke::EscapeHatch
+        );
+
+        for modifier in ["shift", "control", "alt", "platform", "function", "", " "] {
+            let stroke = Keystroke {
+                key: modifier.to_owned(),
+                modifiers: Modifiers::none(),
+                ..Default::default()
+            };
+            assert_eq!(
+                classify_captured_keystroke(&stroke, OperatingSystem::Mac),
+                CapturedKeystroke::Ignore,
+                "modifier={modifier:?}"
+            );
+        }
     }
 }

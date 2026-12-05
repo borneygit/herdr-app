@@ -556,6 +556,10 @@ pub enum Request {
     SystemNotify(gpui::SystemNotification),
     /// Takes down the notification with this system tag (alert.rs).
     WithdrawSystemNotification(String),
+    /// Private to `frame-settings`: arm one-shot live shortcut capture in the window.
+    StartKeyCapture { reply: async_channel::Sender<Option<String>> },
+    /// Private to `frame-settings`: cancel any active live shortcut capture.
+    CancelKeyCapture,
     /// Every copy re-renders.
     Refresh,
     /// Copies whose reads changed re-render (`snapshot_changed`).
@@ -1426,7 +1430,7 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
 
 fn settings_frame_declarations() -> String {
     format!(
-        "{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function defaultKeysText(): string;\nexport function validateKeysText(text: string): unknown;"
+        "{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function defaultKeysText(): string;\nexport function validateKeysText(text: string): unknown;\nexport function captureKeystroke(): Promise<string | null>;\nexport function cancelKeystrokeCapture(): void;"
     )
 }
 
@@ -1446,6 +1450,20 @@ pub(super) fn settings_frame_bridge(module: HostModule, require_app_scope: bool)
                 None => json!({"ok": false, "loadable": false, "error": "Herdr app is not ready", "entries": []}),
             };
             Ok(to_host(&result))
+        })
+        .async_function("captureKeystroke", |_| {
+            let (tx, rx) = async_channel::bounded(1);
+            request(Request::StartKeyCapture { reply: tx });
+            Ok(async move {
+                match rx.recv().await {
+                    Ok(Some(chord)) => Ok(HostValue::Str(chord)),
+                    _ => Ok(HostValue::Null),
+                }
+            })
+        })
+        .function("cancelKeystrokeCapture", |_| {
+            request(Request::CancelKeyCapture);
+            Ok(HostValue::Null)
         })
 }
 
