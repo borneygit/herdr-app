@@ -290,3 +290,26 @@ test("protects normalized same-scope conflicts and masks repaired layout issues"
   });
   expect(diagnosed.find((entry) => entry.scope === "global" && entry.keys === "ctrl-a")?.issue).toBeUndefined();
 });
+
+test("filterShortcuts matches multi-word command queries and + shortcut spellings without false single-letter matches", () => {
+  const { entries } = parseKeysConfig(
+    JSON.stringify({
+      global: {
+        "cmd-w": "tab.close",
+        "cmd-shift-w": "pane.close",
+        "cmd-b": "layout.toggle:sidebar",
+      },
+    }),
+    null,
+    new Set([...commands, "pane.close", "tab.close"]),
+    true,
+  );
+  expect(filterShortcuts(entries, "pane close", "All", true).map((e) => e.action)).toEqual(["pane.close"]);
+  expect(filterShortcuts(entries, "close pane", "All", true).map((e) => e.action)).toEqual(["pane.close"]);
+  expect(filterShortcuts(entries, "cmd+shift+w", "All", true).map((e) => e.action)).toEqual(["pane.close"]);
+  expect(filterShortcuts(entries, "shift+cmd+w", "All", true).map((e) => e.action)).toEqual(["pane.close"]);
+  expect(filterShortcuts(entries, "cmd shift w", "All", true).map((e) => e.action)).toEqual(["pane.close"]);
+  expect(filterShortcuts(entries, "cmd+w", "All", true).map((e) => e.action)).toEqual(["tab.close"]);
+  expect(filterShortcuts(entries, "⌘W", "All", true).map((e) => e.action)).toEqual(["tab.close", "pane.close"]);
+  expect(filterShortcuts(entries, "⇧⌘W", "All", true).map((e) => e.action)).toEqual(["pane.close"]);
+});

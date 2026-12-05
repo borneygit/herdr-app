@@ -1482,6 +1482,7 @@ fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
         for needle in [
             "st-s-keyboard",
             "st-keys-search",
+            "st-keys-search-record",
             "st-keys-add",
             "st-keys-reset-defaults",
             "st-keys-edit-global-ctrl-a",

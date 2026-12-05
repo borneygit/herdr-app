@@ -714,7 +714,7 @@ the build doesn't do.
 
 ## Keys: `keys.json`
 
-Open Settings → Keyboard to search and edit shortcuts on macOS, Linux, and
+Open Settings → Keyboard to search (by text, multi-word query, or Search by key) and edit shortcuts on macOS, Linux, and
 Windows. Add, edit, or remove a binding inline, then apply it to rewrite
 formatted `keys.json` while preserving unrelated sections and entries. Click
 Record key to capture a live shortcut (including already-bound keys without
