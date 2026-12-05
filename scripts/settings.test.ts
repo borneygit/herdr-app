@@ -1521,3 +1521,8 @@ test("Keyboard inline Replace button overwrites conflicting binding in one click
     harness.cleanup();
   }
 });
+
+test("Settings uses t.border rather than fill token t.input for borders", async () => {
+  const files = new Bun.Glob("**/*.js").scanSync({ cwd: new URL("../defaults/frame/settings/", import.meta.url).pathname, absolute: true });
+  for (const file of files) expect(await Bun.file(file).text()).not.toMatch(/\.border_color\([^)]*\bt\.input\b/);
+});

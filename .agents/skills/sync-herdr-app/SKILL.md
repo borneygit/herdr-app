@@ -116,9 +116,10 @@ Execute only on macOS (`uname -s == Darwin`) when explicitly requested or confir
 1. **Isolated release build**:
    - Create a staging directory `STAGE=$(mktemp -d "${TMPDIR:-/tmp}/herdr-app-build-XXXXXX")` and add a detached worktree at `WT="$STAGE/worktree"`: `git worktree add --detach "$WT" "<target>"`.
    - Confirm `$REPO_ROOT/vendor/ghostty/build.zig.zon` exists, replace empty `$WT/vendor/ghostty` with a symlink to `$REPO_ROOT/vendor/ghostty` (`crates/ghostty-sys/build.rs` places Zig build artifacts under Cargo's `OUT_DIR`, keeping the main checkout clean).
-   - Build inside `$WT` reusing the target cache: `CARGO_TARGET_DIR="$REPO_ROOT/target" ZIG="$ZIG_BIN" cargo build --release --locked`.
+   - Build inside `$WT` and resolve the actual artifact path from Cargo JSON output (some host Cargo wrappers ignore `CARGO_TARGET_DIR` and always write to `./target`):
+     `REL_BIN=$(cd "$WT" && unset HERDR_APP_RELEASE HERDR_RELEASES_URL && ZIG="$ZIG_BIN" cargo build --release --locked --bin herdr-app --message-format=json | python3 -c 'import sys,json; [print(d["executable"]) for d in map(json.loads, sys.stdin) if d.get("reason")=="compiler-artifact" and d.get("executable")]')`
    - **Keep `HERDR_APP_RELEASE` and `HERDR_RELEASES_URL` unset** so the built-in self-updater stays disabled and cannot overwrite this fork with official releases.
-   - If untracked files existed under `defaults/mods/`, `defaults/icons/`, or `defaults/frame/` in `$REPO_ROOT`, verify with `strings "$REPO_ROOT/target/release/herdr-app"` that none of their relative embedded paths appear in the binary.
+   - Verify binary freshness before packaging: confirm `otool -l "$REL_BIN"` `LC_UUID` differs from the currently installed `Herdr.app` (when the commit changed), and inspect binary bytes via Python (`Path(rel_bin).read_bytes()`) rather than `strings | grep -q` under `set -o pipefail` (which can fail with SIGPIPE `141`). If untracked files existed under `defaults/mods/`, `defaults/icons/`, or `defaults/frame/` in `$REPO_ROOT`, confirm none of their relative paths appear in `$REL_BIN`.
    - Always clean up on exit (even on build failure): `git worktree remove --force "$WT"`, `git worktree prune`, and `rm -rf "$STAGE"`.
 2. **Resolve target `.app` location**:
    - If `$HOME/.local/bin/herdr-app` is a symlink ending in `/Contents/MacOS/Herdr`, use its enclosing `.app`.
@@ -126,7 +127,7 @@ Execute only on macOS (`uname -s == Darwin`) when explicitly requested or confir
    - Else use `$HOME/Applications/Herdr.app`.
 3. **Package and sign**:
    - Read the macOS bundle structure and `Info.plist` template from `scripts/package` (do not invoke `scripts/package` directly because it sets `HERDR_APP_RELEASE=1`).
-   - Assemble `$STAGE/Herdr.app` with `$REPO_ROOT/target/release/herdr-app` (`Contents/MacOS/Herdr`), `assets/icons/Herdr.icns`, `LICENSE`, `THIRD-PARTY-NOTICES`, and `Contents/Info.plist` populated with `version` from `Cargo.toml`.
+   - Assemble `$STAGE/Herdr.app` with `$REL_BIN` (`Contents/MacOS/Herdr`), `assets/icons/Herdr.icns`, `LICENSE`, `THIRD-PARTY-NOTICES`, and `Contents/Info.plist` populated with `version` from `Cargo.toml`.
    - Preserve `LSEnvironment:PATH` from the existing installed `Info.plist` if present; otherwise set it via `/usr/libexec/PlistBuddy` to `$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
    - Ad-hoc sign and verify: `codesign --force --sign - "$STAGE/Herdr.app"` and `codesign --verify --deep --strict "$STAGE/Herdr.app"`.
 4. **Backup and replace**:
