@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window, commands, defaultKeysText, validateKeysText } from "herdr";
+import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window, commands, defaultKeysText, validateKeysText, captureKeystroke, cancelKeystrokeCapture } from "herdr";
 import { buildScopePills, computeOverrides, diagnoseLayoutBindings, filterShortcuts, parseKeysConfig, findChordConflicts, patchKeysText, resetLayoutOverrides, collectLayoutIndex, normalizeKeyChord } from "./shortcuts.js";
 
 const I = (name) => `frame/settings/${name}.svg`;
@@ -43,6 +43,7 @@ export default class Settings extends View {
     this.fontInput.on("change", (_e, cx) => { this.filter = this.fontInput.value(); cx.notify(); });
     this.shortcutInput = InputState.new({ placeholder: "Shortcut, command, or scope" });
     this.shortcutInput.on("change", (_e, cx) => cx.notify());
+    this.shortcutInput.on("focus", (_e, cx) => { if (this.shortcutCapturing) this.stopShortcutCapture(cx); });
     this.shortcutScope = "All";
     this.shortcutRaw = undefined;
     this.shortcutValidator = null;
@@ -52,6 +53,8 @@ export default class Settings extends View {
     this.shortcutConflict = null;
     this.shortcutNew = false;
     this.shortcutDefaultsConfirm = false;
+    this.shortcutCapturing = null;
+    this.shortcutCaptureSeq = 0;
     this.renameInput = InputState.new();
     this.renameInput.on("focus", (_e, cx) => { this.renameFocused = true; cx.notify(); });
     this.renameInput.on("blur", (_e, cx) => { this.renameFocused = false; cx.notify(); });
@@ -182,6 +185,7 @@ export default class Settings extends View {
   }
 
   close() {
+    this.stopShortcutCapture(null);
     closeOverlay(props().overlay);
   }
 
@@ -719,10 +723,12 @@ export default class Settings extends View {
       this.shortcutConfig = parseKeysConfig(keys.status === "fulfilled" ? keys.value : null, errorText, names, window()?.platform === "macos", this.shortcutValidator);
       this.shortcutDefaultsConfirm = false;
       if ((previousRaw !== undefined && this.shortcutRaw !== previousRaw) || this.shortcutConfig?.locked) this.shortcutConflict = null;
+      if (this.shortcutConfig?.locked && this.shortcutCapturing) this.stopShortcutCapture(cx);
       if (this.shortcutConfig && !this.shortcutConfig.locked) {
         const live = new Set(this.shortcutConfig.entries.map((entry) => `${entry.scope}:${entry.keys}`));
         for (const key of Object.keys(this.shortcutEdits)) {
           if (key === "new:" || live.has(key)) continue;
+          if (this.shortcutCapturing === key) this.stopShortcutCapture(cx);
           delete this.shortcutEdits[key];
           this.shortcutConflict = null;
           notify({ title: "Edited shortcut removed", body: "That binding was removed from keys.json.", level: "info" });
@@ -734,6 +740,7 @@ export default class Settings extends View {
 
   shortcutWrite(next, cx, title = "Shortcuts not saved", allowLocked = false, requireOk = false, onSuccess) {
     if (this.shortcutSaving) return;
+    this.stopShortcutCapture(cx);
     this.shortcutDefaultsConfirm = false;
     if ((!allowLocked && this.shortcutConfig?.locked) || this.shortcutRaw === undefined) {
       notify({ title: "Shortcuts locked", body: "Load shortcuts before editing.", level: "error" });
@@ -756,6 +763,7 @@ export default class Settings extends View {
       try {
         await writeTextFile(`${appHome()}/keys.json`, next, expected);
         this.shortcutRaw = next;
+        this.shortcutConflict = null;
         if (allowLocked) this.shortcutIgnoreErrorRaw = next;
         onSuccess?.();
         this.refreshShortcuts(cx);
@@ -783,6 +791,7 @@ export default class Settings extends View {
 
   saveShortcut(entry, keys, action, cx) {
     if (this.shortcutSaving) return;
+    this.stopShortcutCapture(cx);
     if (this.shortcutConfig?.locked || this.shortcutRaw === undefined || !this.shortcutValidator) {
       notify({ title: "Shortcuts locked", body: "The native shortcut validator is unavailable.", level: "error" });
       return;
@@ -842,7 +851,6 @@ export default class Settings extends View {
       const mac = window()?.platform === "macos";
       this.shortcutWrite(patchKeysText(this.shortcutRaw, { scope: entry.scope, oldKeys: entry.keys, keys: entry.keys, action: entry.rawAction, remove: true, mac }), cx, "Shortcuts not saved", false, false, () => {
         delete this.shortcutEdits[`${entry.scope}:${entry.keys}`];
-        this.shortcutConflict = null;
       });
     }
     catch (error) { notify({ title: "Cannot remove shortcut", body: String(error?.message ?? error), level: "error" }); }
@@ -865,6 +873,60 @@ export default class Settings extends View {
     }
   }
 
+  shortcutDraftConflict(entry, draft) {
+    if (!this.shortcutConfig?.entries || !draft.keys.trim()) return null;
+    const mac = window()?.platform === "macos";
+    const conflicts = findChordConflicts(this.shortcutConfig.entries, draft.scope, draft.keys, mac, entry.isNew ? undefined : entry.keys);
+    if (!conflicts.length) return null;
+    return `Conflicts with ${conflicts.map((item) => item.keys).join(", ")} in ${draft.scope} · Apply to replace`;
+  }
+
+  stopShortcutCapture(cx, notifyBackend = true) {
+    const active = this.shortcutCapturing !== null;
+    this.shortcutCaptureSeq = (this.shortcutCaptureSeq ?? 0) + 1;
+    this.shortcutCapturing = null;
+    if (notifyBackend && active && typeof cancelKeystrokeCapture === "function") {
+      cancelKeystrokeCapture();
+    }
+    if (active) cx?.notify();
+  }
+
+  startShortcutCapture(entry, key, cx) {
+    if (this.shortcutSaving || this.shortcutConfig?.locked) return;
+    if (this.shortcutCapturing === key) {
+      this.stopShortcutCapture(cx);
+      return;
+    }
+    if (typeof captureKeystroke !== "function") {
+      notify({ title: "Key recording unavailable", body: "Type the shortcut directly instead.", level: "info" });
+      return;
+    }
+    this.stopShortcutCapture(cx);
+    this.shortcutDefaultsConfirm = false;
+    this.shortcutCapturing = key;
+    const seq = ++this.shortcutCaptureSeq;
+    this.handle?.focus?.();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let captured = null;
+      try {
+        captured = await captureKeystroke();
+      } catch {
+        captured = null;
+      }
+      if (seq !== this.shortcutCaptureSeq) return;
+      this.shortcutCapturing = null;
+      const draft = this.shortcutEdits[key];
+      if (typeof captured === "string" && captured && draft?.keysInput) {
+        draft.keys = captured;
+        draft.keysInput.set_value(captured);
+        this.shortcutConflict = null;
+        draft.refreshIssue();
+      }
+      cx.notify();
+    });
+  }
+
   openShortcutEditor(entry, cx) {
     const key = `${entry.isNew ? "new" : entry.scope}:${entry.keys}`;
     if (this.shortcutEdits[key]?.keysInput) return;
@@ -874,15 +936,25 @@ export default class Settings extends View {
       scope: entry.scope,
       keys: entry.keys,
       action,
+      issue: null,
+      conflict: null,
       scopeInput: entry.isNew ? InputState.new({ value: entry.scope }) : null,
       keysInput: InputState.new({ value: entry.keys }),
       actionInput: InputState.new({ value: action }),
     };
-    draft.refreshIssue = () => { draft.issue = this.shortcutDraftIssue(entry, draft); };
+    draft.refreshIssue = () => {
+      draft.issue = this.shortcutDraftIssue(entry, draft);
+      draft.conflict = this.shortcutDraftConflict(entry, draft);
+    };
+    const stopCapture = (_event, cx) => { if (this.shortcutCapturing) this.stopShortcutCapture(cx); };
+    draft.keysInput.on("focus", stopCapture);
+    draft.actionInput.on("focus", stopCapture);
+    draft.scopeInput?.on("focus", stopCapture);
     draft.keysInput.on("change", (_event, cx) => { draft.keys = draft.keysInput.value(); this.shortcutConflict = null; draft.refreshIssue(); cx.notify(); });
     draft.actionInput.on("change", (_event, cx) => { draft.action = draft.actionInput.value(); this.shortcutConflict = null; draft.refreshIssue(); cx.notify(); });
     draft.scopeInput?.on("change", (_event, cx) => { draft.scope = draft.scopeInput.value(); this.shortcutConflict = null; draft.refreshIssue(); cx.notify(); });
     draft.submit = (_event, cx) => {
+      if (this.shortcutCapturing === key) this.stopShortcutCapture(cx);
       let action = draft.action;
       try { if (action.trim().startsWith("{")) action = JSON.parse(action); } catch (error) { notify({ title: "Invalid action", body: String(error), level: "error" }); return; }
       this.saveShortcut({ ...entry, scope: draft.scope }, draft.keys, action, cx);
@@ -898,15 +970,22 @@ export default class Settings extends View {
     const key = `${entry.isNew ? "new" : entry.scope}:${entry.keys}`;
     const draft = this.shortcutEdits[key];
     if (!draft?.keysInput || !draft.actionInput) return null;
+    const capturing = this.shortcutCapturing === key;
     const submit = draft.submit;
     return v_flex().id(`st-keys-editor-${entry.scope}-${entry.keys}`).gap(5).px(12).pb(8)
       .when(Boolean(draft.scopeInput), (el) => el.child(Input.new(draft.scopeInput).id("st-keys-edit-scope").w_full().h(30).px(8).border_1().border_color(t.input)))
-      .child(Input.new(draft.keysInput).id("st-keys-edit-key").w_full().h(30).px(8).border_1().border_color(t.input))
+      .child(h_flex().w_full().gap(6).items_center()
+        .child(Input.new(draft.keysInput).id("st-keys-edit-key").flex_1().h(30).px(8).border_1().border_color(capturing ? t.accent : t.input))
+        .child(this.button(t, "st-keys-record-key", capturing ? "Stop recording" : "Record key", (_event, cx) => this.startShortcutCapture(entry, key, cx))
+          .when(capturing, (el) => el.bg(t.accent).text_color(t.accent_foreground))))
+      .when(capturing, (el) => el.child(div().id("st-keys-recording-hint").text_size(12).text_color(t.accent).child("Press shortcut now… (Esc to cancel, or type manually)")))
       .child(Input.new(draft.actionInput).id("st-keys-edit-action").w_full().h(30).px(8).border_1().border_color(t.input))
       .when(Boolean(draft.issue), (el) => el.child(div().id("st-keys-edit-error").text_size(12).text_color(t.accent).child(draft.issue)))
+      .when(!draft.issue && Boolean(draft.conflict), (el) => el.child(div().id("st-keys-edit-conflict").text_size(12).text_color(t.accent).child(draft.conflict)))
       .child(h_flex().gap(6)
         .child(this.button(t, "st-keys-save-edit", "Apply", submit))
         .child(this.button(t, "st-keys-cancel-edit", "Cancel", (_event, cx) => {
+          if (this.shortcutCapturing === key) this.stopShortcutCapture(cx);
           delete this.shortcutEdits[key];
           if (entry.isNew) this.shortcutNew = false;
           this.shortcutConflict = null;
@@ -946,6 +1025,7 @@ export default class Settings extends View {
   }
 
   openSection(section, cx) {
+    this.stopShortcutCapture(cx);
     this.section = section;
     this.picking = null;
     this.machineEdit = null;
@@ -1777,6 +1857,12 @@ export default class Settings extends View {
       .items_start()
       .on_key_down((e, cx) => {
         const k = e.key;
+        if (this.shortcutCapturing && k === "escape") {
+          this.stopShortcutCapture(cx);
+          this.handle.focus();
+          cx.stop_propagation();
+          return;
+        }
         if (this.machineEdit) {
           if (k === "escape") this.machineEdit = null;
           else return;

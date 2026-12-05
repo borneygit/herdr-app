@@ -94,6 +94,8 @@ let platform = "linux";
 let section = "look";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const runCommands: string[] = [];
+const captureWaiters: Array<(value: string | null) => void> = [];
+let captureCancels = 0;
 let otherLayouts: Record<string, { title?: string; id?: string; type?: string; children?: unknown[] }> = {};
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
@@ -109,9 +111,15 @@ const values: Record<string, any> = {
     if (rendering) throw new TypeError("refuse_creation_in_render");
     let value = options.value ?? "";
     let change: ((event: unknown, cx: unknown) => void) | undefined;
+    let onFocus: ((event: unknown, cx: unknown) => void) | undefined;
     return {
       value: () => value,
-      on: (event: string, handler: typeof change) => { if (event === "change") change = handler; },
+      set_value: (text: string) => { value = text; },
+      on: (event: string, handler: typeof change) => {
+        if (event === "change") change = handler;
+        if (event === "focus") onFocus = handler;
+      },
+      focus: (cx?: unknown) => { onFocus?.(null, cx); },
       type: (text: string, cx: unknown) => { value = text; change?.(null, cx); },
     };
   } },
@@ -131,6 +139,13 @@ const values: Record<string, any> = {
   },
   layoutOptions: () => ({}),
   unavailableLayoutOptions: () => unavailable,
+  captureKeystroke: () => new Promise<string | null>((resolve) => {
+    captureWaiters.push(resolve);
+  }),
+  cancelKeystrokeCapture: () => {
+    captureCancels++;
+    while (captureWaiters.length) captureWaiters.shift()?.(null);
+  },
   defaultKeysText: () => '{"global":{"ctrl-a":"app.help"}}',
   validateKeysText: (text: string) => {
     let root: Record<string, Record<string, unknown>>;
@@ -160,7 +175,7 @@ const values: Record<string, any> = {
       "layout.toggle": new Set(["id"]),
       "layout.show": new Set(["id"]),
       "layout.hide": new Set(["id"]),
-      "layout.resize": new Set(["id", "px", "percent"]),
+      "layout.resize": new Set(["id", "px", "weight"]),
       "layout.select": new Set(["stack", "child"]),
     };
     const entries = Object.entries(root).flatMap(([section, bindings]) => Object.entries(bindings).map(([keys, action]) => {
@@ -1004,10 +1019,13 @@ test("Keyboard guards concurrent saves, handles alias/macOS conflicts, prunes or
     guard.view.saveShortcut(first, "ctrl-z", "app.help", guard.cx);
     await pending.started;
     expect(guard.view.shortcutSaving).toBe(true);
+    const toastsBefore = disk.toasts.length;
     guard.view.saveShortcut(first, "ctrl-y", "app.help", guard.cx);
     guard.view.removeShortcut(first, guard.cx);
     guard.view.resetDefaultShortcuts(guard.cx);
     expect(disk.writes).toBe(1);
+    expect(disk.toasts.length).toBe(toastsBefore);
+    expect(guard.view.shortcutDefaultsConfirm).toBe(false);
     pending.release();
     await guard.settleTasks();
     await guard.settleTasks();
@@ -1115,5 +1133,91 @@ test("Keyboard stops a stale optimistic write and can recover a locked file with
     expect(control(lockedHarness.tree(), "st-keys-add")).toBeDefined();
   } finally {
     lockedHarness.cleanup();
+  }
+});
+
+test("Keyboard records live keystrokes, validates conflicts inline, cancels safely, and clears stale conflicts on reset", async () => {
+  resetDisk(null);
+  platform = "macos";
+  captureWaiters.length = 0;
+  captureCancels = 0;
+  disk.keysRaw = JSON.stringify({
+    global: { "cmd-a": "app.help", "cmd-b": "layout.toggle:sidebar" },
+    "layout:example": { "cmd-b": "layout.toggle:left-col" },
+  });
+  const harness = keyboardHarness();
+  try {
+    await harness.settleTasks();
+    const row = harness.view.shortcutConfig.entries.find((item: any) => item.scope === "global" && item.keys === "cmd-a");
+    harness.view.openShortcutEditor(row, harness.cx);
+
+    // 1. Start recording on existing row: renders Stop recording + hint.
+    let tree = harness.tree();
+    expect(control(tree, "st-keys-record-key")).toBeDefined();
+    expect(control(tree, "st-keys-recording-hint")).toBeUndefined();
+    control(tree, "st-keys-record-key").click(null, harness.cx);
+    expect(harness.view.shortcutCapturing).toBe("global:cmd-a");
+    tree = harness.tree();
+    expect(control(tree, "st-keys-recording-hint")).toBeDefined();
+
+    // 2. Native capture resolves with an already-bound chord (`cmd-b`): auto-fills and flags conflict immediately.
+    captureWaiters.shift()?.("cmd-b");
+    await harness.settleTasks();
+    expect(harness.view.shortcutCapturing).toBeNull();
+    const draft = harness.view.shortcutEdits["global:cmd-a"];
+    expect(draft.keys).toBe("cmd-b");
+    expect(draft.keysInput.value()).toBe("cmd-b");
+    expect(draft.conflict).toContain("cmd-b");
+    expect(control(harness.tree(), "st-keys-edit-conflict")).toBeDefined();
+
+    // 3. Start recording again, then focus the text input manually: cancels backend capture cleanly.
+    control(harness.tree(), "st-keys-record-key").click(null, harness.cx);
+    expect(harness.view.shortcutCapturing).toBe("global:cmd-a");
+    const cancelsBefore = captureCancels;
+    draft.keysInput.focus(harness.cx);
+    expect(harness.view.shortcutCapturing).toBeNull();
+    expect(captureCancels).toBe(cancelsBefore + 1);
+
+    // 4. Start recording again, then cancel via null resolution (e.g. Esc / window deactivate): keeps prior draft value.
+    control(harness.tree(), "st-keys-record-key").click(null, harness.cx);
+    expect(harness.view.shortcutCapturing).toBe("global:cmd-a");
+    captureWaiters.shift()?.(null);
+    await harness.settleTasks();
+    expect(harness.view.shortcutCapturing).toBeNull();
+    expect(draft.keys).toBe("cmd-b");
+
+    // 5. Start recording again, then switch sections: cancels backend capture cleanly.
+    control(harness.tree(), "st-keys-record-key").click(null, harness.cx);
+    expect(harness.view.shortcutCapturing).toBe("global:cmd-a");
+    const cancelsBeforeSwitch = captureCancels;
+    harness.view.openSection("look", harness.cx);
+    expect(harness.view.shortcutCapturing).toBeNull();
+    expect(captureCancels).toBe(cancelsBeforeSwitch + 1);
+
+    // 6. Follow-up from #8: stale conflict banner clears after Reset layout overrides & Restore platform defaults.
+    harness.view.openSection("keyboard", harness.cx);
+    await harness.settleTasks();
+    const freshRow = harness.view.shortcutConfig.entries.find((item: any) => item.scope === "global" && item.keys === "cmd-a");
+    harness.view.saveShortcut(freshRow, "cmd-b", "app.help", harness.cx);
+    expect(harness.view.shortcutConflict).not.toBeNull();
+    expect(control(harness.tree(), "st-keys-conflict")).toBeDefined();
+    harness.view.resetLayoutShortcuts("example", harness.cx);
+    await harness.settleTasks();
+    await harness.settleTasks();
+    expect(harness.view.shortcutConflict).toBeNull();
+    expect(control(harness.tree(), "st-keys-conflict")).toBeUndefined();
+
+    // Same for Restore platform defaults when conflict banner is open.
+    const rowAfterReset = harness.view.shortcutConfig.entries.find((item: any) => item.scope === "global" && item.keys === "cmd-a");
+    harness.view.saveShortcut(rowAfterReset, "cmd-b", "app.help", harness.cx);
+    expect(harness.view.shortcutConflict).not.toBeNull();
+    harness.view.resetDefaultShortcuts(harness.cx);
+    harness.view.resetDefaultShortcuts(harness.cx);
+    await harness.settleTasks();
+    await harness.settleTasks();
+    expect(harness.view.shortcutConflict).toBeNull();
+    expect(control(harness.tree(), "st-keys-conflict")).toBeUndefined();
+  } finally {
+    harness.cleanup();
   }
 });
