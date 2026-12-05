@@ -1221,3 +1221,37 @@ test("Keyboard records live keystrokes, validates conflicts inline, cancels safe
     harness.cleanup();
   }
 });
+
+test("Keyboard supports Search by key capture, multi-word search, and clear button", async () => {
+  resetDisk(null);
+  platform = "macos";
+  captureWaiters.length = 0;
+  captureCancels = 0;
+  disk.keysRaw = JSON.stringify({
+    global: { "cmd-w": "tab.close", "cmd-shift-w": "pane.close", "cmd-b": "layout.toggle:sidebar" },
+  });
+  const harness = keyboardHarness();
+  try {
+    await harness.settleTasks();
+    harness.view.shortcutScope = "terminal";
+    expect(control(harness.tree(), "st-keys-search-record")).toBeDefined();
+    control(harness.tree(), "st-keys-search-record").click(null, harness.cx);
+    expect(harness.view.shortcutCapturing).toBe("search");
+    expect(control(harness.tree(), "st-keys-search-hint")).toBeDefined();
+
+    captureWaiters.shift()?.("cmd-shift-w");
+    await harness.settleTasks();
+    expect(harness.view.shortcutCapturing).toBeNull();
+    expect(harness.view.shortcutInput.value()).toBe("cmd-shift-w");
+    expect(harness.view.shortcutScope).toBe("All");
+    expect(control(harness.tree(), "st-keys-search-clear")).toBeDefined();
+    expect(harness.text()).toContain("pane.close");
+    expect(harness.text()).not.toContain("tab.close");
+
+    control(harness.tree(), "st-keys-search-clear").click(null, harness.cx);
+    expect(harness.view.shortcutInput.value()).toBe("");
+    expect(control(harness.tree(), "st-keys-search-clear")).toBeUndefined();
+  } finally {
+    harness.cleanup();
+  }
+});
