@@ -446,6 +446,7 @@ struct Drag {
 struct Watched {
     settings: Option<SystemTime>,
     keys: Option<SystemTime>,
+    force_keys_reload: bool,
     programs: Option<SystemTime>,
 }
 
@@ -1141,7 +1142,7 @@ impl AppWindow {
             self.watched.settings = s_time;
         }
         let k_time = mtime(&crate::keys::path());
-        if k_time.is_none() || k_time != self.watched.keys {
+        if self.watched.force_keys_reload || k_time.is_none() || k_time != self.watched.keys {
             match crate::keys::load(cx) {
                 Ok(bindings) => {
                     crate::keys::install(bindings, cx);
@@ -1149,12 +1150,14 @@ impl AppWindow {
                 }
                 Err(e) => {
                     self.report("keys", &e);
+                    // `None` means the first load, so a bad reload keeps the installed keys.
                     if self.watched.keys.is_none() {
                         crate::keys::install(vec![], cx);
                     }
                 }
             }
             self.watched.keys = mtime(&crate::keys::path());
+            self.watched.force_keys_reload = false;
         }
         let p_time = mtime(&crate::programs::path());
         let programs_changed = p_time != self.watched.programs;
@@ -4829,6 +4832,9 @@ impl AppWindow {
             invalidate_asset(&path, window, cx);
         }
         let top = |p: &std::path::PathBuf| p.components().next().and_then(|c| c.as_os_str().to_str().map(str::to_owned)).unwrap_or_default();
+        if changed.iter().any(|p| top(p) == "keys.json") {
+            self.watched.force_keys_reload = true;
+        }
         if changed.iter().any(|p| matches!(top(p).as_str(), "settings.json" | "keys.json" | "programs.json" | "themes")) {
             self.reload_config(window, cx);
         }
@@ -8069,6 +8075,129 @@ export default class TestSettings extends Settings {
             this.copies.values().filter(|c| c.root.is_some()).count(),
             this.copies.values().filter_map(|c| c.error.clone()).collect(),
         ))
+    }
+
+    #[test]
+    fn keys_file_events_reload_even_when_mtime_does_not_advance() {
+        in_own_process("keys_file_events_reload");
+    }
+
+    #[gpui::test]
+    fn keys_file_events_reload(cx: &mut gpui::TestAppContext) {
+        if !running_alone("keys_file_events_reload") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "export default () => null;",
+            serde_json::json!({
+                "id": "test",
+                "type": "row",
+                "children": [{ "id": "child", "type": "block", "content": { "mod": "unused" } }],
+            }),
+        );
+        std::fs::write(
+            super::layout_path("alternate"),
+            serde_json::json!({
+                "id": "alternate",
+                "type": "row",
+                "children": [{ "id": "child", "type": "block", "content": { "mod": "unused" } }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        let previous_mtime = view.update(cx, |this, _| this.watched.keys.expect("initial keys load"));
+        let keys = crate::keys::path();
+        std::fs::write(
+            &keys,
+            r#"{"global":{"ctrl-shift-f8":"layout.show:child"},"layout:test":{"ctrl-shift-f8":"layout.hide:child"}}"#,
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&keys)
+            .unwrap()
+            .set_modified(previous_mtime)
+            .unwrap();
+        std::fs::write(super::file("keys.error"), "stale error").unwrap();
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.files_changed(vec!["keys.json".into()], window, cx)
+            })
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            !super::file("keys.error").exists(),
+            "successful reload clears keys.error"
+        );
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| view.update(cx, |this, cx| this.focus.focus(window, cx)));
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-shift-f8").unwrap(), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+        assert!(view.update(cx, |this, _| this.shown_chrome().find("child").is_some_and(|node| node.hidden)), "active layout binding must dispatch");
+        std::fs::write(
+            &keys,
+            r#"{"global":{"ctrl-shift-f8":"layout.toggle:child"},"layout:test":{"ctrl-shift-f8":"layout.show:child"}}"#,
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&keys)
+            .unwrap()
+            .set_modified(previous_mtime)
+            .unwrap();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.files_changed(vec!["keys.json".into()], window, cx)
+        }));
+        cx.update(|window, _| window.refresh());
+        cx.update(|window, cx| view.update(cx, |this, cx| this.switch_layout(Some("alternate"), window, cx)));
+        cx.run_until_parked();
+        let before_hidden = view.update(cx, |this, _| this.shown_chrome().find("child").is_some_and(|node| node.hidden));
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-shift-f8").unwrap(), cx);
+        });
+        cx.run_until_parked();
+        let after_hidden = view.update(cx, |this, _| this.shown_chrome().find("child").is_some_and(|node| node.hidden));
+        assert_ne!(after_hidden, before_hidden, "global fallback binding must dispatch a real toggle");
+        std::fs::write(&keys, "{").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&keys)
+            .unwrap()
+            .set_modified(previous_mtime)
+            .unwrap();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.files_changed(vec!["keys.json".into()], window, cx)
+        }));
+        cx.update(|window, _| window.refresh());
+        assert!(super::file("keys.error").exists(), "invalid reload reports keys.error");
+        cx.update(|window, cx| view.update(cx, |this, cx| this.focus.focus(window, cx)));
+        let before_hidden = view.update(cx, |this, _| this.shown_chrome().find("child").is_some_and(|node| node.hidden));
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-shift-f8").unwrap(), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+        let after_hidden = view.update(cx, |this, _| this.shown_chrome().find("child").is_some_and(|node| node.hidden));
+        assert_ne!(after_hidden, before_hidden, "invalid reload keeps the previously installed global toggle");
+        assert!(super::file("keys.error").exists(), "invalid reload keeps keys.error");
+        assert!(
+            view.update(cx, |this, _| this.watched.keys.is_some()),
+            "reload records the new keys mtime"
+        );
     }
 
     fn open_heavy(cx: &mut gpui::TestAppContext, mib: usize) -> (gpui::Entity<super::AppWindow>, &mut gpui::VisualTestContext) {
