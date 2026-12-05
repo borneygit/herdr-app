@@ -1249,8 +1249,9 @@ test("Keyboard records live keystrokes, validates conflicts inline, cancels safe
     const draft = harness.view.shortcutEdits["global:cmd-a"];
     expect(draft.keys).toBe("cmd-b");
     expect(draft.keysInput.value()).toBe("cmd-b");
-    expect(draft.conflict).toContain("cmd-b");
+    expect(draft.conflict?.message).toContain("cmd-b");
     expect(control(harness.tree(), "st-keys-edit-conflict")).toBeDefined();
+    expect(control(harness.tree(), "st-keys-edit-replace")).toBeDefined();
 
     // 3. Start recording again, then focus the text input manually: cancels backend capture cleanly.
     control(harness.tree(), "st-keys-record-key").click(null, harness.cx);
@@ -1333,6 +1334,33 @@ test("Keyboard supports Search by key capture, multi-word search, and clear butt
     control(harness.tree(), "st-keys-search-clear").click(null, harness.cx);
     expect(harness.view.shortcutInput.value()).toBe("");
     expect(control(harness.tree(), "st-keys-search-clear")).toBeUndefined();
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("Keyboard inline Replace button overwrites conflicting binding in one click", async () => {
+  resetDisk(null);
+  platform = "macos";
+  disk.keysRaw = JSON.stringify({
+    global: { "cmd-w": "tab.close", "cmd-shift-w": "pane.close" },
+  });
+  const harness = keyboardHarness();
+  try {
+    await harness.settleTasks();
+    const row = harness.view.shortcutConfig.entries.find((item: any) => item.scope === "global" && item.keys === "cmd-shift-w");
+    harness.view.openShortcutEditor(row, harness.cx);
+    const draft = harness.view.shortcutEdits["global:cmd-shift-w"];
+    draft.keysInput.type("cmd-w", harness.cx);
+    const tree = harness.tree();
+    expect(control(tree, "st-keys-edit-conflict")).toBeDefined();
+    expect(control(tree, "st-keys-edit-replace")).toBeDefined();
+    control(tree, "st-keys-edit-replace").click(null, harness.cx);
+    await harness.settleTasks();
+    await harness.settleTasks();
+    expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "cmd-w": "pane.close" } });
+    expect(harness.view.shortcutConflict).toBeNull();
+    expect(harness.view.shortcutEdits["global:cmd-shift-w"]).toBeUndefined();
   } finally {
     harness.cleanup();
   }

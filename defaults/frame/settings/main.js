@@ -900,7 +900,25 @@ export default class Settings extends View {
     const mac = window()?.platform === "macos";
     const conflicts = findChordConflicts(this.shortcutConfig.entries, draft.scope, draft.keys, mac, entry.isNew ? undefined : entry.keys);
     if (!conflicts.length) return null;
-    return `Conflicts with ${conflicts.map((item) => item.keys).join(", ")} in ${draft.scope} · Apply to replace`;
+    const summary = conflicts.map((item) => item.actionInfo?.command ? `${item.keys} (${item.actionInfo.command})` : item.keys).join(", ");
+    return { conflicts, message: `Conflicts with ${summary} in ${draft.scope}` };
+  }
+
+  replaceDraftShortcut(entry, draft, cx) {
+    if (this.shortcutSaving || this.shortcutConfig?.locked || this.shortcutRaw === undefined || !this.shortcutValidator) return;
+    this.stopShortcutCapture(cx);
+    let action = draft.action;
+    try { if (action.trim().startsWith("{")) action = JSON.parse(action); }
+    catch (error) { notify({ title: "Invalid action", body: String(error), level: "error" }); return; }
+    const mac = window()?.platform === "macos";
+    const targetEntry = { ...entry, scope: draft.scope };
+    const conflicts = findChordConflicts(this.shortcutConfig.entries, draft.scope, draft.keys, mac, entry.isNew ? undefined : entry.keys);
+    if (!conflicts.length) {
+      this.saveShortcut(targetEntry, draft.keys, action, cx);
+      return;
+    }
+    this.shortcutConflict = { entry: targetEntry, keys: draft.keys, action, conflicts };
+    this.replaceShortcut(cx);
   }
 
   stopShortcutCapture(cx, notifyBackend = true) {
@@ -1034,9 +1052,11 @@ export default class Settings extends View {
       .when(capturing, (el) => el.child(div().id("st-keys-recording-hint").text_size(12).text_color(t.accent).child("Press shortcut now… (Esc to cancel, or type manually)")))
       .child(Input.new(draft.actionInput).id("st-keys-edit-action").w_full().h(30).px(8).rounded(6).border_1().border_color(t.border).bg(t.background).text_color(t.foreground))
       .when(Boolean(draft.issue), (el) => el.child(div().id("st-keys-edit-error").text_size(12).text_color(t.accent).child(draft.issue)))
-      .when(!draft.issue && Boolean(draft.conflict), (el) => el.child(div().id("st-keys-edit-conflict").text_size(12).text_color(t.accent).child(draft.conflict)))
-      .child(h_flex().gap(6)
+      .when(!draft.issue && Boolean(draft.conflict), (el) => el.child(div().id("st-keys-edit-conflict").text_size(12).text_color(t.accent).child(draft.conflict.message)))
+      .child(h_flex().gap(6).flex_wrap()
         .child(this.button(t, "st-keys-save-edit", "Apply", submit))
+        .when(!draft.issue && Boolean(draft.conflict), (el) => el.child(this.button(t, "st-keys-edit-replace", "Replace", (_event, cx) => this.replaceDraftShortcut(entry, draft, cx))
+          .bg(t.accent).text_color(t.accent_foreground)))
         .child(this.button(t, "st-keys-cancel-edit", "Cancel", (_event, cx) => {
           if (this.shortcutCapturing === key) this.stopShortcutCapture(cx);
           delete this.shortcutEdits[key];
