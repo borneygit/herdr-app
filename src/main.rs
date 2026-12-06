@@ -4,6 +4,8 @@
 mod badge;
 mod bench;
 mod browser;
+#[cfg(test)]
+mod build_assets;
 mod commands;
 mod control;
 mod core_bin;
