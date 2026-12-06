@@ -259,8 +259,9 @@ pub(crate) fn current(action: &str) -> String {
 /// A mod's command whose mod is gone (0.1.x's `ribbon.next`): bound to nothing.
 fn gone_mod(action: &str) -> bool {
     let name = action.split_once(':').map_or(action, |(n, _)| n);
+    let mods_root = crate::mods::active_mods_dir();
     crate::commands::find(name).is_none()
-        && name.split_once('.').is_some_and(|(m, _)| !m.starts_with("frame-") && !crate::mods::mods_dir().join(m).is_dir())
+        && name.split_once('.').is_some_and(|(m, _)| !m.starts_with("frame-") && !mods_root.join(m).is_dir())
 }
 
 fn valid_action(action: &str) -> bool {

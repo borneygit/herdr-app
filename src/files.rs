@@ -121,9 +121,14 @@ fn test_notifications(tx: async_channel::Sender<Changed>, executor: gpui::Backgr
 /// The files that change what the app shows. The app's own state files
 /// (view.json, shared.json, data/) change all the time and aren't.
 fn watched(rel: &Path) -> bool {
+    watched_with_sealed(rel, crate::sealed::is_sealed())
+}
+
+fn watched_with_sealed(rel: &Path, sealed: bool) -> bool {
     let mut parts = rel.components();
     let first = parts.next().and_then(|c| c.as_os_str().to_str()).unwrap_or_default();
     match first {
+        "mods" | "layouts" | "themes" if sealed => false,
         "mods" => mod_file_counts(parts),
         "layouts" | "themes" => true,
         "settings.json" | "keys.json" | "programs.json" => parts.next().is_none(),
@@ -674,6 +679,17 @@ mod tests {
         assert!(!watched(Path::new("mods/probe/.git/HEAD")));
         assert!(watched(Path::new("mods/probe/mod.json")));
         assert_eq!(mod_of(Path::new("layouts/main.json")), None);
+    }
+
+    #[test]
+    fn sealed_watcher_ignores_locked_sources_but_keeps_user_state() {
+        for path in ["mods/evil/main.js", "layouts/main.json", "themes/custom.json"] {
+            assert!(!watched_with_sealed(Path::new(path), true), "{path}");
+        }
+        for path in ["settings.json", "keys.json", "programs.json"] {
+            assert!(watched_with_sealed(Path::new(path), true), "{path}");
+        }
+        assert!(watched_with_sealed(Path::new("mods/evil/main.js"), false));
     }
 
     #[test]
