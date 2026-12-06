@@ -88,7 +88,7 @@ pub const DEFAULTS: &str = include_str!("../defaults/keys.json");
 #[cfg(target_os = "macos")]
 pub const DEFAULTS: &str = include_str!("../defaults/keys.macos.json");
 
-// Exact originals from release tags, deduplicated across v0.1.4–v0.1.15.
+// Exact originals from release tags, deduplicated across v0.1.4–v0.1.20.
 // Keep these when defaults change: only untouched shipped files may migrate.
 #[cfg(any(not(target_os = "macos"), test))]
 const SHIPPED_KEYS: &[&str] = &[
@@ -101,6 +101,7 @@ const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.4-keys.macos.json"),
     include_str!("keys/shipped/v0.1.5-keys.macos.json"),
     include_str!("keys/shipped/v0.1.15-keys.macos.json"),
+    include_str!("keys/shipped/v0.1.20-keys.macos.json"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -612,6 +613,22 @@ mod tests {
         }
         assert!(Keystroke::parse("cmd-shift-]").unwrap().unshifted_key.is_none());
         assert!(Keystroke::default().unshifted_key.is_none());
+
+        let cmd_k = Keystroke::parse_with_os("cmd-k", OperatingSystem::Mac).unwrap();
+        let clear = bindings
+            .iter()
+            .find(|binding| binding.match_keystrokes(std::slice::from_ref(&cmd_k)) == Some(false))
+            .expect("macOS defaults must bind cmd-k");
+        let action = clear
+            .action()
+            .as_any()
+            .downcast_ref::<herdr_shell::action::ShellAction>()
+            .expect("cmd-k should dispatch ShellAction");
+        assert_eq!(action.id(), "terminal.clear");
+        assert_eq!(
+            clear.predicate().as_deref(),
+            Some(&gpui::KeyBindingContextPredicate::Identifier("Terminal".into()))
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -705,6 +722,9 @@ mod tests {
         for keys in [include_str!("../defaults/keys.json"), include_str!("../defaults/keys.macos.json")] {
             assert_eq!(cx.read(|cx| super::parse(keys, cx)).err(), None);
         }
+        let mac: serde_json::Value =
+            serde_json::from_str(include_str!("../defaults/keys.macos.json")).unwrap();
+        assert_eq!(mac["terminal"]["cmd-k"], "terminal.clear");
     }
 
     #[gpui::test]
