@@ -73,6 +73,19 @@ fn target() -> String {
 fn releases() -> String {
     std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| "https://releases.herdr.dev".into())
 }
+
+fn upstream_update_disabled_from(flag: Option<&str>) -> bool {
+    flag.map(str::trim) == Some("1")
+}
+
+fn upstream_update_disabled() -> bool {
+    upstream_update_disabled_from(option_env!("HERDR_DISABLE_UPSTREAM_UPDATE"))
+}
+
+fn should_check_updates(disabled: bool, release: bool, releases_url: bool) -> bool {
+    !disabled && (release || releases_url)
+}
+
 /// The core the app runs, from its `server.status`, and a newer release waiting.
 #[derive(Clone, Default, serde::Serialize)]
 pub struct CoreInfo {
@@ -106,12 +119,12 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
 }
 
 fn checks_app() -> Option<PathBuf> {
-    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
+    should_check_updates(upstream_update_disabled(), option_env!("HERDR_APP_RELEASE").is_some(), std::env::var_os("HERDR_RELEASES_URL").is_some()).then(root).flatten()
 }
 
 /// A release build checks the core; a source build only when pointed at a test release server.
 fn checks_core() -> bool {
-    option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
+    should_check_updates(upstream_update_disabled(), option_env!("HERDR_APP_RELEASE").is_some(), std::env::var_os("HERDR_RELEASES_URL").is_some())
 }
 
 #[derive(Default)]
@@ -358,6 +371,10 @@ impl Updater {
 
 /// For the settings screen: both programs, what's waiting, when we last looked.
 pub fn status() -> serde_json::Value {
+    status_with(upstream_update_disabled())
+}
+
+fn status_with(disabled: bool) -> serde_json::Value {
     let (app, mode, ready, checked, failed, checks, checking) = {
         let state = UPDATER.state.lock().unwrap();
         let app = serde_json::json!({
@@ -366,7 +383,7 @@ pub fn status() -> serde_json::Value {
             "available": state.available(),
             "downloading": state.downloading,
             "error": state.error,
-            "updates": checks_app().is_some() && !disabled_by_env(),
+            "updates": !disabled && checks_app().is_some() && !disabled_by_env(),
         });
         (app, state.mode, state.ready.clone(), state.checked, state.check_failed, state.checks, state.checking || state.manual_check)
     };
@@ -378,8 +395,8 @@ pub fn status() -> serde_json::Value {
         "off_because": disabled_by_env().then_some("HERDR_APP_NO_UPDATE"),
         "checked": checked,
         "check_failed": failed,
-        "checks": checks,
-        "checking": checking,
+        "checks": !disabled && checks,
+        "checking": !disabled && checking,
     })
 }
 
@@ -393,7 +410,12 @@ pub fn download() -> Result<(), &'static str> {
 
 /// Release builds start the worker even in Off, where it waits for a manual check or a mode change.
 pub fn start() {
-    if disabled_by_env() {
+    start_with(upstream_update_disabled());
+}
+
+fn start_with(disabled: bool) {
+    if disabled || disabled_by_env() {
+        tracing::info!("upstream updates disabled");
         return;
     }
     let app = checks_app();
@@ -673,6 +695,13 @@ pub fn leave_install_folder() {
 /// Recover a staged hotfix even when the previous window never quit cleanly.
 /// The inherited expected version allows only one automatic relaunch.
 pub fn apply_on_startup() -> bool {
+    apply_on_startup_with(upstream_update_disabled())
+}
+
+fn apply_on_startup_with(disabled: bool) -> bool {
+    if disabled {
+        return false;
+    }
     let expected = std::env::var("HERDR_APP_UPDATE_EXPECTED").ok();
     if let Some(expected) = &expected {
         // SAFETY: startup runs before any app threads. Do not leak the guard
@@ -711,6 +740,11 @@ fn allows_apply(mode: UpdateMode, env_disabled: bool, apply: Apply) -> bool {
 }
 
 pub fn apply(apply: Apply) -> std::io::Result<bool> {
+    apply_with(upstream_update_disabled(), apply)
+}
+
+fn apply_with(disabled: bool, apply: Apply) -> std::io::Result<bool> {
+    if disabled { return Ok(false); }
     let Some(root) = checks_app() else { return Ok(false) };
     let mut state = UPDATER.state.lock().unwrap();
     let swapped = apply_ready(&root, &mut state, disabled_by_env(), apply)?;
@@ -873,6 +907,10 @@ fn take_update_marker(path: &Path, automatic: bool) -> Option<bool> {
 /// Cores before 0.1.5 lack `--version`: they keep their same-generation update
 /// path. A core a package manager owns is left alone.
 pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
+    if !after_update_allowed(upstream_update_disabled()) {
+        let _ = std::fs::remove_file(marker());
+        return;
+    }
     let Some(update_core) = take_update_marker(&marker(), automatic_updates()) else { return };
     #[cfg(windows)]
     if let Some(root) = root() {
@@ -922,6 +960,10 @@ pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
             }
         }
     });
+}
+
+fn after_update_allowed(disabled: bool) -> bool {
+    !disabled
 }
 
 fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
@@ -1138,6 +1180,57 @@ mod tests {
         drop(TcpStream::connect(address).unwrap());
         server.join().unwrap();
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn update_checks_require_an_enabled_release_source() {
+        for disabled in [false, true] {
+            for release in [false, true] {
+                for releases_url in [false, true] {
+                    let expected = !disabled && (release || releases_url);
+                    assert_eq!(should_check_updates(disabled, release, releases_url), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_update_flag_only_disables_for_trimmed_one() {
+        for flag in [None, Some(""), Some("0"), Some(" 0 "), Some("true"), Some(" 1 ")] {
+            assert_eq!(upstream_update_disabled_from(flag), flag == Some(" 1 "));
+        }
+        assert!(upstream_update_disabled_from(Some("1")));
+    }
+
+    #[test]
+    fn disabled_build_does_not_start_or_apply_updates() {
+        start_with(true);
+        assert!(after_update_allowed(false));
+        assert!(!after_update_allowed(true));
+        assert!(!UPDATER.state.lock().unwrap().checks);
+        assert!(!UPDATER.state.lock().unwrap().checking);
+        assert!(!apply_on_startup_with(true));
+        for apply in [Apply::Automatic, Apply::Explicit] { assert!(!apply_with(true, apply).unwrap()); }
+        let status = status_with(true);
+        assert_eq!(status["app"]["updates"], false);
+        assert_eq!(status["checks"], false);
+        assert_eq!(status["checking"], false);
+    }
+
+    #[test]
+    fn compile_time_disabled_build_does_not_start_or_apply_updates() {
+        if !upstream_update_disabled() {
+            return;
+        }
+        start();
+        assert!(!UPDATER.state.lock().unwrap().checks);
+        assert!(!UPDATER.state.lock().unwrap().checking);
+        assert!(!apply_on_startup());
+        for mode in [Apply::Automatic, Apply::Explicit] { assert!(!apply(mode).unwrap()); }
+        let status = status();
+        assert_eq!(status["app"]["updates"], false);
+        assert_eq!(status["checks"], false);
+        assert_eq!(status["checking"], false);
     }
 
     #[test]

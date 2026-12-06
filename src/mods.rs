@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
@@ -1149,6 +1149,27 @@ fn exec_output(bytes: &[u8], wsl_list: bool) -> String {
     if wsl_list { crate::wsl::decode_output(bytes) } else { String::from_utf8_lossy(bytes).into_owned() }
 }
 
+fn bundle_macos_dir_from_exe(exe: &Path) -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let macos = exe.parent().filter(|path| path.file_name() == Some("MacOS".as_ref()))?;
+    let contents = macos.parent().filter(|path| path.file_name() == Some("Contents".as_ref()))?;
+    let bundle = contents.parent()?;
+    let extension = bundle.extension()?.to_str()?;
+    let stem = bundle.file_stem()?.to_str()?;
+    (extension.eq_ignore_ascii_case("app") && !stem.is_empty()).then(|| macos.to_path_buf())
+}
+
+fn current_bundle_macos_dir() -> Option<PathBuf> {
+    // `.app/Contents/MacOS` is a macOS-specific bundle layout.
+    cfg!(target_os = "macos").then(|| std::env::current_exe().ok().and_then(|exe| bundle_macos_dir_from_exe(&exe))).flatten()
+}
+
+fn apply_bundle_macos_dir(command: &mut Command, dir: Option<&Path>) {
+    if let Some(dir) = dir {
+        command.env("HERDR_BUNDLE_MACOS_DIR", dir);
+    }
+}
+
 pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
     use std::io::Read;
     let wsl_host = cfg!(windows) && (command.eq_ignore_ascii_case("wsl.exe") || command.eq_ignore_ascii_case("wsl"));
@@ -1165,6 +1186,7 @@ pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, 
         c.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home));
         c
     };
+    apply_bundle_macos_dir(&mut cmd, current_bundle_macos_dir().as_deref());
     // Only distro listings use wsl.exe's legacy UTF-16 output. Guest programs
     // return their own bytes, including legitimate UTF-8 NULs and CRLFs.
     let wsl_list = wsl_host && args.first().is_some_and(|a| a == "--list" || a == "-l");
@@ -1901,6 +1923,56 @@ fn picked_files(paths: Option<Vec<PathBuf>>) -> herdr_shell::HostResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_macos_dir_accepts_only_app_contents_macos_executables() {
+        assert_eq!(bundle_macos_dir_from_exe(Path::new("/Applications/Herdr.app/Contents/MacOS/herdr-app")), Some(PathBuf::from("/Applications/Herdr.app/Contents/MacOS")));
+        assert_eq!(bundle_macos_dir_from_exe(Path::new("/Applications/Herdr.APP/Contents/MacOS/herdr-app")), Some(PathBuf::from("/Applications/Herdr.APP/Contents/MacOS")));
+        for path in [
+            "/Applications/.app/Contents/MacOS/herdr-app",
+            "/Applications/Herdr.app/contents/MacOS/herdr-app",
+            "/Applications/Herdr.app/Contents/macos/herdr-app",
+            "/Applications/Herdr.app/Other/MacOS/herdr-app",
+            "/Applications/Herdr/Contents/MacOS/herdr-app",
+        ] {
+            assert_eq!(bundle_macos_dir_from_exe(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_macos_dir_resolves_existing_symlinks() {
+        let root = crate::test_tmp().join(format!("herdr-bundle-path-{}", std::process::id()));
+        let executable = root.join("Real.app/Contents/MacOS/herdr-app");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&executable, &link).unwrap();
+        let expected = std::fs::canonicalize(root.join("Real.app/Contents/MacOS")).unwrap();
+        assert_eq!(bundle_macos_dir_from_exe(&link), Some(expected));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_bundle_macos_dir_sets_and_clears_the_child_environment() {
+        let mut command = std::process::Command::new("sh");
+        apply_bundle_macos_dir(&mut command, Some(Path::new("/Applications/Herdr.app/Contents/MacOS")));
+        let output = command.args(["-c", "printf %s \"$HERDR_BUNDLE_MACOS_DIR\""]).output().unwrap();
+        assert_eq!(output.stdout, b"/Applications/Herdr.app/Contents/MacOS");
+
+        let mut command = std::process::Command::new("sh");
+        command.env_remove("HERDR_BUNDLE_MACOS_DIR");
+        apply_bundle_macos_dir(&mut command, None);
+        let output = command.args(["-c", "printf %s \"${HERDR_BUNDLE_MACOS_DIR-unset}\""]).output().unwrap();
+        assert_eq!(output.stdout, b"unset");
+
+        let mut command = std::process::Command::new("sh");
+        command.env("HERDR_BUNDLE_MACOS_DIR", "developer-override");
+        apply_bundle_macos_dir(&mut command, None);
+        let output = command.args(["-c", "printf %s \"$HERDR_BUNDLE_MACOS_DIR\""]).output().unwrap();
+        assert_eq!(output.stdout, b"developer-override");
+    }
 
     #[test]
     fn wsl_host_exec_preserves_explicit_cwd_and_guest_output_bytes() {
