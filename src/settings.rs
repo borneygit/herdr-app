@@ -95,7 +95,6 @@ fn preset(name: &str) -> Option<&'static Palette> {
     }
 }
 
-/// The shipped theme files (defaults/themes), written to `themes/` when missing.
 /// `themes/<name>.json`: a palette, plus `colors` overrides like settings.json's.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
