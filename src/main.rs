@@ -31,7 +31,6 @@ mod process_cwd;
 mod programs;
 mod remote_shell;
 mod settings;
-mod sealed;
 mod workspace_source;
 mod setup;
 mod sound;
@@ -206,7 +205,7 @@ fn main() {
     let workspace = workspace_source::WorkspaceSource::current();
     if let Err(e) = mods::write_workspace() {
         eprintln!("herdr-app: cannot write {}: {e}", mods::app_dir().display());
-        if workspace.is_sealed() {
+        if workspace_source::WorkspaceSource::is_build_sealed() {
             std::process::exit(1);
         }
     }

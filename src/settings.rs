@@ -158,7 +158,7 @@ const PREVIOUS_THEMES: &[(&str, &str)] = &[
 ];
 
 pub fn install_themes() {
-    if crate::sealed::is_sealed() {
+    if crate::workspace_source::WorkspaceSource::is_build_sealed() {
         return;
     }
     let _ = std::fs::create_dir_all(crate::mods::app_dir().join("themes"));
@@ -176,21 +176,15 @@ fn install_theme(path: &std::path::Path, name: &str, text: &str) {
 
 /// A theme by name: a preset, or `themes/<name>.json`.
 fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
-    palette_with_sealed(&crate::mods::app_dir(), name, crate::sealed::is_sealed())
+    palette_from(&crate::workspace_source::WorkspaceSource::current(), name)
 }
 
-pub(crate) fn palette_with_sealed(home: &std::path::Path, name: &str, sealed: bool) -> Result<(Palette, BTreeMap<String, String>), String> {
+pub(crate) fn palette_from(source: &crate::workspace_source::WorkspaceSource, name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
     if let Some(p) = preset(name) {
         return Ok((p.clone(), BTreeMap::new()));
     }
-    if sealed {
-        let text = THEMES.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)
-            .ok_or_else(|| format!("theme {name:?} is not embedded"))?;
-        return parse_theme_file(name, text);
-    }
-    let path = home.join("themes").join(format!("{name}.json"));
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", ")))?;
+    let missing = || format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", "));
+    let text = source.read_text(&format!("themes/{name}.json")).map_err(|_| missing())?.ok_or_else(missing)?;
     parse_theme_file(name, &text)
 }
 
@@ -267,25 +261,27 @@ fn theme_source_seam_keeps_embedded_themes_sealed() {
     let embedded = THEMES[0].0;
     std::fs::write(root.join(format!("themes/{embedded}.json")), "tampered").unwrap();
     std::fs::write(root.join("themes/custom.json"), THEMES[0].1).unwrap();
-    assert!(palette_with_sealed(&root, embedded, true).is_ok());
-    assert!(palette_with_sealed(&root, "custom", true).is_err());
-    assert!(palette_with_sealed(&root, "custom", false).is_ok());
-    let names = themes_with_sealed(&root, true).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    let sealed = crate::workspace_source::WorkspaceSource::sealed(root.clone());
+    let disk = crate::workspace_source::WorkspaceSource::disk(root.clone());
+    assert!(palette_from(&sealed, embedded).is_ok());
+    assert!(palette_from(&sealed, "custom").is_err());
+    assert!(palette_from(&disk, "custom").is_ok());
+    let names = themes_from(&sealed).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
     assert_eq!(&names[..PRESETS.len()], PRESETS.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>().as_slice());
     assert!(names.contains(&embedded.to_owned()));
     assert!(!names.contains(&"custom".to_owned()));
-    assert!(themes_with_sealed(&root, false).into_iter().any(|(name, _)| name == "custom"));
+    assert!(themes_from(&disk).into_iter().any(|(name, _)| name == "custom"));
     std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Whether `name` is a theme that can be shown.
 pub fn theme_exists(name: &str) -> bool {
-    palette_with_sealed(&crate::mods::app_dir(), name, crate::sealed::is_sealed()).is_ok()
+    palette_from(&crate::workspace_source::WorkspaceSource::current(), name).is_ok()
 }
 
 /// Whether a theme is light (by its background), for picking its half of a pair.
 pub fn theme_is_light(name: &str) -> bool {
-    palette_with_sealed(&crate::mods::app_dir(), name, crate::sealed::is_sealed()).map(|(p, _)| is_light(p.background)).unwrap_or(false)
+    palette_from(&crate::workspace_source::WorkspaceSource::current(), name).map(|(p, _)| is_light(p.background)).unwrap_or(false)
 }
 
 fn is_light(c: u32) -> bool {
@@ -296,23 +292,14 @@ fn is_light(c: u32) -> bool {
 /// Every theme that can be shown, presets first, each with its colors
 /// (the settings screen draws them as swatches).
 pub fn themes() -> Vec<(String, Theme)> {
-    themes_with_sealed(crate::mods::app_dir().as_path(), crate::sealed::is_sealed())
+    themes_from(&crate::workspace_source::WorkspaceSource::current())
 }
 
-pub(crate) fn themes_with_sealed(home: &std::path::Path, sealed: bool) -> Vec<(String, Theme)> {
-    if sealed {
-        let mut embedded: Vec<String> = THEMES.iter().map(|(n, _)| (*n).to_owned()).filter(|n| !PRESETS.contains(&n.as_str())).collect();
-        embedded.sort();
-        return PRESETS.iter().map(|n| n.to_string())
-            .chain(embedded)
-            .filter_map(|n| palette_with_sealed(home, &n, true).ok().map(|(p, o)| (n, resolve(&p, &o))))
-            .collect();
-    }
-    let mut files: Vec<String> = std::fs::read_dir(home.join("themes"))
+pub(crate) fn themes_from(source: &crate::workspace_source::WorkspaceSource) -> Vec<(String, Theme)> {
+    let mut files: Vec<String> = source.list_names("themes")
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned))
+        .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
         .filter(|n| !PRESETS.contains(&n.as_str()))
         .collect();
     files.sort();
@@ -320,7 +307,7 @@ pub(crate) fn themes_with_sealed(home: &std::path::Path, sealed: bool) -> Vec<(S
         .iter()
         .map(|n| n.to_string())
         .chain(files)
-        .filter_map(|n| palette_with_sealed(home, &n, false).ok().map(|(p, o)| (n, resolve(&p, &o))))
+        .filter_map(|n| palette_from(source, &n).ok().map(|(p, o)| (n, resolve(&p, &o))))
         .collect()
 }
 

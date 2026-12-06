@@ -66,12 +66,8 @@ pub fn mods_dir() -> PathBuf {
     app_dir().join("mods")
 }
 
-pub(crate) fn active_mods_dir_with_sealed(home: &Path, sealed: bool) -> PathBuf {
-    if sealed { home.join(".sealed").join("mods") } else { home.join("mods") }
-}
-
 pub fn active_mods_dir() -> PathBuf {
-    active_mods_dir_with_sealed(&app_dir(), crate::sealed::is_sealed())
+    crate::workspace_source::WorkspaceSource::current().active_mods_dir()
 }
 
 const AGENTS_MD: &str = include_str!("../defaults/AGENTS.md");
@@ -79,11 +75,12 @@ const AGENTS_MD: &str = include_str!("../defaults/AGENTS.md");
 /// Writes the agent guide and API types, and installs or updates the default
 /// mods. Shipped mods are replaced whole; edits are first moved to a clone.
 pub fn write_workspace() -> std::io::Result<()> {
-    let dir = app_dir();
-    write_workspace_with_sealed(&dir, crate::sealed::is_sealed())
+    write_workspace_for(&crate::workspace_source::WorkspaceSource::current())
 }
 
-fn write_workspace_with_sealed(dir: &Path, sealed: bool) -> std::io::Result<()> {
+fn write_workspace_for(source: &crate::workspace_source::WorkspaceSource) -> std::io::Result<()> {
+    let dir = source.root();
+    let sealed = source.is_sealed();
     for (legacy, destination, keys) in [
         (
             "spaces",
@@ -126,7 +123,7 @@ fn write_workspace_with_sealed(dir: &Path, sealed: bool) -> std::io::Result<()> 
         std::fs::write(&file, bytes)?;
     }
     if sealed {
-        let sealed = active_mods_dir_with_sealed(dir, true);
+        let sealed = source.active_mods_dir();
         let sealed_parent = sealed.parent().expect("sealed mods path has a parent");
         ensure_real_directory(sealed_parent)?;
         remove_path_no_follow(&sealed)?;
@@ -145,14 +142,15 @@ fn write_workspace_with_sealed(dir: &Path, sealed: bool) -> std::io::Result<()> 
 /// Restore one sealed mod immediately before executing it. This is deliberately
 /// idempotent so callers can use it at every runtime entry point.
 pub fn ensure_sealed_mod(name: &str) -> std::io::Result<()> {
-    ensure_sealed_mod_in(&active_mods_dir(), &app_dir().join("frame"), name)
+    let source = crate::workspace_source::WorkspaceSource::current();
+    ensure_sealed_mod_in(&source.active_mods_dir(), &source.root().join("frame"), name)
 }
 
 /// Restore every embedded mod and remove unexpected mod directories before a
 /// sealed frame mod scans the active mods directory.
 pub fn ensure_all_sealed_mods() -> std::io::Result<()> {
-    let home = app_dir();
-    ensure_all_sealed_mods_in(&active_mods_dir_with_sealed(&home, true), &home.join("frame"))
+    let source = crate::workspace_source::WorkspaceSource::current();
+    ensure_all_sealed_mods_in(&source.active_mods_dir(), &source.root().join("frame"))
 }
 
 fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
@@ -480,14 +478,14 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 pub fn clone_mod(name: &str, to: &str) -> std::io::Result<()> {
-    clone_mod_with_sealed(&app_dir(), name, to, crate::sealed::is_sealed())
+    clone_mod_for(&crate::workspace_source::WorkspaceSource::current(), name, to)
 }
 
-fn clone_mod_with_sealed(home: &Path, name: &str, to: &str, sealed: bool) -> std::io::Result<()> {
-    if sealed {
+fn clone_mod_for(source: &crate::workspace_source::WorkspaceSource, name: &str, to: &str) -> std::io::Result<()> {
+    if source.is_sealed() {
         return Err(std::io::Error::other("mod.clone is unavailable in sealed mode"));
     }
-    clone_mod_at(&home.join("mods"), name, to)
+    clone_mod_at(&source.root().join("mods"), name, to)
 }
 
 fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
@@ -548,7 +546,7 @@ fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
 /// name), how many shipped ones were edited, how many are the person's own
 /// (never their names).
 pub fn kinds(names: &std::collections::BTreeSet<String>) -> (Vec<String>, usize, usize) {
-    if crate::sealed::is_sealed() {
+    if crate::workspace_source::WorkspaceSource::is_build_sealed() {
         let builtin = names.iter().filter(|name| DEFAULT_MODS.iter().any(|(path, _)| path.split('/').next() == Some(name.as_str()))).cloned().collect();
         return (builtin, 0, 0);
     }
@@ -656,14 +654,15 @@ pub struct Found {
 }
 
 pub fn scan(previous: &BTreeMap<String, Found>) -> BTreeMap<String, Found> {
-    scan_with_sealed(&app_dir(), crate::sealed::is_sealed(), previous)
+    scan_for(&crate::workspace_source::WorkspaceSource::current(), previous)
 }
 
-fn scan_with_sealed(home: &Path, sealed: bool, previous: &BTreeMap<String, Found>) -> BTreeMap<String, Found> {
-    let root = active_mods_dir_with_sealed(home, sealed);
+fn scan_for(source: &crate::workspace_source::WorkspaceSource, previous: &BTreeMap<String, Found>) -> BTreeMap<String, Found> {
+    let root = source.active_mods_dir();
+    let home = source.root();
     let mut found = scan_dir(&root, "", previous);
     found.extend(scan_dir(&home.join("frame"), "frame-", previous));
-    if sealed {
+    if source.is_sealed() {
         let allowed: std::collections::BTreeSet<String> = DEFAULT_MODS
             .iter()
             .filter_map(|(path, _)| path.split('/').next().map(str::to_owned))
@@ -1451,30 +1450,37 @@ fn known_agents(on: Option<String>, list: Vec<Value>) -> Result<Value, String> {
 
 /// A text file on this machine (or inside the active WSL distribution).
 fn read_local(path: &str) -> Result<Option<String>, String> {
-    read_local_with_sealed(path, &app_dir(), crate::sealed::is_sealed())
+    read_local_for(path, &crate::workspace_source::WorkspaceSource::current())
 }
 
-fn read_local_with_sealed(path: &str, home: &Path, sealed: bool) -> Result<Option<String>, String> {
+fn read_local_for(path: &str, source: &crate::workspace_source::WorkspaceSource) -> Result<Option<String>, String> {
+    let home = source.root();
     let host_path = crate::wsl::host_path_if_active(Path::new(path))?;
-    if sealed {
+    if source.is_sealed() {
         let lexical = |path: &Path| {
             let mut components = Vec::new();
+            let mut root_len = 0;
             for component in path.components() {
                 match component {
                     std::path::Component::ParentDir => {
-                        components.pop();
+                        if components.len() > root_len {
+                            components.pop();
+                        }
                     }
                     std::path::Component::CurDir | std::path::Component::RootDir => {}
                     std::path::Component::Normal(part) => components.push(part.to_string_lossy().into_owned()),
-                    std::path::Component::Prefix(prefix) => components.push(prefix.as_os_str().to_string_lossy().into_owned()),
+                    std::path::Component::Prefix(prefix) => {
+                        components.push(prefix.as_os_str().to_string_lossy().into_owned());
+                        root_len = components.len();
+                    }
                 }
             }
             components
         };
         let relative = if host_path.is_absolute() {
+            let host = lexical(&host_path);
             let home_roots = [home.to_path_buf(), std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())];
             home_roots.iter().find_map(|root| {
-                let host = lexical(&host_path);
                 let root = lexical(root);
                 host.starts_with(&root).then(|| host[root.len()..].to_vec())
             })
@@ -1484,12 +1490,9 @@ fn read_local_with_sealed(path: &str, home: &Path, sealed: bool) -> Result<Optio
         let Some(components) = relative else {
             return crate::mod_files::read(&host_path);
         };
-        if components.len() == 2 && matches!(components[0].as_str(), "layouts" | "themes") && components[1].ends_with(".json") {
-            let name = components[1].trim_end_matches(".json");
-            if components[0] == "layouts" {
-                return Ok(crate::window::LAYOUTS.iter().find(|(n, _)| *n == name).map(|(_, text)| (*text).to_owned()));
-            }
-            return Ok(crate::settings::THEMES.iter().find(|(n, _)| *n == name).map(|(_, text)| (*text).to_owned()));
+        let relative = components.join("/");
+        if source.is_path_locked(Path::new(&relative)) {
+            return source.read_text(&relative).map_err(|error| error.to_string());
         }
     }
     crate::mod_files::read(&host_path)
@@ -2097,7 +2100,7 @@ pub fn handle_link(
     let (_, policy) = mod_policy(&Instance {
         name: name.to_owned(), props: Value::Null, storage_props: None,
     });
-    let sealed_error = crate::sealed::is_sealed().then(|| ensure_sealed_mod(name).err()).flatten();
+    let sealed_error = crate::workspace_source::WorkspaceSource::is_build_sealed().then(|| ensure_sealed_mod(name).err()).flatten();
     let call = sealed_error.is_none().then(|| {
         herdr_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx)
     });
@@ -3052,7 +3055,7 @@ mod tests {
         std::fs::create_dir_all(root.join("mods/evil")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
         std::fs::write(root.join("data/user.json"), "keep").unwrap();
-        write_workspace_with_sealed(&root, true).unwrap();
+        write_workspace_for(&crate::workspace_source::WorkspaceSource::sealed(root.clone())).unwrap();
         std::fs::write(&target, b"tampered").unwrap();
         std::fs::create_dir_all(sealed.join("rogue")).unwrap();
         std::fs::create_dir_all(frame.join("rogue")).unwrap();
@@ -3061,11 +3064,11 @@ mod tests {
         assert!(!sealed.join("rogue").exists());
         assert!(root.join("mods/evil").exists());
         assert_eq!(std::fs::read_to_string(root.join("data/user.json")).unwrap(), "keep");
-        let found = scan_with_sealed(&root, true, &BTreeMap::new());
+        let found = scan_for(&crate::workspace_source::WorkspaceSource::sealed(root.clone()), &BTreeMap::new());
         assert!(!found.contains_key("evil"));
         assert!(!found.contains_key("rogue"));
         assert!(!found.contains_key("frame-rogue"));
-        assert!(clone_mod_with_sealed(&root, "evil", "copy", true).is_err());
+        assert!(clone_mod_for(&crate::workspace_source::WorkspaceSource::sealed(root.clone()), "evil", "copy").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3145,26 +3148,104 @@ mod tests {
     }
 
     #[test]
-    fn sealed_read_local_uses_embedded_layouts_but_keeps_state_data() {
+    fn sealed_read_local_uses_embedded_locked_roots_but_keeps_state_data() {
         let root = std::env::temp_dir().join(format!("herdr-read-local-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("layouts")).unwrap();
-        std::fs::create_dir_all(root.join("themes")).unwrap();
-        std::fs::write(root.join("layouts/evil.json"), "evil").unwrap();
-        std::fs::write(root.join("themes/custom.json"), "custom").unwrap();
+        std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("settings.json"), "settings").unwrap();
+        let source = crate::workspace_source::WorkspaceSource::sealed(root.clone());
+        let disk = crate::workspace_source::WorkspaceSource::disk(root.clone());
         let name = crate::window::LAYOUTS[0].0;
-        assert_eq!(read_local_with_sealed(&root.join(format!("./layouts/./{name}.json")).to_string_lossy(), &root, true).unwrap(), Some(crate::window::LAYOUTS[0].1.to_owned()));
         let main = crate::window::LAYOUTS.iter().find(|(n, _)| *n == "main").unwrap().1;
-        assert_eq!(read_local_with_sealed(&root.join("layouts/./main.json").to_string_lossy(), &root, true).unwrap(), Some((*main).to_owned()));
-        assert_eq!(read_local_with_sealed(&root.join(format!("data/../layouts/{name}.json")).to_string_lossy(), &root, true).unwrap(), Some(crate::window::LAYOUTS[0].1.to_owned()));
-        assert_eq!(read_local_with_sealed(&root.join("data/../layouts/custom.json").to_string_lossy(), &root, true).unwrap(), None);
-        assert_eq!(read_local_with_sealed(&format!("./layouts/./{name}.json"), &root, true).unwrap(), Some(crate::window::LAYOUTS[0].1.to_owned()));
-        assert_eq!(read_local_with_sealed(&root.join("layouts/evil.json").to_string_lossy(), &root, true).unwrap(), None);
-        let theme = crate::settings::THEMES[0].0;
-        assert_eq!(read_local_with_sealed(&root.join(format!("themes/{theme}.json")).to_string_lossy(), &root, true).unwrap(), Some(crate::settings::THEMES[0].1.to_owned()));
-        assert_eq!(read_local_with_sealed(&root.join("themes/custom.json").to_string_lossy(), &root, true).unwrap(), None);
-        assert_eq!(read_local_with_sealed(&root.join("settings.json").to_string_lossy(), &root, true).unwrap(), Some("settings".into()));
+        let embedded = [
+            (format!("layouts/{name}.json"), crate::window::LAYOUTS[0].1),
+            ("layouts/main.json".to_owned(), main),
+            (
+                format!("themes/{}.json", crate::settings::THEMES[0].0),
+                crate::settings::THEMES[0].1,
+            ),
+            (
+                format!("mods/{}", crate::mods::DEFAULT_MODS[0].0),
+                std::str::from_utf8(crate::mods::DEFAULT_MODS[0].1).unwrap(),
+            ),
+            (
+                format!("frame/{}", crate::mods::FRAME_MODS[0].0),
+                std::str::from_utf8(crate::mods::FRAME_MODS[0].1).unwrap(),
+            ),
+            (
+                format!("icons/{}", crate::mods::DEFAULT_ICONS[0].0),
+                std::str::from_utf8(crate::mods::DEFAULT_ICONS[0].1).unwrap(),
+            ),
+        ];
+        for (relative, expected) in embedded {
+            let path = root.join(&relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "shadow").unwrap();
+            let path = path.to_string_lossy().into_owned();
+            assert_eq!(read_local_for(&path, &source).unwrap(), Some(expected.to_owned()));
+            assert_eq!(read_local_for(&path, &disk).unwrap(), Some("shadow".into()));
+        }
+        assert_eq!(
+            read_local_for(
+                &root.join(format!("./layouts/./{name}.json")).to_string_lossy(),
+                &source,
+            )
+            .unwrap(),
+            Some(crate::window::LAYOUTS[0].1.to_owned()),
+        );
+        assert_eq!(
+            read_local_for(
+                &root.join(format!("data/../layouts/{name}.json")).to_string_lossy(),
+                &source,
+            )
+            .unwrap(),
+            Some(crate::window::LAYOUTS[0].1.to_owned()),
+        );
+        assert_eq!(
+            read_local_for(&root.join("data/../layouts/custom.json").to_string_lossy(), &source).unwrap(),
+            None,
+        );
+        assert_eq!(
+            read_local_for(&format!("./layouts/./{name}.json"), &source).unwrap(),
+            Some(crate::window::LAYOUTS[0].1.to_owned()),
+        );
+        std::fs::create_dir_all(root.join(".sealed/mods")).unwrap();
+        let tampered = root.join(".sealed/mods/tampered.js");
+        std::fs::write(&tampered, "tampered").unwrap();
+        let tampered = tampered.to_string_lossy().into_owned();
+        assert_eq!(read_local_for(&tampered, &source).unwrap(), None);
+        assert_eq!(read_local_for(&tampered, &disk).unwrap(), Some("tampered".into()));
+        std::fs::write(root.join("layouts/evil.json"), "evil").unwrap();
+        let escaped_abs = |sub: &str| {
+            let joined = root.join(sub);
+            let text = joined.to_string_lossy();
+            if let Some(rest) = text.strip_prefix('/') {
+                format!("/../{rest}")
+            } else if let Some((prefix, rest)) = text.split_once('\\') {
+                format!(r"{prefix}\..\{rest}")
+            } else {
+                format!("/../{text}")
+            }
+        };
+        let escaped_tampered = escaped_abs(".sealed/mods/tampered.js");
+        assert_eq!(read_local_for(&escaped_tampered, &source).unwrap(), None);
+        assert_eq!(read_local_for(&escaped_tampered, &disk).unwrap(), Some("tampered".into()));
+        let escaped_evil = escaped_abs("layouts/evil.json");
+        assert_eq!(read_local_for(&escaped_evil, &source).unwrap(), None);
+        assert_eq!(read_local_for(&escaped_evil, &disk).unwrap(), Some("evil".into()));
+        assert_eq!(read_local_for("a/../../layouts/evil.json", &source).unwrap(), None);
+        assert_eq!(
+            read_local_for(&format!("a/../../layouts/{name}.json"), &source).unwrap(),
+            Some(crate::window::LAYOUTS[0].1.to_owned()),
+        );
+        assert_eq!(
+            read_local_for(&escaped_abs(&format!("layouts/{name}.json")), &source).unwrap(),
+            Some(crate::window::LAYOUTS[0].1.to_owned()),
+        );
+        assert_eq!(
+            read_local_for(&root.join("settings.json").to_string_lossy(), &source).unwrap(),
+            Some("settings".into()),
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

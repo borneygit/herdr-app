@@ -180,41 +180,17 @@ fn launch_failure(record: &Value, output: &str) -> Option<String> {
     Some(if tail.is_empty() { format!("Exit code {code}") } else { format!("Exit code {code}\n{tail}") })
 }
 
-pub(crate) fn read_layout_with_sealed(
-    home: &std::path::Path,
-    name: &str,
-    sealed: bool,
-) -> Result<String, std::io::Error> {
-    if sealed {
-        LAYOUTS
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, text)| (*text).to_owned())
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
-    } else {
-        std::fs::read_to_string(home.join("layouts").join(format!("{name}.json")))
-    }
+pub(crate) fn layout_text(source: &crate::workspace_source::WorkspaceSource, name: &str) -> Option<String> {
+    source.read_text(&format!("layouts/{name}.json")).ok().flatten()
 }
 
-pub(crate) fn layout_text_with_sealed(
-    home: &std::path::Path,
-    name: &str,
-    sealed: bool,
-) -> Option<String> {
-    read_layout_with_sealed(home, name, sealed).ok()
+pub(crate) fn layout_exists(source: &crate::workspace_source::WorkspaceSource, name: &str) -> bool {
+    layout_text(source, name).is_some()
 }
 
-pub(crate) fn layout_exists_with_sealed(home: &std::path::Path, name: &str, sealed: bool) -> bool {
-    layout_text_with_sealed(home, name, sealed).is_some()
-}
-
-pub(crate) fn layout_names_with_sealed(home: &std::path::Path, sealed: bool) -> Vec<String> {
-    let mut names: Vec<String> = if sealed {
-        LAYOUTS.iter().map(|(name, _)| (*name).to_owned()).collect()
-    } else {
-        std::fs::read_dir(home.join("layouts")).into_iter().flatten().flatten()
-            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned)).collect()
-    };
+pub(crate) fn layout_names_from(source: &crate::workspace_source::WorkspaceSource) -> Vec<String> {
+    let mut names: Vec<String> = source.list_names("layouts").unwrap_or_default().into_iter()
+        .filter_map(|name| name.strip_suffix(".json").map(str::to_owned)).collect();
     names.sort_by_key(|n| (n != DEFAULT_LAYOUT, n.clone()));
     names
 }
@@ -249,7 +225,7 @@ fn layout_path(name: &str) -> PathBuf {
 /// A layout whose mods are gone (Zen after the update) isn't offered;
 /// `layout.switch {name}` still reaches it.
 pub(crate) fn layout_names() -> Vec<String> {
-    let mut names = layout_names_with_sealed(&mods::app_dir(), crate::sealed::is_sealed());
+    let mut names = layout_names_from(&crate::workspace_source::WorkspaceSource::current());
     names.retain(|name| missing_mods(name).is_empty());
     names
 }
@@ -299,7 +275,8 @@ fn missing_mods(name: &str) -> Vec<String> {
             _ => {}
         }
     }
-    let Some(text) = layout_text_with_sealed(&mods::app_dir(), name, crate::sealed::is_sealed()) else { return vec![] };
+    let source = crate::workspace_source::WorkspaceSource::current();
+    let Some(text) = layout_text(&source, name) else { return vec![] };
     let Ok(layout) = serde_json::from_str::<Value>(&text) else { return vec![] };
     if layout["options"].as_object().is_some_and(|options| options.values().any(|option| {
         matches!(option["kind"].as_str(), Some("switch" | "choice")) && option.get("set").is_some()
@@ -324,7 +301,7 @@ fn missing_mods(name: &str) -> Vec<String> {
 }
 
 fn install_layouts() {
-    if crate::sealed::is_sealed() {
+    if crate::workspace_source::WorkspaceSource::is_build_sealed() {
         return;
     }
     if let Err(e) = mods::sync_layouts(&mods::app_dir(), LAYOUTS) {
@@ -1309,7 +1286,7 @@ impl AppWindow {
 
     fn load_initial_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(String, Vec<String>)> {
         let name = mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned)).filter(|n| {
-            layout_exists_with_sealed(&mods::app_dir(), n, crate::sealed::is_sealed())
+            layout_exists(&crate::workspace_source::WorkspaceSource::current(), n)
         });
         // A layout whose mods are gone starts on Herdr's instead of a wall of errors.
         let gone = name.as_deref().map(missing_mods).unwrap_or_default();
@@ -1339,12 +1316,20 @@ impl AppWindow {
         // A file that's there but broken or unreadable is shown as shipped for
         // now and never written to (nor its clicks) until it's fixed.
         self.layout_file_ok = true;
-        let mut chrome = match read_layout_with_sealed(&mods::app_dir(), name, crate::sealed::is_sealed()) {
-            Ok(_) if crate::sealed::is_sealed() => {
-                self.report_skipped_layout_options(&default_layout(name));
-                default_layout(name)
-            }
-            Ok(text) => match serde_json::from_str::<Node>(&text) {
+        let source = crate::workspace_source::WorkspaceSource::current();
+        let mut chrome = match source.read_text(&format!("layouts/{name}.json")) {
+            Ok(Some(text)) if source.is_sealed() => match serde_json::from_str::<Node>(&text) {
+                Ok(n) => {
+                    self.report_skipped_layout_options(&n);
+                    n
+                }
+                Err(e) => {
+                    self.report_layout(&e.to_string());
+                    self.layout_file_ok = false;
+                    default_layout(name)
+                }
+            },
+            Ok(Some(text)) => match serde_json::from_str::<Node>(&text) {
                 Ok(n) => {
                     self.written_layout = text;
                     from_file = true;
@@ -1357,6 +1342,10 @@ impl AppWindow {
                     default_layout(name)
                 }
             },
+            Ok(None) => {
+                self.layout_file_ok = true;
+                default_layout(name)
+            }
             Err(error) => {
                 self.layout_file_ok = error.kind() == std::io::ErrorKind::NotFound;
                 default_layout(name)
@@ -1407,7 +1396,7 @@ impl AppWindow {
     fn switch_layout(&mut self, name: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let names = layout_names();
         let next = match name {
-            Some(n) if mods::valid_name(n) && layout_exists_with_sealed(&mods::app_dir(), n, crate::sealed::is_sealed()) => n.to_owned(),
+            Some(n) if mods::valid_name(n) && layout_exists(&crate::workspace_source::WorkspaceSource::current(), n) => n.to_owned(),
             Some(n) => {
                 tracing::warn!("no layout {n:?} in layouts/");
                 return;
@@ -1445,7 +1434,7 @@ impl AppWindow {
     }
 
     fn check_layout_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::sealed::is_sealed() {
+        if crate::workspace_source::WorkspaceSource::is_build_sealed() {
             return;
         }
         let Ok(text) = std::fs::read_to_string(layout_path(&self.layout_name)) else { return };
@@ -1885,7 +1874,7 @@ impl AppWindow {
 
         // A write can fail or lose to an external edit. Remove any unsaved
         // additions and retry those IDs when the layout changes or reopens.
-        let persisted = layout_text_with_sealed(&mods::app_dir(), &self.layout_name, crate::sealed::is_sealed())
+        let persisted = layout_text(&crate::workspace_source::WorkspaceSource::current(), &self.layout_name)
             .and_then(|text| serde_json::from_str::<Node>(&text).ok())
             .map(|layout| layout.link_handlers)
             .unwrap_or_default();
@@ -2273,7 +2262,7 @@ impl AppWindow {
             copy.error = Some(format!("no mod folder ~/.config/herdr-app/mods/{}", copy.inst.name));
             return copy;
         };
-        if crate::sealed::is_sealed()
+        if crate::workspace_source::WorkspaceSource::is_build_sealed()
             && let Err(error) = mods::ensure_sealed_mod(&copy.inst.name)
         {
             copy.error = Some(format!("cannot restore sealed mod: {error}"));
@@ -2283,7 +2272,7 @@ impl AppWindow {
         self.mod_stamps.borrow_mut().entry(copy.inst.name.clone()).or_insert_with(|| crate::files::mod_stamp(&folder.dir));
         match runtime.try_load(&folder.dir, window, cx) {
             Ok(root) => {
-                if self.file_events.is_none() && !crate::sealed::is_sealed() {
+                if self.file_events.is_none() && !crate::workspace_source::WorkspaceSource::is_build_sealed() {
                     copy._watch = runtime.watch(&root, window, cx).map_err(|e| tracing::warn!("{}: no hot reload: {e:#}", copy.inst.name)).ok();
                 }
                 copy.root = Some(root);
@@ -4336,7 +4325,7 @@ impl AppWindow {
                 return;
             }
             "layout.clone" => {
-                if crate::sealed::is_sealed() {
+                if crate::workspace_source::WorkspaceSource::is_build_sealed() {
                     return self.fail("layout.clone is unavailable in sealed mode");
                 }
                 self.save();
@@ -4364,7 +4353,7 @@ impl AppWindow {
                 return;
             }
             "mod.clone" => {
-                if crate::sealed::is_sealed() {
+                if crate::workspace_source::WorkspaceSource::is_build_sealed() {
                     return self.fail("mod.clone is unavailable in sealed mode");
                 }
                 let name = Self::arg(a, "name").unwrap_or_default();
@@ -4393,7 +4382,7 @@ impl AppWindow {
                 self.apply_look(window, cx);
             }
             // A deliberate edit: the file becomes this tree, clicks start over.
-            "layout.set" if crate::sealed::is_sealed() => return self.fail("Only click/look fields can change shipped layouts in sealed mode"),
+            "layout.set" if crate::workspace_source::WorkspaceSource::is_build_sealed() => return self.fail("Only click/look fields can change shipped layouts in sealed mode"),
             "layout.set" => match serde_json::from_value::<Node>(a.get("layout").cloned().unwrap_or_default()) {
                 Ok(mut n) => {
                     fill_ids(&mut n, &mut self.model);
@@ -4448,7 +4437,7 @@ impl AppWindow {
                 let Some((_, text)) = LAYOUTS.iter().find(|(n, _)| *n == name) else {
                     return self.fail(format!("{name:?} isn't a layout Herdr ships"));
                 };
-                if crate::sealed::is_sealed() {
+                if crate::workspace_source::WorkspaceSource::is_build_sealed() {
                     let _ = std::fs::remove_file(state_path(&name));
                     if name == self.layout_name {
                         self.load_layout(&name);
@@ -4480,7 +4469,7 @@ impl AppWindow {
             "mod.open" => {
                 let name = Self::arg(a, "name").unwrap_or_default();
                 let Some(f) = self.view_mod(name) else { return self.fail(format!("no mod folder {name:?}")) };
-                if crate::sealed::is_sealed()
+                if crate::workspace_source::WorkspaceSource::is_build_sealed()
                     && let Err(error) = mods::ensure_sealed_mod(name)
                 {
                     return self.fail(format!("cannot restore sealed mod {name:?}: {error}"));
@@ -4848,7 +4837,7 @@ impl AppWindow {
         if !props.is_object() {
             props = json!({});
         }
-        if crate::sealed::is_sealed()
+        if crate::workspace_source::WorkspaceSource::is_build_sealed()
             && name == "frame-palette"
             && let Err(error) = mods::ensure_all_sealed_mods()
         {
@@ -11891,12 +11880,14 @@ export default class Probe extends View {
         std::fs::create_dir_all(root.join("layouts")).unwrap();
         std::fs::write(root.join("layouts/custom.json"), "custom").unwrap();
         let shipped = super::LAYOUTS[0].0;
-        assert!(super::layout_exists_with_sealed(&root, shipped, true));
-        assert_eq!(super::layout_text_with_sealed(&root, shipped, true).as_deref(), Some(super::LAYOUTS[0].1));
-        assert!(!super::layout_exists_with_sealed(&root, "custom", true));
-        assert!(super::layout_exists_with_sealed(&root, "custom", false));
-        assert!(super::layout_names_with_sealed(&root, false).contains(&"custom".to_owned()));
-        assert!(!super::layout_names_with_sealed(&root, true).contains(&"custom".to_owned()));
+        let sealed = crate::workspace_source::WorkspaceSource::sealed(root.clone());
+        let disk = crate::workspace_source::WorkspaceSource::disk(root.clone());
+        assert!(super::layout_exists(&sealed, shipped));
+        assert_eq!(super::layout_text(&sealed, shipped).as_deref(), Some(super::LAYOUTS[0].1));
+        assert!(!super::layout_exists(&sealed, "custom"));
+        assert!(super::layout_exists(&disk, "custom"));
+        assert!(super::layout_names_from(&disk).contains(&"custom".to_owned()));
+        assert!(!super::layout_names_from(&sealed).contains(&"custom".to_owned()));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -11912,12 +11903,12 @@ export default class Probe extends View {
         let path = layouts.join("custom.json");
         std::fs::write(&path, [0xff]).unwrap();
 
-        let error = super::read_layout_with_sealed(&root, "custom", false).unwrap_err();
+        let source = crate::workspace_source::WorkspaceSource::disk(root.clone());
+        let error = source.read_text("layouts/custom.json").unwrap_err();
         assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
 
         std::fs::remove_file(path).unwrap();
-        let error = super::read_layout_with_sealed(&root, "custom", false).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(source.read_text("layouts/custom.json").unwrap(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
