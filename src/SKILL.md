@@ -120,6 +120,11 @@ ready for `terminal.copy`. Without a target it follows keyboard focus. In vim an
 other alternate-screen apps, it selects only that screen. Cmd+A runs it on macOS;
 Linux and Windows have no default, so Ctrl+A stays with the shell.
 
+`terminal.clear {terminal?}` clears a terminal's scrollback and the active lines
+above the cursor, keeping the current line at the top of the viewport. Without a
+target it follows keyboard focus. On the alternate screen it does nothing. Cmd+K
+runs it on macOS; Linux and Windows have no default, so Ctrl+K stays with the shell.
+
 `terminal.select {terminal?, at?: {row, col} | "cursor", to?: {row, col}, mode?: "cell" | "word" | "line"}`
 replaces the selection, at the program cursor by default. Cells are zero-based and rows
 count from the oldest retained history through the active screen. With `to`, the view

@@ -62,6 +62,7 @@
   "terminal": {
     "cmd-f": "terminal.search",
     "cmd-a": "terminal.select_all",
+    "cmd-k": "terminal.clear",
     "cmd-c": "terminal.copy",
     "cmd-v": "terminal.paste",
     "ctrl-v": "terminal.paste_image",

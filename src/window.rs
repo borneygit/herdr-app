@@ -4193,6 +4193,17 @@ impl AppWindow {
                 }
                 return;
             }
+            "terminal.clear" => {
+                let view = match Self::owned(a, "terminal") {
+                    Some(address) => self.shown_terminal_view(&address, window, cx),
+                    None => self.focused_terminal(window, cx).map(|t| t.view.clone()).ok_or_else(|| "no focused terminal to clear".into()),
+                };
+                match view {
+                    Ok(view) => view.update(cx, |view, cx| view.clear(cx)),
+                    Err(error) => self.fail(error),
+                }
+                return;
+            }
             "terminal.select" | "terminal.adjust_selection" | "terminal.clear_selection" => {
                 let view = match Self::owned(a, "terminal") {
                     Some(address) => self.shown_terminal_view(&address, window, cx),
@@ -11583,6 +11594,62 @@ export default class Probe extends View {
             let (tx, rx) = std::sync::mpsc::channel();
             this.control(json!({ "do": "browser.list" }), tx, window, cx);
             assert_eq!(rx.recv().unwrap(), json!({ "browsers": [] }));
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_clear_command_targets_focused_and_named_terminal(cx: &mut gpui::TestAppContext) {
+        let layout = json!({ "id": "root", "type": "row", "children": [
+            { "id": "main", "type": "panes" }
+        ] });
+        let (view, cx) = open_window(cx, "clear-probe", "import { View, div } from 'gpui-kit'; export default class P extends View { render() { return div(); } }", layout);
+
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.update(cx, |this, cx| {
+                this.sync_folders(window, cx);
+                let mut tab = crate::model::Tab::new("tb1", "one", "p1", "t1");
+                tab.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+                this.model.add_space("sp1", "work", "/tmp", tab);
+                this.model.select_tab("tb1");
+                this.live.insert("t1".into(), json!({ "address": "t1", "state": "live" }));
+                this.live.insert("t2".into(), json!({ "address": "t2", "state": "live" }));
+                this.documents.entry(String::new()).or_default().available = true;
+                this.sync(window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        view.update_in(cx, |this, window, cx| {
+            for (pane, text) in [("p1", "a1\r\na2\r\n$ one"), ("p2", "b1\r\nb2\r\n$ two")] {
+                this.terms[pane].view.update(cx, |t, cx| t.ingest_test_output(text.as_bytes(), cx));
+            }
+            this.focused_pane = Some("p1".into());
+
+            let res = this.run_as("terminal.clear", Value::Null, true, window, cx);
+            assert!(res.get("error").is_none(), "{res}");
+            let row0 = |this: &super::AppWindow, pane: &str, cx: &mut Context<super::AppWindow>| {
+                this.terms[pane]
+                    .view
+                    .read(cx)
+                    .text_rows(0, 1)
+                    .rows[0]
+                    .cells
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            };
+            assert_eq!(row0(this, "p1", cx), "$ one");
+            assert_eq!(row0(this, "p2", cx), "b1");
+
+            let res = this.run_as("terminal.clear", json!({ "terminal": "t2" }), false, window, cx);
+            assert!(res.get("error").is_none(), "{res}");
+            assert_eq!(row0(this, "p2", cx), "$ two");
+
+            let err = this.run_as("terminal.clear", json!({ "terminal": "missing" }), false, window, cx);
+            assert!(err.get("error").is_some(), "{err}");
         });
     }
 }

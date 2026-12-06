@@ -1522,6 +1522,37 @@ impl Vt {
         unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SELECTION, std::ptr::null()) };
     }
 
+    /// Clear scrollback and the active lines above the cursor, moving the
+    /// current line to the top of the viewport. Returns `false` on the
+    /// alternate screen so full-screen programs stay intact.
+    pub fn clear(&mut self) -> bool {
+        if self.alt_screen() {
+            return false;
+        }
+        self.clear_selection();
+        self.scroll_to_bottom();
+        let mut cursor_y = 0u16;
+        // SAFETY: `self.term` is an initialized GhosttyTerminal and `cursor_y`
+        // matches `GHOSTTY_TERMINAL_DATA_CURSOR_Y`'s `uint16_t` out-parameter.
+        unsafe {
+            ghostty_terminal_get(
+                self.term,
+                GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+                &mut cursor_y as *mut _ as *mut c_void,
+            );
+        }
+        let seq = if cursor_y > 0 {
+            format!("\x1b[{cursor_y}S\x1b[3J\x1b[{cursor_y}A")
+        } else {
+            "\x1b[3J".to_owned()
+        };
+        self.placements_cache.get_mut().take();
+        // SAFETY: `self.term` is an initialized GhosttyTerminal and `seq` is valid UTF-8 bytes.
+        unsafe { ghostty_terminal_vt_write(self.term, seq.as_ptr(), seq.len()) };
+        self.feed_search();
+        true
+    }
+
     pub fn write(&mut self, bytes: &[u8]) {
         self.placements_cache.get_mut().take();
         self.win32.watch(bytes);
@@ -3368,5 +3399,59 @@ mod tests {
         vt.scroll_to_bottom();
         let bottom = visible(&mut vt);
         assert!(bottom.iter().any(|row| row.starts_with("0050")), "{bottom:?}");
+    }
+
+    #[test]
+    fn clear_removes_scrollback_and_lines_above_cursor() {
+        let mut vt = Vt::new(24, 5);
+        for line in 1..=12 {
+            vt.write(format!("line {line:02}\r\n").as_bytes());
+        }
+        vt.write(b"$ prompt");
+        vt.select_all();
+        assert!(vt.selection_text().is_some());
+        vt.start_search("line");
+        finish_search(&mut vt);
+        assert!(vt.search_progress().total > 0);
+        vt.scroll_to_top();
+        assert!(vt.scrollbar().total > u64::from(vt.rows));
+
+        assert!(vt.clear());
+        assert_eq!(vt.selection_text(), None);
+        let sb = vt.scrollbar();
+        assert_eq!(sb.total, u64::from(vt.rows));
+        assert_eq!(sb.offset, 0);
+        assert_eq!(vt.cursor_position(), CellPosition { row: 0, col: 8 });
+        let visible: Vec<String> = vt
+            .frame()
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|c| c.text.as_str()).collect::<String>().trim_end().to_owned())
+            .collect();
+        assert_eq!(visible[0], "$ prompt");
+        assert!(visible[1..].iter().all(String::is_empty), "{visible:?}");
+        finish_search(&mut vt);
+        assert_eq!(vt.search_progress().total, 0);
+
+        // Clearing again at row 0 with empty scrollback keeps the current prompt intact.
+        assert!(vt.clear());
+        assert_eq!(vt.cursor_position(), CellPosition { row: 0, col: 8 });
+        let after_second: String = vt.frame().rows[0].iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(after_second.trim_end(), "$ prompt");
+    }
+
+    #[test]
+    fn clear_leaves_alternate_screen_intact() {
+        let mut vt = Vt::new(24, 5);
+        vt.write(b"primary history\r\n\x1b[?1049h\x1b[Hrow one\r\nrow two");
+        assert!(vt.alt_screen());
+        vt.select_all();
+        assert_eq!(vt.selection_text().as_deref(), Some("row one\nrow two"));
+
+        assert!(!vt.clear());
+        assert_eq!(vt.selection_text().as_deref(), Some("row one\nrow two"));
+        assert_eq!(vt.cursor_position(), CellPosition { row: 1, col: 7 });
+        let first: String = vt.frame().rows[0].iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(first.trim_end(), "row one");
     }
 }

@@ -1103,6 +1103,22 @@ impl TerminalView {
         cx.notify();
     }
 
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        let cleared = {
+            let mut grid = self.grid.borrow_mut();
+            let cleared = grid.vt.clear();
+            if cleared {
+                grid.hover = None;
+            }
+            cleared
+        };
+        if cleared {
+            self.clear_link_query();
+            self.selection_changed(cx);
+            cx.notify();
+        }
+    }
+
     /// Opens the find bar inside this terminal view. Keeping the input entity
     /// here means its query and selection survive tab switches independently.
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4237,6 +4253,34 @@ mod tests {
                     prefer_character_input: false,
                 }, window, cx);
                 assert_eq!(terminal.grid.borrow().vt.selection_text(), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn clear_removes_history_and_selection_but_keeps_alternate_screen(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
+        cx.update(|_, app| {
+            terminal.update(app, |terminal, cx| {
+                terminal.grid.borrow_mut().vt.write(b"one\r\ntwo\r\nthree\r\n$ ");
+                terminal.select_all(cx);
+                assert!(terminal.selection().is_some());
+
+                terminal.clear(cx);
+                assert_eq!(terminal.selection(), None);
+                let mut grid = terminal.grid.borrow_mut();
+                assert_eq!(grid.vt.scrollbar().total, u64::from(grid.vt.rows));
+                let row0: String = grid.vt.frame().rows[0].iter().map(|c| c.text.as_str()).collect();
+                assert_eq!(row0.trim_end(), "$");
+
+                grid.vt.write(b"\x1b[?1049h\x1b[Halt line 1\r\nalt line 2");
+                drop(grid);
+                terminal.select_all(cx);
+                terminal.clear(cx);
+                assert!(terminal.selection().is_some(), "alternate screen must ignore terminal.clear");
             });
         });
     }
