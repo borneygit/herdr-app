@@ -16,10 +16,11 @@
 //! (the program gets the key: the binding is switched off where this section
 //! applies).
 
-use gpui::{App, KeyBinding, KeyBindingContextPredicate, NoAction};
-use std::rc::Rc;
+use gpui::{App, KeyBinding, KeyBindingContextPredicate, NoAction, OperatingSystem};
 use herdr_shell::action::ShellAction;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// The reserved shortcut that restores the default layout and keys.
 pub const ESCAPE_HATCH: &str = "ctrl-alt-shift-escape";
@@ -106,11 +107,24 @@ const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.20-cmd-k-keys.macos.json"),
 ];
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
 enum Binding {
     String(String),
     Object(serde_json::Map<String, serde_json::Value>),
+}
+
+impl Binding {
+    fn resolve(&mut self) {
+        match self {
+            Self::String(action) => *action = current(action),
+            Self::Object(value) => {
+                if let Some(Value::String(command)) = value.get_mut("command") {
+                    *command = current(command);
+                }
+            }
+        }
+    }
 }
 
 type Sections = BTreeMap<String, BTreeMap<String, Binding>>;
@@ -172,47 +186,116 @@ pub fn listing() -> Vec<(String, String, String)> {
 
 /// Display a binding using the native platform's modifier labels.
 pub fn shortcut_label(binding: &str) -> String {
-    let mac = cfg!(target_os = "macos");
-    let os = if mac {
-        gpui::OperatingSystem::Mac
+    let os = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
     } else if cfg!(target_os = "windows") {
-        gpui::OperatingSystem::Windows
+        OperatingSystem::Windows
     } else {
-        gpui::OperatingSystem::Linux
+        OperatingSystem::Linux
     };
-    let separator = if mac { "" } else { " " };
+    parse_chord(binding, Box::new(NoAction), None, os)
+        .map_or_else(|_| binding.to_owned(), |chord| chord.label)
+}
+
+struct ParsedChord {
+    binding: KeyBinding,
+    normalized: String,
+    label: String,
+}
+
+const EMPTY_CHORD: &str = "key shortcut cannot be empty";
+
+fn parse_chord(
+    keys: &str,
+    action: Box<dyn gpui::Action>,
+    predicate: Option<Rc<KeyBindingContextPredicate>>,
+    os: OperatingSystem,
+) -> Result<ParsedChord, String> {
+    let binding = KeyBinding::load_with_dummy_mapper(keys, action, predicate, false, None, os)
+        .map_err(|error| error.to_string())?;
+    let parsed = binding.keystrokes();
+    let normalized = parsed
+        .iter()
+        .map(|stroke| {
+            let stroke = stroke.inner();
+            let modifiers = stroke.modifiers;
+            [
+                modifiers.control.then_some("ctrl"),
+                modifiers.alt.then_some("alt"),
+                modifiers.shift.then_some("shift"),
+                modifiers.platform.then_some("platform"),
+                modifiers.function.then_some("fn"),
+                Some(stroke.key.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("-")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mac = os == OperatingSystem::Mac;
     let [ctrl, alt, shift, platform, function] = if mac {
         ["⌃", "⌥", "⇧", "⌘", "Fn"]
     } else {
         ["Ctrl", "Alt", "⇧", "Super", "Fn"]
     };
-    binding.split_whitespace().map(|stroke| {
-        let Ok(gpui::Keystroke { modifiers, key, .. }) = gpui::Keystroke::parse_with_os(stroke, os) else {
-            return stroke.to_owned();
-        };
-        let label: String = match key.as_str() {
-            "control" => ctrl.into(),
-            "alt" => alt.into(),
-            "shift" => shift.into(),
-            "platform" => platform.into(),
-            "function" => function.into(),
-            "escape" => "Esc".into(),
-            "pageup" => "Page Up".into(),
-            "pagedown" => "Page Down".into(),
-            _ => {
-                let mut chars = key.chars();
-                chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect()
-            }
-        };
-        [
-            modifiers.control.then_some(ctrl),
-            modifiers.alt.then_some(alt),
-            modifiers.shift.then_some(shift),
-            modifiers.platform.then_some(platform),
-            modifiers.function.then_some(function),
-            Some(label.as_str()),
-        ].into_iter().flatten().collect::<Vec<_>>().join(separator)
-    }).collect::<Vec<_>>().join(", ")
+    let separator = if mac { "" } else { " " };
+    let label = parsed
+        .iter()
+        .map(|stroke| {
+            let stroke = stroke.inner();
+            let modifiers = stroke.modifiers;
+            let key: String = match stroke.key.as_str() {
+                "control" => ctrl.into(),
+                "alt" => alt.into(),
+                "shift" => shift.into(),
+                "platform" => platform.into(),
+                "function" => function.into(),
+                "escape" => "Esc".into(),
+                "pageup" => "Page Up".into(),
+                "pagedown" => "Page Down".into(),
+                key => {
+                    let mut chars = key.chars();
+                    chars
+                        .next()
+                        .into_iter()
+                        .flat_map(char::to_uppercase)
+                        .chain(chars)
+                        .collect()
+                }
+            };
+            [
+                modifiers.control.then_some(ctrl),
+                modifiers.alt.then_some(alt),
+                modifiers.shift.then_some(shift),
+                modifiers.platform.then_some(platform),
+                modifiers.function.then_some(function),
+                Some(key.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(separator)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(ParsedChord {
+        binding,
+        normalized,
+        label,
+    })
+}
+
+pub fn normalize_key_chord(keys: &str, os: OperatingSystem) -> Value {
+    let error = match parse_chord(keys, Box::new(NoAction), None, os) {
+        Ok(chord) if !chord.binding.keystrokes().is_empty() => {
+            return json!({"ok": true, "normalized": chord.normalized, "label": chord.label, "error": null});
+        }
+        Ok(_) => EMPTY_CHORD.to_owned(),
+        Err(error) => error,
+    };
+    json!({"ok": false, "normalized": null, "label": null, "error": error})
 }
 
 pub fn path() -> std::path::PathBuf {
@@ -297,207 +380,191 @@ fn load_text(path: &std::path::Path, defaults: &str, originals: &[&str]) -> Resu
     Ok(text)
 }
 
-pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
-    let sections: Sections = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    let mut problems = Vec::new();
-    for (section, keys) in &sections {
-        let predicate = match tab(section) {
-            Ok(c) => Some(Rc::new(c)),
-            Err(e) => {
-                problems.push(e);
-                continue;
-            }
-        };
-        for (keys, action) in keys {
-            let string = match action {
-                Binding::String(action) => Some(current(action)),
-                Binding::Object(_) => None,
-            };
-            if let Some(action) = &string {
-                if gone_mod(action) {
-                    continue;
-                }
-                if !valid_action(action) {
-                    problems.push(format!("{section}.{keys}: unknown action {action:?}"));
-                    continue;
-                }
-                let base = action.split_once(':').map_or(action.as_str(), |(n, _)| n);
-                if crate::commands::find(base).is_some_and(|c| c.control_only) {
-                    problems.push(format!("{section}.{keys}: {base}: control-only command cannot be bound to a key"));
-                    continue;
-                }
-            } else if let Binding::Object(value) = action
-                && let Some(name) = value.get("command").and_then(serde_json::Value::as_str)
-            {
-                let resolved = current(name);
-                if crate::commands::find(&resolved).is_some_and(|c| c.control_only) {
-                    problems.push(format!("{section}.{keys}: {resolved}: control-only command cannot be bound to a key"));
-                    continue;
-                }
-            }
-            if keys == ESCAPE_HATCH {
-                problems.push(format!("{ESCAPE_HATCH} is reserved for resetting Herdr"));
-                continue;
-            }
-            let action: Box<dyn gpui::Action> = if let Binding::Object(value) = action {
-                Box::new(CommandBinding { value: value.clone() })
-            } else if string.as_deref() == Some("terminal") {
-                // Off where this section applies; globally, simply not bound.
-                if section == "global" {
-                    continue;
-                }
-                Box::new(NoAction)
-            } else {
-                let action = string.as_ref().expect("string binding");
-                #[cfg(target_os = "macos")]
-                let native = crate::macos::action(action);
-                #[cfg(not(target_os = "macos"))]
-                let native: Option<Box<dyn gpui::Action>> = None;
-                native.unwrap_or_else(|| Box::new(ShellAction::new(action.clone())))
-            };
-            let binding = KeyBinding::load_with_dummy_mapper(keys, action, predicate.clone(), false, None, cx.platform_info().os);
-            match binding {
-                Ok(b) => out.push(b),
-                Err(e) => problems.push(format!("{section}.{keys}: {e}")),
-            }
-        }
-    }
-    if problems.is_empty() { Ok(out) } else { Err(problems.join("; ")) }
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompiledEntry {
+    section: String,
+    keys: String,
+    normalized: Option<String>,
+    label: Option<String>,
+    resolved_action: Binding,
+    error: Option<String>,
 }
 
-/// Validates keys text for the settings editor without installing bindings.
-/// The result deliberately stays JSON-shaped because it is a private mod
-/// bridge, not part of the public mod API.
-pub fn validate_keys_text(text: &str, cx: &App) -> serde_json::Value {
-    use serde_json::json;
+#[derive(Default)]
+struct CompileResult {
+    bindings: Vec<KeyBinding>,
+    loadable_errors: Vec<String>,
+    entry_errors: Vec<String>,
+    entries: Vec<CompiledEntry>,
+}
 
-    let sections: Sections = match serde_json::from_str(text) {
-        Ok(sections) => sections,
-        Err(error) => return json!({"ok": false, "loadable": false, "error": error.to_string(), "entries": []}),
-    };
-    let os = cx.platform_info().os;
-    let mut entry_errors = Vec::new();
-    let mut reserved_error = false;
-    let mut entries = Vec::new();
-    for (section, keys) in &sections {
-        let predicate = match tab(section) {
-            Ok(predicate) => Some(Rc::new(predicate)),
+fn compile(sections: Sections, os: OperatingSystem) -> CompileResult {
+    let mut result = CompileResult::default();
+    for (section, keys) in sections {
+        let predicate = match tab(&section) {
+            Ok(predicate) => Rc::new(predicate),
             Err(error) => {
-                for raw_key in keys.keys() {
-                    entries.push(json!({"section": section, "keys": raw_key, "normalized": null, "error": error}));
-                }
+                result.loadable_errors.push(error.clone());
+                result
+                    .entries
+                    .extend(keys.into_iter().map(|(keys, mut action)| {
+                        action.resolve();
+                        CompiledEntry {
+                            section: section.clone(),
+                            keys,
+                            normalized: None,
+                            label: None,
+                            resolved_action: action,
+                            error: Some(error.clone()),
+                        }
+                    }));
                 continue;
             }
         };
-        for (raw_key, action) in keys {
-            let mut error = None;
-            let normalized = match KeyBinding::load_with_dummy_mapper(
-                raw_key,
-                Box::new(NoAction),
-                predicate.clone(),
-                false,
-                None,
-                os,
-            ) {
-                Ok(binding) => {
-                    if binding.keystrokes().is_empty() {
-                        error = Some("key shortcut cannot be empty".to_owned());
+        for (keys, mut resolved_action) in keys {
+            resolved_action.resolve();
+            let diagnostic = |message: &str| format!("{section}.{keys}: {message}");
+            let (action, mut error) = match compile_action(&section, &resolved_action) {
+                Ok(CompiledAction { action, error }) => {
+                    if let Some(error) = &error {
+                        result.entry_errors.push(diagnostic(error));
                     }
-                    Some(
-                        binding
-                            .keystrokes()
-                            .iter()
-                            .map(|stroke| {
-                                let inner = stroke.inner();
-                                let mut parts = Vec::new();
-                                if inner.modifiers.control {
-                                    parts.push("ctrl");
-                                }
-                                if inner.modifiers.alt {
-                                    parts.push("alt");
-                                }
-                                if inner.modifiers.shift {
-                                    parts.push("shift");
-                                }
-                                if inner.modifiers.platform {
-                                    parts.push("platform");
-                                }
-                                if inner.modifiers.function {
-                                    parts.push("fn");
-                                }
-                                parts.push(inner.key.as_str());
-                                parts.join("-")
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    )
+                    (action, error)
                 }
-                Err(parse_error) => {
-                    error = Some(parse_error.to_string());
-                    None
+                Err(message) => {
+                    result.loadable_errors.push(diagnostic(&message));
+                    (None, Some(message))
                 }
             };
-            if normalized.as_deref() == Some(ESCAPE_HATCH) {
-                error = Some(format!("{ESCAPE_HATCH} is reserved for resetting Herdr"));
-                reserved_error = true;
-            }
-            match action {
-                Binding::String(action) => {
-                    let action = current(action);
-                    if gone_mod(&action) {
-                        // A removed mod is intentionally ignored by the loader.
-                    } else if !valid_action(&action) {
-                        error = Some(format!("unknown action {action:?}"));
+            let install = action.is_some();
+            let (normalized, label) = match parse_chord(
+                &keys,
+                action.unwrap_or_else(|| Box::new(NoAction)),
+                Some(predicate.clone()),
+                os,
+            ) {
+                Ok(chord) => {
+                    if chord.normalized == ESCAPE_HATCH {
+                        let message = format!("{ESCAPE_HATCH} is reserved for resetting Herdr");
+                        result.loadable_errors.push(diagnostic(&message));
+                        error = Some(message);
                     } else {
-                        let base = action
-                            .split_once(':')
-                            .map_or(action.as_str(), |(name, _)| name);
-                        if crate::commands::find(base).is_some_and(|command| command.control_only) {
-                            error = Some(format!(
-                                "{base}: control-only command cannot be bound to a key"
-                            ));
+                        if chord.binding.keystrokes().is_empty() {
+                            result.entry_errors.push(diagnostic(EMPTY_CHORD));
+                            error = Some(EMPTY_CHORD.to_owned());
+                        }
+                        if install {
+                            result.bindings.push(chord.binding);
                         }
                     }
+                    (Some(chord.normalized), Some(chord.label))
                 }
-                Binding::Object(value) => {
-                    let binding = CommandBinding {
-                        value: value.clone(),
-                    };
-                    if let Err(message) = binding.command() {
-                        error = Some(message);
-                    }
+                Err(message) => {
+                    result.loadable_errors.push(diagnostic(&message));
+                    error = Some(message);
+                    (None, None)
                 }
-            }
-            if let Some(message) = &error {
-                entry_errors.push(format!("{section}.{raw_key}: {message}"));
-            }
-            entries.push(json!({
-                "section": section,
-                "keys": raw_key,
-                "normalized": normalized,
-                "error": error,
-            }));
+            };
+            result.entries.push(CompiledEntry {
+                section: section.clone(),
+                keys,
+                normalized,
+                label,
+                resolved_action,
+                error,
+            });
         }
     }
-    let mut loadable_errors = parse(text, cx).err().into_iter().collect::<Vec<_>>();
-    if reserved_error && !loadable_errors.iter().any(|error| error.contains("reserved")) {
-        loadable_errors.push(format!("{ESCAPE_HATCH} is reserved for resetting Herdr"));
-    }
-    let loadable = loadable_errors.is_empty();
-    let mut errors = Vec::new();
-    for error in loadable_errors.into_iter().chain(entry_errors) {
-        for fragment in error.split("; ").filter(|fragment| !fragment.is_empty()) {
-            if !errors.iter().any(|existing| existing == fragment) {
-                errors.push(fragment.to_owned());
+    result
+}
+
+#[derive(Default)]
+struct CompiledAction {
+    action: Option<Box<dyn gpui::Action>>,
+    error: Option<String>,
+}
+
+fn compile_action(section: &str, action: &Binding) -> Result<CompiledAction, String> {
+    match action {
+        Binding::String(action) => {
+            if gone_mod(action) || (section == "global" && action == "terminal") {
+                return Ok(CompiledAction::default());
             }
+            if !valid_action(action) {
+                return Err(format!("unknown action {action:?}"));
+            }
+            let name = action
+                .split_once(':')
+                .map_or(action.as_str(), |(name, _)| name);
+            check_bindable_command(name)?;
+            #[cfg(target_os = "macos")]
+            let native = crate::macos::action(action);
+            #[cfg(not(target_os = "macos"))]
+            let native: Option<Box<dyn gpui::Action>> = None;
+            let action = native.unwrap_or_else(|| {
+                if action == "terminal" {
+                    Box::new(NoAction)
+                } else {
+                    Box::new(ShellAction::new(action.clone()))
+                }
+            });
+            Ok(CompiledAction {
+                action: Some(action),
+                error: None,
+            })
+        }
+        Binding::Object(value) => {
+            if let Some(name) = value.get("command").and_then(Value::as_str) {
+                check_bindable_command(name)?;
+            }
+            let binding = CommandBinding {
+                value: value.clone(),
+            };
+            let error = binding.command().err();
+            Ok(CompiledAction {
+                action: Some(Box::new(binding)),
+                error,
+            })
         }
     }
+}
+
+fn check_bindable_command(name: &str) -> Result<(), String> {
+    if crate::commands::find(name).is_some_and(|command| command.control_only) {
+        return Err(format!(
+            "{name}: control-only command cannot be bound to a key"
+        ));
+    }
+    Ok(())
+}
+
+pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
+    let sections: Sections = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let result = compile(sections, cx.platform_info().os);
+    if result.loadable_errors.is_empty() {
+        Ok(result.bindings)
+    } else {
+        Err(result.loadable_errors.join("; "))
+    }
+}
+
+pub fn validate_keys_text(text: &str, cx: &App) -> Value {
+    let sections: Sections = match serde_json::from_str(text) {
+        Ok(sections) => sections,
+        Err(error) => {
+            return json!({"ok": false, "loadable": false, "error": error.to_string(), "entries": []});
+        }
+    };
+    let result = compile(sections, cx.platform_info().os);
+    let loadable = result.loadable_errors.is_empty();
+    let mut errors = result.loadable_errors;
+    errors.extend(result.entry_errors);
     json!({
-        "ok": loadable && errors.is_empty(),
+        "ok": errors.is_empty(),
         "loadable": loadable,
         "error": (!errors.is_empty()).then(|| errors.join("; ")),
-        "entries": entries,
+        "entries": result.entries,
     })
 }
 
@@ -554,6 +621,48 @@ mod tests {
     }
 
     #[test]
+    fn normalize_key_chord_uses_the_native_grammar_and_labels() {
+        use super::normalize_key_chord;
+        use gpui::OperatingSystem;
+        use serde_json::json;
+
+        assert_eq!(
+            normalize_key_chord("secondary-T f2 ctrl--", OperatingSystem::Linux),
+            json!({"ok": true, "normalized": "ctrl-shift-t f2 ctrl--", "label": "Ctrl ⇧ T, F2, Ctrl -", "error": null}),
+        );
+        assert_eq!(
+            normalize_key_chord("cmd-shift-P", OperatingSystem::Mac),
+            json!({"ok": true, "normalized": "shift-platform-p", "label": "⇧⌘P", "error": null}),
+        );
+        assert_eq!(
+            normalize_key_chord("win-pageup super-pagedown", OperatingSystem::Windows),
+            json!({"ok": true, "normalized": "platform-pageup platform-pagedown", "label": "Super Page Up, Super Page Down", "error": null}),
+        );
+        assert_eq!(
+            normalize_key_chord("fn-escape secondary-pageup pagedown", OperatingSystem::Mac),
+            json!({"ok": true, "normalized": "fn-escape platform-pageup pagedown", "label": "FnEsc, ⌘Page Up, Page Down", "error": null}),
+        );
+        assert_eq!(
+            normalize_key_chord("shift-alt-ctrl-escape", OperatingSystem::Linux),
+            json!({"ok": true, "normalized": super::ESCAPE_HATCH, "label": "Ctrl Alt ⇧ Esc", "error": null}),
+        );
+        assert_eq!(
+            normalize_key_chord("  \t", OperatingSystem::Linux),
+            json!({"ok": false, "normalized": null, "label": null, "error": "key shortcut cannot be empty"}),
+        );
+        let malformed = normalize_key_chord("hyper-a", OperatingSystem::Linux);
+        assert_eq!(malformed["ok"], json!(false));
+        assert_eq!(malformed["normalized"], json!(null));
+        assert_eq!(malformed["label"], json!(null));
+        assert!(
+            malformed["error"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid keystroke")
+        );
+    }
+
+    #[test]
     fn only_byte_identical_shipped_keys_are_upgraded() {
         let dir = std::env::temp_dir().join(format!("herdr-keys-migration-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -601,7 +710,9 @@ mod tests {
                 unshifted_key: Some(base.into()),
                 ..Keystroke::parse_with_os(&format!("cmd-{shifted}"), OperatingSystem::Mac).unwrap()
             };
-            assert!(bindings.iter().any(|binding| binding.match_keystrokes(&[event.clone()]) == Some(false)));
+            assert!(bindings.iter().any(|binding| {
+                binding.match_keystrokes(std::slice::from_ref(&event)) == Some(false)
+            }));
         }
         // Layout-derived aliases, not a US punctuation lookup table.
         for (base, shifted) in [("=", "+"), ("-", "_"), ("ö", "Ö"), ("č", "Č"), ("7", "/")] {
@@ -661,7 +772,9 @@ mod tests {
             .map(|(keys, action)| (keys.clone(), action.clone()))
             .collect::<serde_json::Map<_, _>>();
         let bindings = cx.read(|cx| super::parse(&serde_json::json!({ "global": help }).to_string(), cx)).unwrap();
-        assert!(bindings.iter().any(|binding| binding.match_keystrokes(&[event.clone()]) == Some(false)));
+        assert!(bindings.iter().any(|binding| {
+            binding.match_keystrokes(std::slice::from_ref(&event)) == Some(false)
+        }));
     }
 
     #[gpui::test]
@@ -754,20 +867,44 @@ mod tests {
     fn control_only_commands_cannot_be_bound_to_keys(cx: &mut gpui::TestAppContext) {
         use serde_json::json;
         for command in ["browser.list", "browser.eval", "browser.screenshot"] {
-            let error = cx
-                .read(|cx| super::parse(&json!({"global": {"f6": command}}).to_string(), cx))
-                .unwrap_err();
-            assert!(error.contains("control-only"), "{command}: {error}");
-            let object_error = cx
-                .read(|cx| super::parse(&json!({"global": {"f6": {"command": command}}}).to_string(), cx))
-                .unwrap_err();
-            assert!(object_error.contains("control-only"), "{command} object: {object_error}");
+            for action in [json!(command), json!({"command": command})] {
+                let text = json!({"global": {"f6": action}}).to_string();
+                let error = cx.read(|cx| super::parse(&text, cx)).unwrap_err();
+                assert!(error.contains("control-only"), "{action}: {error}");
+                let result = cx.read(|cx| super::validate_keys_text(&text, cx));
+                assert_eq!(result["loadable"], false, "{result}");
+                assert!(
+                    result["entries"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("control-only")
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn escape_hatch_cannot_be_rebound_with_reordered_modifiers(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        for keys in [super::ESCAPE_HATCH, "shift-alt-ctrl-escape"] {
+            let text = json!({"global": {keys: "app.help"}}).to_string();
+            let error = cx.read(|cx| super::parse(&text, cx)).unwrap_err();
+            assert!(error.contains("reserved"), "{error}");
+            let result = cx.read(|cx| super::validate_keys_text(&text, cx));
+            assert_eq!(result["loadable"], false, "{result}");
+            assert_eq!(result["entries"][0]["normalized"], super::ESCAPE_HATCH);
+            assert!(
+                result["entries"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reserved")
+            );
         }
     }
 
     #[gpui::test]
     fn validate_keys_text_reports_native_key_contract_errors(cx: &mut gpui::TestAppContext) {
-        use serde_json::json;
+        use serde_json::{Value, json};
 
         let valid = cx.read(|cx| {
             super::validate_keys_text(
@@ -792,9 +929,18 @@ mod tests {
         assert_eq!(secondary["error"], json!(null));
 
         for (text, needle) in [
-            (r#"{"global":{"":"app.help"}}"#, "key shortcut cannot be empty"),
-            (r#"{"global":{"   ":"app.help"}}"#, "key shortcut cannot be empty"),
-            (r#"{"global":{"\t\n":"app.help"}}"#, "key shortcut cannot be empty"),
+            (
+                r#"{"global":{"":"app.help"}}"#,
+                "key shortcut cannot be empty",
+            ),
+            (
+                r#"{"global":{"   ":"app.help"}}"#,
+                "key shortcut cannot be empty",
+            ),
+            (
+                r#"{"global":{"\t\n":"app.help"}}"#,
+                "key shortcut cannot be empty",
+            ),
             (r#"{"global":{"hyper-a":"app.help"}}"#, "Invalid keystroke"),
             (r#"{"unknown":{"ctrl-a":"app.help"}}"#, "unknown section"),
             (r#"{"global":{"ctrl-a":"not-a-command"}}"#, "unknown action"),
@@ -818,17 +964,25 @@ mod tests {
 
         let empty = cx.read(|cx| super::validate_keys_text(r#"{"global":{"":"app.help"}}"#, cx));
         assert_eq!(empty["loadable"], json!(true));
-        assert_eq!(empty["entries"][0]["error"], json!("key shortcut cannot be empty"));
+        assert_eq!(
+            empty["entries"][0]["error"],
+            json!("key shortcut cannot be empty")
+        );
 
         let duplicate = cx.read(|cx| {
             super::validate_keys_text(r#"{"global":{"ctrl-a":"bad-one","ctrl-b":"bad-two"}}"#, cx)
         });
         let duplicate_error = duplicate["error"].as_str().unwrap();
-        assert_eq!(duplicate_error.matches("unknown action").count(), 2, "{duplicate}");
+        assert_eq!(
+            duplicate_error.matches("unknown action").count(),
+            2,
+            "{duplicate}"
+        );
         assert_eq!(duplicate_error.matches("bad-one").count(), 1, "{duplicate}");
         assert_eq!(duplicate_error.matches("bad-two").count(), 1, "{duplicate}");
 
-        let chord = cx.read(|cx| super::validate_keys_text(r#"{"global":{"ctrl-k ctrl-s":"app.help"}}"#, cx));
+        let chord = cx
+            .read(|cx| super::validate_keys_text(r#"{"global":{"ctrl-k ctrl-s":"app.help"}}"#, cx));
         assert_eq!(chord["ok"], json!(true));
 
         let object_error = cx.read(|cx| {
@@ -844,6 +998,81 @@ mod tests {
         let malformed = cx.read(|cx| super::validate_keys_text("{", cx));
         assert_eq!(malformed["loadable"], json!(false));
         assert_eq!(malformed["ok"], json!(false));
+        assert_eq!(malformed["entries"], json!([]));
+
+        let malformed = cx.read(|cx| {
+            super::validate_keys_text(
+                r#"{"global":{"hyper-a":"app.help"},"unknown":{"ctrl-a":"mod.open:start"}}"#,
+                cx,
+            )
+        });
+        assert_eq!(malformed["loadable"], false);
+        assert_eq!(malformed["entries"][0]["normalized"], Value::Null);
+        assert_eq!(malformed["entries"][0]["label"], Value::Null);
+        assert_eq!(malformed["entries"][1]["section"], "unknown");
+        assert_eq!(malformed["entries"][1]["keys"], "ctrl-a");
+        assert_eq!(malformed["entries"][1]["normalized"], Value::Null);
+        assert_eq!(malformed["entries"][1]["label"], Value::Null);
+        assert_eq!(malformed["entries"][1]["resolvedAction"], "tab.new");
+        assert!(
+            malformed["entries"][1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown section")
+        );
+
+        let bad_field = cx.read(|cx| {
+            super::validate_keys_text(
+                r#"{"global":{"ctrl-a":{"command":"app.help","extra":true}}}"#,
+                cx,
+            )
+        });
+        assert_eq!(bad_field["loadable"], true);
+        assert_eq!(bad_field["ok"], false);
+        assert!(
+            bad_field["entries"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown key binding field")
+        );
+    }
+
+    #[gpui::test]
+    fn validate_keys_text_reports_resolved_actions_per_entry(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+
+        let result = cx.read(|cx| {
+            super::validate_keys_text(
+                r#"{"global":{"ctrl-a":"mod.open:start","ctrl-b":"project.select:2","ctrl-c":"context.new","ctrl-d":"frame-custom.command","ctrl-e":{"command":"context.new","args":{"name":"Editor"}},"ctrl-f":{"command":"mod.open:start"},"ctrl-g":{"command":"project.select","args":{"index":2}},"ctrl-h":{"command":"frame-custom.command"}}}"#,
+                cx,
+            )
+        });
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["loadable"], true);
+        let entries = result["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["resolvedAction"], json!("tab.new"));
+        assert_eq!(entries[1]["resolvedAction"], json!("space.select:2"));
+        assert_eq!(entries[2]["resolvedAction"], "tab.new");
+        assert_eq!(entries[3]["resolvedAction"], "frame-custom.command");
+        assert_eq!(
+            entries[4]["resolvedAction"],
+            json!({"command":"tab.new","args":{"name":"Editor"}})
+        );
+        assert_eq!(entries[5]["resolvedAction"], json!({"command":"tab.new"}));
+        assert_eq!(
+            entries[6]["resolvedAction"],
+            json!({"command":"space.select","args":{"index":2}})
+        );
+        assert_eq!(
+            entries[7]["resolvedAction"],
+            json!({"command":"frame-custom.command"})
+        );
+        assert!(
+            entries[7]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown key binding command")
+        );
     }
 
     #[gpui::test]

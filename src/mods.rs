@@ -1639,7 +1639,7 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
 
 fn settings_frame_declarations() -> String {
     format!(
-        "{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function defaultKeysText(): string;\nexport function validateKeysText(text: string): unknown;\nexport function captureKeystroke(): Promise<string | null>;\nexport function cancelKeystrokeCapture(): void;"
+        "{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function defaultKeysText(): string;\nexport function validateKeysText(text: string): unknown;\nexport function normalizeKeyChord(keys: string): unknown;\nexport function captureKeystroke(): Promise<string | null>;\nexport function cancelKeystrokeCapture(): void;"
     )
 }
 
@@ -1657,6 +1657,18 @@ pub(super) fn settings_frame_bridge(module: HostModule, require_app_scope: bool)
                 Some(result) => result,
                 None if require_app_scope => panic!("settings render fixture must execute the native key validator in app scope"),
                 None => json!({"ok": false, "loadable": false, "error": "Herdr app is not ready", "entries": []}),
+            };
+            Ok(to_host(&result))
+        })
+        .function("normalizeKeyChord", move |a| {
+            let keys = a.string(0)?.to_owned();
+            let result = herdr_shell::with_current_app(|cx| {
+                crate::keys::normalize_key_chord(&keys, cx.platform_info().os)
+            });
+            let result = match result {
+                Some(result) => result,
+                None if require_app_scope => panic!("settings render fixture must execute the native key normalizer in app scope"),
+                None => json!({"ok": false, "normalized": null, "label": null, "error": "Herdr app is not ready"}),
             };
             Ok(to_host(&result))
         })
@@ -2147,6 +2159,96 @@ fn picked_files(paths: Option<Vec<PathBuf>>) -> herdr_shell::HostResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_frame_bridge_keeps_key_helpers_private() {
+        use herdr_shell::HostArguments;
+        let instance = |name: &str| Instance {
+            name: name.into(),
+            props: Value::Null,
+            storage_props: None,
+        };
+        let settings = module(instance("frame-settings"), 1);
+        let regular = module(instance("editor"), 2);
+        for function in ["normalizeKeyChord", "validateKeysText"] {
+            assert!(settings.has(function), "settings must export {function}");
+            assert!(
+                !regular.has(function),
+                "regular mods must not export {function}"
+            );
+            assert!(!regular.declared().unwrap().contains(function));
+        }
+        assert!(
+            settings
+                .declared()
+                .unwrap()
+                .contains("normalizeKeyChord(keys: string)")
+        );
+
+        let normalized = settings
+            .call(
+                "normalizeKeyChord",
+                &HostArguments::new([HostValue::Str("ctrl-a".into())]),
+            )
+            .unwrap();
+        assert_eq!(
+            from_host(&normalized),
+            json!({"ok": false, "normalized": null, "label": null, "error": "Herdr app is not ready"})
+        );
+        let validated = settings
+            .call(
+                "validateKeysText",
+                &HostArguments::new([HostValue::Str("{}".into())]),
+            )
+            .unwrap();
+        assert_eq!(
+            from_host(&validated),
+            json!({"ok": false, "loadable": false, "error": "Herdr app is not ready", "entries": []})
+        );
+    }
+
+    #[gpui::test]
+    fn settings_frame_bridge_returns_native_key_diagnostics(cx: &mut gpui::TestAppContext) {
+        use herdr_shell::{ShellRuntime, plugin::DescriptionSession, policy::Policy};
+
+        cx.update(herdr_shell::init);
+        let root = crate::test_tmp().join(format!("herdr-keys-bridge-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.js"), r#"
+import { View, div } from 'gpui-kit';
+import { normalizeKeyChord, validateKeysText } from 'herdr';
+export default class Panel extends View {
+  render() {
+    const chord = normalizeKeyChord('secondary-A');
+    const result = validateKeysText('{"global":{"secondary-A":"mod.open:start"}}');
+    const entry = result.entries[0];
+    const ok = chord.ok && chord.error === null
+      && ['ctrl-shift-a', 'shift-platform-a'].includes(chord.normalized);
+    const matches = result.ok && result.loadable && entry.normalized === chord.normalized
+      && Boolean(chord.label) && entry.label === chord.label
+      && entry.resolvedAction === 'tab.new' && entry.error === null;
+    return div().child(ok && matches ? 'native-key-diagnostics-ok' : JSON.stringify({chord, result}));
+  }
+}
+"#).unwrap();
+        let settings = settings_frame_bridge(HostModule::new("herdr"), true);
+        let policy = Policy::new().with_host_module(settings).unwrap();
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let window = cx.add_window(|_, _| gpui::EmptyView);
+        let tree = window
+            .update(cx, |_, window, cx| {
+                let mut session =
+                    DescriptionSession::load(runtime, &root, policy, window, cx).unwrap();
+                session.describe(window, cx).unwrap()
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(tree.contains("native-key-diagnostics-ok"), "{tree}");
+    }
 
     #[test]
     fn bundle_macos_dir_accepts_only_app_contents_macos_executables() {
