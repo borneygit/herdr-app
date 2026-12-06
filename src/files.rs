@@ -121,19 +121,29 @@ fn test_notifications(tx: async_channel::Sender<Changed>, executor: gpui::Backgr
 /// The files that change what the app shows. The app's own state files
 /// (view.json, shared.json, data/) change all the time and aren't.
 fn watched(rel: &Path) -> bool {
-    watched_with_sealed(rel, crate::sealed::is_sealed())
+    watched_with_locked(
+        rel,
+        crate::workspace_source::WorkspaceSource::is_current_path_locked(rel),
+    )
 }
 
-fn watched_with_sealed(rel: &Path, sealed: bool) -> bool {
+fn watched_with_locked(rel: &Path, locked: bool) -> bool {
+    if locked {
+        return false;
+    }
     let mut parts = rel.components();
     let first = parts.next().and_then(|c| c.as_os_str().to_str()).unwrap_or_default();
     match first {
-        "mods" | "layouts" | "themes" if sealed => false,
         "mods" => mod_file_counts(parts),
         "layouts" | "themes" => true,
         "settings.json" | "keys.json" | "programs.json" => parts.next().is_none(),
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn watched_with_source(rel: &Path, source: &crate::workspace_source::WorkspaceSource) -> bool {
+    watched_with_locked(rel, source.is_path_locked(rel))
 }
 
 /// A change inside `mods/` that should reload a mod. The runtime writes its
@@ -683,13 +693,15 @@ mod tests {
 
     #[test]
     fn sealed_watcher_ignores_locked_sources_but_keeps_user_state() {
+        let sealed = crate::workspace_source::WorkspaceSource::sealed(PathBuf::from("/tmp/herdr-sealed"));
+        let disk = crate::workspace_source::WorkspaceSource::disk(PathBuf::from("/tmp/herdr-disk"));
         for path in ["mods/evil/main.js", "layouts/main.json", "themes/custom.json"] {
-            assert!(!watched_with_sealed(Path::new(path), true), "{path}");
+            assert!(!watched_with_source(Path::new(path), &sealed), "{path}");
         }
         for path in ["settings.json", "keys.json", "programs.json"] {
-            assert!(watched_with_sealed(Path::new(path), true), "{path}");
+            assert!(watched_with_source(Path::new(path), &sealed), "{path}");
         }
-        assert!(watched_with_sealed(Path::new("mods/evil/main.js"), false));
+        assert!(watched_with_source(Path::new("mods/evil/main.js"), &disk));
     }
 
     #[test]

@@ -32,7 +32,7 @@ mod programs;
 mod remote_shell;
 mod settings;
 mod sealed;
-mod sealed_assets;
+mod workspace_source;
 mod setup;
 mod sound;
 mod spawn;
@@ -203,16 +203,16 @@ fn main() {
     update::start();
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
+    let workspace = workspace_source::WorkspaceSource::current();
     if let Err(e) = mods::write_workspace() {
         eprintln!("herdr-app: cannot write {}: {e}", mods::app_dir().display());
-        if sealed::is_sealed() {
+        if workspace.is_sealed() {
             std::process::exit(1);
         }
     }
-
     gpui_platform::application()
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
-        .with_assets(sealed_assets::SealedAssets::new(mods::app_dir(), sealed::is_sealed()))
+        .with_assets(workspace)
         .run(move |cx| {
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
