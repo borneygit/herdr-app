@@ -34,6 +34,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+include!(concat!(env!("OUT_DIR"), "/default_layouts.rs"));
+
 const HEADER_HEIGHT: f32 = 30.0;
 const HANDLE: f32 = 6.0;
 
@@ -156,26 +158,15 @@ fn launch_failure(record: &Value, output: &str) -> Option<String> {
     Some(if tail.is_empty() { format!("Exit code {code}") } else { format!("Exit code {code}\n{tail}") })
 }
 
-/// The shipped layouts (defaults/layouts): `main` is Herdr's window (spaces
-/// sidebar, tab bar).
-const LAYOUTS: &[(&str, &str)] = &[
-    ("main", include_str!("../defaults/layouts/main.json")),
-    ("terminals", include_str!("../defaults/layouts/terminals.json")),
-    ("win98", include_str!("../defaults/layouts/win98.json")),
-];
-
-/// Pictures shipped layouts name as their `preview`, written beside them.
-const LAYOUT_PREVIEWS: &[(&str, &str)] = &[("win98.svg", include_str!("../defaults/layouts/win98.svg"))];
-
 pub fn shipped_layouts() -> Vec<&'static str> {
     LAYOUTS.iter().map(|(n, _)| *n).collect()
 }
 
 fn shipped_layout(name: &str) -> &'static str {
-    LAYOUTS.iter().find(|(n, _)| *n == name).unwrap_or(&LAYOUTS[0]).1
+    LAYOUTS.iter().find(|(n, _)| *n == name).or_else(|| LAYOUTS.iter().find(|(n, _)| *n == DEFAULT_LAYOUT)).unwrap().1
 }
 
-/// A layout as shipped (main for names Herdr doesn't ship).
+/// A layout as shipped (the configured default for names Herdr doesn't ship).
 fn default_layout(name: &str) -> Node {
     serde_json::from_str(shipped_layout(name)).expect("defaults/layouts are valid")
 }
@@ -193,7 +184,7 @@ fn layout_path(name: &str) -> PathBuf {
     file(&format!("layouts/{name}.json"))
 }
 
-/// Layout names on disk, in order: main first, then the rest alphabetically.
+/// Layout names on disk, in order: the configured default first, then the rest alphabetically.
 /// A layout whose mods are gone (Zen after the update) isn't offered;
 /// `layout.switch {name}` still reaches it.
 pub(crate) fn layout_names() -> Vec<String> {
@@ -204,7 +195,7 @@ pub(crate) fn layout_names() -> Vec<String> {
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned))
         .filter(|n| missing_mods(n).is_empty())
         .collect();
-    names.sort_by_key(|n| (n != "main", n.clone()));
+    names.sort_by_key(|n| (n != DEFAULT_LAYOUT, n.clone()));
     names
 }
 
@@ -654,8 +645,8 @@ impl AppWindow {
             load_recovery: None,
             failed_loads: HashSet::new(),
             mod_stamps: RefCell::new(HashMap::new()),
-            chrome: default_layout("main"),
-            layout_name: "main".into(),
+            chrome: default_layout(DEFAULT_LAYOUT),
+            layout_name: DEFAULT_LAYOUT.into(),
             agent: None,
             agent_focused: None,
             swapped: HashMap::new(),
@@ -690,7 +681,7 @@ impl AppWindow {
             hidden_fit: Default::default(),
             drag: None,
             written_layout: String::new(),
-            file_chrome: default_layout("main"),
+            file_chrome: default_layout(DEFAULT_LAYOUT),
             option_projection: None,
             option_projection_dirty: false,
             written_state: String::new(),
@@ -1261,7 +1252,7 @@ impl AppWindow {
         let name = mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned)).filter(|n| layout_path(n).exists());
         // A layout whose mods are gone starts on Herdr's instead of a wall of errors.
         let gone = name.as_deref().map(missing_mods).unwrap_or_default();
-        self.load_layout(if gone.is_empty() { name.as_deref().unwrap_or("main") } else { "main" });
+        self.load_layout(if gone.is_empty() { name.as_deref().unwrap_or(DEFAULT_LAYOUT) } else { DEFAULT_LAYOUT });
         // Prepare the look without mounting mods. The first sync uses these
         // options and the saved clicks on the selected layout.
         self.read_config(cx);
@@ -4912,7 +4903,7 @@ impl AppWindow {
         self.watched.keys = None;
         install_layouts();
         self.drop_layout_copies(window, cx);
-        self.load_layout("main");
+        self.load_layout(DEFAULT_LAYOUT);
         self.apply_look(window, cx);
         self.focused_pane = None;
         self.agent_focused = None;
@@ -7762,6 +7753,44 @@ mod tests {
     #[test]
     fn initial_options_preserve_saved_clicks() {
         in_own_process("saved_clicks_with_options");
+    }
+
+    #[test]
+    fn fresh_home_uses_configured_default_layout() {
+        in_own_process("fresh_default_layout");
+    }
+
+    #[gpui::test]
+    fn fresh_default_layout(cx: &mut gpui::TestAppContext) {
+        if !running_alone("fresh_default_layout") {
+            return;
+        }
+        let home = crate::mods::app_dir();
+        assert!(!home.exists());
+        crate::mods::write_workspace().unwrap();
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            super::AppWindow::with_file_events(
+                crate::hc::offline(),
+                requests,
+                Some(crate::files::FileEvents::for_test(home.clone())),
+                window,
+                cx,
+            )
+        });
+        assert_eq!(view.update(cx, |this, _| this.layout_name.clone()), super::DEFAULT_LAYOUT);
+        assert!(home.join("layouts").join(format!("{}.json", super::DEFAULT_LAYOUT)).is_file());
+        for (name, _) in super::LAYOUTS {
+            assert!(home.join("layouts").join(format!("{name}.json")).is_file());
+        }
+        for (name, _) in super::LAYOUT_PREVIEWS {
+            assert!(home.join("layouts").join(name).is_file());
+        }
+        for (name, _) in crate::settings::THEMES {
+            assert!(home.join("themes").join(format!("{name}.json")).is_file());
+        }
+        assert!(home.join("mods/agents/main.js").is_file());
     }
 
     #[gpui::test]
