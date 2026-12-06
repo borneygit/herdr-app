@@ -848,35 +848,51 @@ impl Node {
 
     /// Puts `new` beside `target` along `axis` (after it). Reuses the parent
     /// if it already runs along that axis, else wraps the target.
-    pub fn split(&mut self, target: &str, axis: Axis, new: Node, container_id: String) -> bool {
+    pub fn split(&mut self, target: &str, axis: Axis, mut new: Node, container_id: String) -> bool {
         if let Some(parent) = self.parent_of(target).map(|p| p.id.clone())
             && let Some(p) = self.find_mut(&parent)
             && p.axis() == Some(axis)
         {
             let c = p.children_mut().unwrap();
             let i = c.iter().position(|n| n.id == target).unwrap();
-            // The new pane takes half of the target's share.
-            let share = match c[i].size {
-                Some(Size::Weight { weight }) => weight,
-                None => 1.0,
-                Some(Size::Px { .. }) => 1.0,
-            };
-            if !matches!(c[i].size, Some(Size::Px { .. })) {
-                c[i].size = Some(Size::Weight { weight: share / 2.0 });
-            }
-            let mut new = new;
-            new.size = Some(Size::Weight { weight: share / 2.0 });
             c.insert(i + 1, new);
+            for child in c.iter_mut() {
+                if !matches!(child.size, Some(Size::Px { .. })) {
+                    child.size = None;
+                }
+            }
             return true;
         }
         let Some(t) = self.find_mut(target) else { return false };
         let old = std::mem::replace(t, Node::new(container_id, Kind::Row { children: vec![] }));
         let mut old = old;
         let slot_size = old.size.take();
+        if !matches!(new.size, Some(Size::Px { .. })) {
+            new.size = None;
+        }
         let mut wrapper = Node::container(t.id.clone(), axis, vec![old, new]);
         wrapper.size = slot_size;
         *t = wrapper;
         true
+    }
+
+    /// Resets weighted children across every nested row/column to equal shares,
+    /// leaving fixed `px` nodes untouched. Returns whether any node changed.
+    pub fn equalize(&mut self) -> bool {
+        let mut changed = false;
+        let is_split = matches!(self.kind, Kind::Row { .. } | Kind::Column { .. });
+        if let Some(children) = self.children_mut() {
+            for child in children.iter_mut() {
+                if is_split && matches!(child.size, Some(Size::Weight { .. })) {
+                    child.size = None;
+                    changed = true;
+                }
+                if child.equalize() {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Makes `child` the visible child of `stack`.
@@ -929,22 +945,6 @@ fn remove_inner(node: &mut Node, id: &str) -> Option<Node> {
     let c = node.children_mut()?;
     if let Some(i) = c.iter().position(|n| n.id == id) {
         let removed = c.remove(i);
-        // Its share goes back to the neighbor it was split from (the one
-        // before it, else the next), not spread over everyone.
-        if matches!(node.kind, Kind::Row { .. } | Kind::Column { .. }) {
-            let weight = |s: Option<Size>| match s {
-                Some(Size::Weight { weight }) => Some(weight),
-                None => Some(1.0),
-                Some(Size::Px { .. }) => None,
-            };
-            let c = node.children_mut().unwrap();
-            if let Some(gone) = weight(removed.size)
-                && let Some(n) = c.get_mut(i.saturating_sub(1))
-                && let Some(w) = weight(n.size)
-            {
-                n.size = Some(Size::Weight { weight: w + gone });
-            }
-        }
         if let Kind::Stack { children, active, .. } = &mut node.kind
             && active.as_deref() == Some(id)
         {
@@ -1223,24 +1223,90 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_split_gives_its_share_back_to_the_pane_it_came_from() {
-        let w = |n: &Node, id: &str| match n.find(id).and_then(|x| x.size) {
-            Some(Size::Weight { weight }) => weight,
-            _ => 1.0,
-        };
+    fn same_axis_splits_equalize_flexible_siblings_and_keep_fixed_px() {
+        let mut col = Node::container("tab", Axis::Column, vec![term("a")]);
+        for (target, next) in [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e")] {
+            assert!(col.split(target, Axis::Column, term(next), "unused".into()));
+        }
+        assert_eq!(
+            col.children().iter().map(|c| (c.id.as_str(), c.size)).collect::<Vec<_>>(),
+            vec![("a", None), ("b", None), ("c", None), ("d", None), ("e", None)],
+        );
+
         let mut a = term("a");
         a.size = Some(Size::Weight { weight: 0.7 });
         let mut b = term("b");
         b.size = Some(Size::Weight { weight: 0.3 });
-        let mut n = Node::container("tab", Axis::Row, vec![a, b]);
-        // b split the same way: c takes half of b's share; closing c gives it back.
-        n.split("b", Axis::Row, term("c"), "unused".into());
-        n.remove("c");
-        assert_eq!((w(&n, "a"), w(&n, "b")), (0.7, 0.3));
-        // Closing the first one hands its share to the next.
-        n.split("a", Axis::Row, term("d"), "unused".into());
-        n.remove("a");
-        assert_eq!((w(&n, "d"), w(&n, "b")), (0.7, 0.3));
+        let mut side = term("side");
+        side.size = Some(Size::Px { px: 200.0 });
+        let mut row = Node::container("tab", Axis::Row, vec![a, b, side]);
+        assert!(row.split("b", Axis::Row, term("c"), "unused".into()));
+        assert_eq!(row.find("a").unwrap().size, None);
+        assert_eq!(row.find("b").unwrap().size, None);
+        assert_eq!(row.find("c").unwrap().size, None);
+        assert_eq!(row.find("side").unwrap().size, Some(Size::Px { px: 200.0 }));
+
+        // Cross-axis wrap preserves the slot's size on the wrapper and keeps inner panes equal.
+        row.find_mut("c").unwrap().size = Some(Size::Weight { weight: 0.4 });
+        assert!(row.split("c", Axis::Column, term("d"), "c1".into()));
+        assert_eq!(row.find("c1").unwrap().size, Some(Size::Weight { weight: 0.4 }));
+        assert_eq!(row.find("c").unwrap().size, None);
+        assert_eq!(row.find("d").unwrap().size, None);
+    }
+
+    #[test]
+    fn closing_a_split_keeps_remaining_weights_proportional() {
+        let w = |n: &Node, id: &str| match n.find(id).and_then(|x| x.size) {
+            Some(Size::Weight { weight }) => weight,
+            _ => 1.0,
+        };
+        let mut equal = Node::container("tab", Axis::Column, vec![term("a"), term("b"), term("c")]);
+        equal.remove("c");
+        assert_eq!(equal.find("a").unwrap().size, None);
+        assert_eq!(equal.find("b").unwrap().size, None);
+
+        let mut a = term("a");
+        a.size = Some(Size::Weight { weight: 0.7 });
+        let mut b = term("b");
+        b.size = Some(Size::Weight { weight: 0.3 });
+        let mut c = term("c");
+        c.size = Some(Size::Weight { weight: 0.5 });
+        let mut manual = Node::container("tab", Axis::Row, vec![a, b, c]);
+        manual.remove("c");
+        assert_eq!((w(&manual, "a"), w(&manual, "b")), (0.7, 0.3));
+
+        let mut d = term("d");
+        d.size = Some(Size::Weight { weight: 0.5 });
+        let mut first_removed = Node::container("tab", Axis::Row, vec![
+            Node { size: Some(Size::Weight { weight: 0.7 }), ..term("a") },
+            Node { size: Some(Size::Weight { weight: 0.3 }), ..term("b") },
+            d,
+        ]);
+        first_removed.remove("a");
+        assert_eq!((w(&first_removed, "b"), w(&first_removed, "d")), (0.3, 0.5));
+    }
+
+    #[test]
+    fn equalize_resets_nested_split_weights_and_keeps_fixed_px() {
+        let mut left = term("left");
+        left.size = Some(Size::Weight { weight: 0.7 });
+        let mut top = term("top");
+        top.size = Some(Size::Weight { weight: 0.6 });
+        let mut bottom = term("bottom");
+        bottom.size = Some(Size::Weight { weight: 0.4 });
+        let mut fixed = term("fixed");
+        fixed.size = Some(Size::Px { px: 180.0 });
+        let mut right = Node::container("right", Axis::Column, vec![top, bottom, fixed]);
+        right.size = Some(Size::Weight { weight: 0.3 });
+        let mut root = Node::container("tab", Axis::Row, vec![left, right]);
+
+        assert!(root.equalize());
+        assert_eq!(root.find("left").unwrap().size, None);
+        assert_eq!(root.find("right").unwrap().size, None);
+        assert_eq!(root.find("top").unwrap().size, None);
+        assert_eq!(root.find("bottom").unwrap().size, None);
+        assert_eq!(root.find("fixed").unwrap().size, Some(Size::Px { px: 180.0 }));
+        assert!(!root.equalize());
     }
 
     #[test]
