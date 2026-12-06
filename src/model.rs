@@ -390,6 +390,27 @@ impl Model {
         true
     }
 
+    /// Resets weighted splits across every nested container in the target tab
+    /// (the tab holding `pane`, or the active tab when omitted).
+    pub fn equalize_tab(&mut self, pane: Option<&str>) -> Result<bool, String> {
+        let tab_id = match pane {
+            Some(id) => {
+                let Some(tab) = self.tab_of(id) else {
+                    return Err(format!("no pane {id:?}"));
+                };
+                if !tab.root.find(id).is_some_and(Node::is_pane) {
+                    return Err(format!("no pane {id:?}"));
+                }
+                tab.id.clone()
+            }
+            None => match self.active_tab() {
+                Some(tab) => tab.id.clone(),
+                None => return Ok(false),
+            },
+        };
+        Ok(self.tab_mut(&tab_id).is_some_and(|tab| tab.root.equalize()))
+    }
+
     pub fn swap_panes(&mut self, pane: &str, target: &str) -> Result<(), String> {
         let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.root.find(id)).is_some_and(Node::is_pane);
         if !is_pane(self, pane) {

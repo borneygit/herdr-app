@@ -95,6 +95,7 @@ const SHIPPED_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.4-keys.json"),
     include_str!("keys/shipped/v0.1.5-keys.json"),
     include_str!("keys/shipped/v0.1.12-keys.json"),
+    include_str!("keys/shipped/v0.1.20-keys.json"),
 ];
 #[cfg(any(target_os = "macos", test))]
 const SHIPPED_MACOS_KEYS: &[&str] = &[
@@ -102,6 +103,7 @@ const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.5-keys.macos.json"),
     include_str!("keys/shipped/v0.1.15-keys.macos.json"),
     include_str!("keys/shipped/v0.1.20-keys.macos.json"),
+    include_str!("keys/shipped/v0.1.20-cmd-k-keys.macos.json"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -629,6 +631,22 @@ mod tests {
             clear.predicate().as_deref(),
             Some(&gpui::KeyBindingContextPredicate::Identifier("Terminal".into()))
         );
+
+        let cmd_ctrl_eq = Keystroke::parse_with_os("cmd-ctrl-=", OperatingSystem::Mac).unwrap();
+        let equalize = bindings
+            .iter()
+            .find(|binding| binding.match_keystrokes(std::slice::from_ref(&cmd_ctrl_eq)) == Some(false))
+            .expect("macOS defaults must bind cmd-ctrl-=");
+        let eq_action = equalize
+            .action()
+            .as_any()
+            .downcast_ref::<herdr_shell::action::ShellAction>()
+            .expect("cmd-ctrl-= should dispatch ShellAction");
+        assert_eq!(eq_action.id(), "pane.equalize");
+        assert_eq!(
+            equalize.predicate().as_deref(),
+            Some(&gpui::KeyBindingContextPredicate::Identifier("Herdr".into()))
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -725,6 +743,10 @@ mod tests {
         let mac: serde_json::Value =
             serde_json::from_str(include_str!("../defaults/keys.macos.json")).unwrap();
         assert_eq!(mac["terminal"]["cmd-k"], "terminal.clear");
+        assert_eq!(mac["global"]["cmd-ctrl-="], "pane.equalize");
+        let other: serde_json::Value =
+            serde_json::from_str(include_str!("../defaults/keys.json")).unwrap();
+        assert_eq!(other["global"]["ctrl-alt-="], "pane.equalize");
     }
 
     #[gpui::test]

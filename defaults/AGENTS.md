@@ -868,7 +868,9 @@ The main ones:
   `pane.swap {pane?, direction | target}`, `pane.rename {pane?, name}` ("": unnamed
   again; `panes()[i].name`, kept with its tab), `pane.resize {direction, pane?, px?}` (moves
   the nearest border along that axis by px, default 40, as a drag would; a keyboard
-  resize mode is a mod that runs it on h/j/k/l), `pane.view {pane?, mode?, mod?, props?}`
+  resize mode is a mod that runs it on h/j/k/l), `pane.equalize {pane?}` (resets
+  all split containers in that pane's tab, or the active tab, to equal shares
+  while leaving fixed `px` nodes untouched), `pane.view {pane?, mode?, mod?, props?}`
   (shows a view mod, default `"idea-chat"`, in place of a terminal pane without closing its
   terminal, or returns to `"terminal"`; omit `mode` to toggle).
   `pane.zoom` also makes the pane its tab's focused one (the tab isn't

@@ -3663,7 +3663,7 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "pane.equalize" | "terminal.keep" | "terminal.park") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
@@ -3978,6 +3978,16 @@ impl AppWindow {
                 }
                 self.hidden_fit = Default::default();
                 self.save();
+            }
+            "pane.equalize" => {
+                match self.model.equalize_tab(Self::arg(a, "pane")) {
+                    Ok(true) => {
+                        self.hidden_fit = Default::default();
+                        self.save();
+                    }
+                    Ok(false) => {}
+                    Err(e) => return self.fail(e),
+                }
             }
             "pane.swap" => {
                 let by = match swap_by(a) {
@@ -6446,7 +6456,7 @@ fn swap_by(args: &Value) -> Result<SwapBy<'_>, String> {
 
 fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
-        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "pane.view" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
+        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "pane.equalize" | "pane.view" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
@@ -9380,6 +9390,80 @@ export default class TestSettings extends Settings {
     }
 
     #[test]
+    fn panes_equalize_across_a_tab() {
+        in_own_process("pane_equalize_resets_nested_splits");
+    }
+
+    #[gpui::test]
+    fn pane_equalize_resets_nested_splits(cx: &mut gpui::TestAppContext) {
+        use crate::layout::Size;
+        use serde_json::json;
+        if !running_alone("pane_equalize_resets_nested_splits") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root",
+            "type": "row",
+            "children": [
+                { "id": "sidebar", "type": "block", "size": { "px": 220.0 }, "content": { "mod": "unused" } },
+                { "id": "main", "type": "block", "size": { "weight": 0.8 }, "content": { "tab": "active" } }
+            ]
+        }));
+        cx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        let mut split = crate::model::Tab::new("tb1", "", "p1", "t1");
+        split.root.split("p1", super::Axis::Row, crate::model::pane("p2", "t2"), "row".into());
+        split.root.split("p2", super::Axis::Column, crate::model::pane("p3", "t3"), "col".into());
+        view.update_in(cx, |this, window, cx| {
+            this.model.add_space("sp1", "", "/tmp", split);
+            this.model.add_tab_unselected("sp1", crate::model::Tab::new("tb2", "", "q1", "u1"));
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.update_in(cx, |this, window, cx| {
+            // Skew both outer Row and inner Column via pane.resize.
+            assert!(this.run_as("pane.resize", json!({ "pane": "p1", "direction": "right", "px": 80 }), false, window, cx).get("error").is_none());
+            assert!(this.run_as("pane.resize", json!({ "pane": "p2", "direction": "down", "px": 80 }), false, window, cx).get("error").is_none());
+            let tab = this.model.tab("tb1").unwrap();
+            assert!(tab.root.find("p1").unwrap().size.is_some());
+            assert!(tab.root.find("p2").unwrap().size.is_some());
+
+            // Reject invalid pane and unavailable machine layout document.
+            assert!(this.run_as("pane.equalize", json!({ "pane": "nope" }), false, window, cx).get("error").is_some());
+            this.documents.get_mut("").unwrap().available = false;
+            assert!(this.run_as("pane.equalize", json!({}), false, window, cx).get("error").is_some());
+            assert!(this.model.tab("tb1").unwrap().root.find("p1").unwrap().size.is_some());
+            this.documents.get_mut("").unwrap().available = true;
+
+            // Equalize active tab: clears nested weights without touching chrome layout sizes.
+            let reply = this.run_as("pane.equalize", json!({}), false, window, cx);
+            assert!(reply.get("error").is_none(), "{reply}");
+            let tab = this.model.tab("tb1").unwrap();
+            assert_eq!(tab.root.find("p1").unwrap().size, None);
+            assert_eq!(tab.root.find("col").unwrap().size, None);
+            assert_eq!(tab.root.find("p2").unwrap().size, None);
+            assert_eq!(tab.root.find("p3").unwrap().size, None);
+            assert_eq!(this.chrome.find("sidebar").unwrap().size, Some(Size::Px { px: 220.0 }));
+            assert_eq!(this.chrome.find("main").unwrap().size, Some(Size::Weight { weight: 0.8 }));
+
+            // Skew again, zoom p1, and equalize: underlying tab.root still equalizes.
+            this.model.tab_mut("tb1").unwrap().root.find_mut("p1").unwrap().size = Some(Size::Weight { weight: 0.7 });
+            this.model.tab_mut("tb1").unwrap().root.find_mut("col").unwrap().size = Some(Size::Weight { weight: 0.3 });
+            this.model.toggle_zoom("p1");
+            assert!(this.run_as("pane.equalize", json!({}), false, window, cx).get("error").is_none());
+            assert_eq!(this.model.tab("tb1").unwrap().root.find("p1").unwrap().size, None);
+            assert_eq!(this.model.tab("tb1").unwrap().root.find("col").unwrap().size, None);
+
+            // Switch to single-pane tab tb2: no-op succeeds; explicit pane targeting inactive tb1 also works.
+            this.model.select_tab("tb2");
+            assert!(this.run_as("pane.equalize", json!({}), false, window, cx).get("error").is_none());
+            this.model.tab_mut("tb1").unwrap().root.find_mut("p2").unwrap().size = Some(Size::Weight { weight: 0.25 });
+            assert!(this.run_as("pane.equalize", json!({ "pane": "p2" }), false, window, cx).get("error").is_none());
+            assert_eq!(this.model.tab("tb1").unwrap().root.find("p2").unwrap().size, None);
+        });
+    }
+
+    #[test]
     fn panes_take_names() {
         in_own_process("pane_rename_names_and_clears");
     }
@@ -11041,11 +11125,11 @@ export default class Probe extends View { render() { return div().child("probe")
     #[test]
     fn composition_commands_never_default_to_a_source_pane() {
         use serde_json::json;
-        for name in ["pane.split", "pane.close", "pane.zoom", "pane.go", "pane.swap", "pane.view", "terminal.show"] {
+        for name in ["pane.split", "pane.close", "pane.zoom", "pane.go", "pane.swap", "pane.equalize", "pane.view", "terminal.show"] {
             assert!(super::needs_model_pane(name, &json!({})), "{name}");
             assert!(super::needs_model_pane(name, &json!({"pane": null})), "{name}");
         }
-        for name in ["pane.split", "pane.close", "pane.zoom", "pane.swap", "pane.view", "terminal.show"] {
+        for name in ["pane.split", "pane.close", "pane.zoom", "pane.swap", "pane.equalize", "pane.view", "terminal.show"] {
             assert!(!super::needs_model_pane(name, &json!({"pane": "explicit-pane"})), "{name}");
         }
         assert!(super::needs_model_pane("pane.go", &json!({"pane": "explicit-pane"})));
@@ -11191,7 +11275,7 @@ export default class Probe extends View { render() { return div().child("probe")
     #[test]
     fn child_adoption_splits_right_of_parent_and_stacks_siblings_vertically() {
         use std::collections::HashMap;
-        use crate::{layout::{Axis, Size}, mirror::Document, model::{Model, Tab}};
+        use crate::{layout::Axis, mirror::Document, model::{Model, Tab}};
 
         let parents = HashMap::from([
             ("w1", "pi"),
@@ -11230,15 +11314,15 @@ export default class Probe extends View { render() { return div().child("probe")
         assert_eq!(root.axis(), Some(Axis::Row));
         assert_eq!(root.children().len(), 2);
         assert_eq!(root.children()[0].terminal(), Some("pi"));
-        assert_eq!(root.children()[0].size, Some(Size::Weight { weight: 0.5 }));
+        assert_eq!(root.children()[0].size, None);
         let right = &root.children()[1];
         assert_eq!(right.axis(), Some(Axis::Column));
-        assert_eq!(right.size, Some(Size::Weight { weight: 0.5 }));
+        assert_eq!(right.size, None);
         let stacked: Vec<_> = right.children().iter().map(|n| n.terminal()).collect();
         assert_eq!(stacked, [Some("w1"), Some("w2"), Some("w3")]);
         assert_eq!(right.children()[0].size, None);
-        assert_eq!(right.children()[1].size, Some(Size::Weight { weight: 0.5 }));
-        assert_eq!(right.children()[2].size, Some(Size::Weight { weight: 0.5 }));
+        assert_eq!(right.children()[1].size, None);
+        assert_eq!(right.children()[2].size, None);
 
         // 3. Closing w1 collapses a 2-worker column and a new sibling stacks under the survivor;
         //    closing all workers resets so the next worker splits right of pi again.
