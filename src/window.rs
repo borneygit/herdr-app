@@ -102,6 +102,28 @@ fn with_theme(was: Option<crate::layout::ThemeChoice>, name: String) -> crate::l
     if light { Pair { light: name, dark: d } } else { Pair { light: l, dark: name } }
 }
 
+fn is_interactive_shell_name(raw: &str) -> bool {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let trimmed = base.strip_prefix('-').unwrap_or(base);
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "mksh" | "tcsh" | "csh" | "nu" | "elvish" | "xonsh" | "ash"
+    )
+}
+
+fn can_shell_ctrl_l_clear(record: Option<&Value>) -> bool {
+    let Some(rec) = record else {
+        return true;
+    };
+    if let Some(fg) = rec.get("foreground").and_then(|f| f.get("name")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return is_interactive_shell_name(fg);
+    }
+    if let Some(agent) = rec.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return is_interactive_shell_name(agent);
+    }
+    true
+}
+
 fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).ok()?.modified().ok()
 }
@@ -4247,12 +4269,15 @@ impl AppWindow {
                 return;
             }
             "terminal.clear" => {
-                let view = match Self::owned(a, "terminal") {
-                    Some(address) => self.shown_terminal_view(&address, window, cx),
-                    None => self.focused_terminal(window, cx).map(|t| t.view.clone()).ok_or_else(|| "no focused terminal to clear".into()),
+                let target = match Self::owned(a, "terminal") {
+                    Some(address) => self.shown_terminal_view(&address, window, cx).map(|view| (address, view)),
+                    None => self.focused_terminal(window, cx).map(|t| (t.address.clone(), t.view.clone())).ok_or_else(|| "no focused terminal to clear".into()),
                 };
-                match view {
-                    Ok(view) => view.update(cx, |view, cx| view.clear(cx)),
+                match target {
+                    Ok((address, view)) => {
+                        let allow_ctrl_l = can_shell_ctrl_l_clear(self.live.get(&address));
+                        view.update(cx, |view, cx| view.clear(allow_ctrl_l, cx));
+                    }
                     Err(error) => self.fail(error),
                 }
                 return;
@@ -11847,6 +11872,16 @@ export default class Probe extends View {
             let err = this.run_as("terminal.clear", json!({ "terminal": "missing" }), false, window, cx);
             assert!(err.get("error").is_some(), "{err}");
         });
+    }
+
+    #[test]
+    fn shell_ctrl_l_clear_guard_distinguishes_shells_from_foreground_programs() {
+        assert!(super::can_shell_ctrl_l_clear(None));
+        assert!(super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh"}))));
+        assert!(super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh", "foreground": {"name": "-zsh"}}))));
+        assert!(!super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh", "foreground": {"name": "freehands"}}))));
+        assert!(!super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh", "foreground": {"name": "pi"}}))));
+        assert!(!super::can_shell_ctrl_l_clear(Some(&json!({"agent": "freehands"}))));
     }
 
     #[test]

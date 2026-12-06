@@ -909,7 +909,8 @@ The main ones:
   find bar state stays with that terminal), `terminal.select_all {terminal?}` (selects the whole
   screen and scrollback for copying; only the alternate screen in vim and similar apps;
   Cmd+A on macOS, no default on Linux/Windows), `terminal.clear {terminal?}` (clears
-  scrollback and active lines above the cursor, keeping the current line at the top;
+  scrollback and sends Ctrl+L to an idle interactive shell so core and viewer clear
+  together, or clears scrollback only when a foreground program/TUI is active;
   does nothing on the alternate screen; Cmd+K on macOS, no default on Linux/Windows), `terminal.copy`, `terminal.paste` (copied
   files, such as Finder's or a clipboard manager's image, as if dropped; an image
   alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an

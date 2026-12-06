@@ -189,6 +189,9 @@ struct Grid {
     painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
     /// Font size, cell size, cell font, bold weight, loaded fonts, `font_ligatures`, and `terminal_rtl` used to draw.
     painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
+    /// One-shot window after sending `Ctrl+L` for `terminal.clear` to purge any
+    /// scrollback lines pushed by Ghostty's `CSI 2 J` prompt scroll-clear heuristic.
+    clear_scrollback_until: Option<Instant>,
 }
 
 pub struct TerminalView {
@@ -442,6 +445,7 @@ impl TerminalView {
                 track: None,
                 painted: Vec::new(),
                 painted_with: (0, Size::default(), font(""), 0, 0, false, false),
+                clear_scrollback_until: None,
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -501,6 +505,7 @@ impl TerminalView {
             g.told_display = None;
             g.core = core.clone();
             g.channel = None;
+            g.clear_scrollback_until = None;
             if g.attach_ready {
                 None
             } else {
@@ -687,6 +692,14 @@ impl TerminalView {
                     Stream::Data(bytes) => {
                         g.vt.allow_clipboard_write(crate::settings::get().clipboard_write);
                         g.vt.write(&bytes);
+                        if let Some(until) = g.clear_scrollback_until {
+                            if Instant::now() > until {
+                                g.clear_scrollback_until = None;
+                            } else if g.vt.scrollbar().total > u64::from(g.vt.rows) {
+                                g.vt.clear_scrollback();
+                                g.clear_scrollback_until = None;
+                            }
+                        }
                         let [clipboard, primary] = g.vt.take_clipboard();
                         if let Some(text) = clipboard {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -845,6 +858,7 @@ impl TerminalView {
         if let Some(ch) = g.channel
             && !bytes.is_empty()
         {
+            g.clear_scrollback_until = None;
             g.vt.scroll_to_bottom();
             g.core.input(ch, bytes);
         }
@@ -1103,14 +1117,39 @@ impl TerminalView {
         cx.notify();
     }
 
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
+    /// Clear scrollback and, when attached to an idle interactive shell, send
+    /// `Ctrl+L` through `herdr-core` so both the core VT (which answers `CSI 6 n`
+    /// cursor queries) and this viewer reset `cursor_y` together. When attached to
+    /// a primary-screen TUI or non-shell foreground process, only scrollback is
+    /// purged so viewer and core cursor rows never desync.
+    pub fn clear(&mut self, allow_ctrl_l: bool, cx: &mut Context<Self>) {
         let cleared = {
             let mut grid = self.grid.borrow_mut();
-            let cleared = grid.vt.clear();
-            if cleared {
-                grid.hover = None;
+            if grid.vt.alt_screen() {
+                false
+            } else if let Some(ch) = grid.channel {
+                let cleared = grid.vt.clear_scrollback();
+                if cleared {
+                    grid.hover = None;
+                    let can_sync = allow_ctrl_l
+                        && !grid.vt.mouse_tracking()
+                        && grid.vt.kitty_keyboard_flags() == 0;
+                    if can_sync {
+                        grid.clear_scrollback_until =
+                            Some(Instant::now() + Duration::from_millis(500));
+                        grid.core.input(ch, b"\x0c");
+                    } else {
+                        grid.clear_scrollback_until = None;
+                    }
+                }
+                cleared
+            } else {
+                let cleared = grid.vt.clear();
+                if cleared {
+                    grid.hover = None;
+                }
+                cleared
             }
-            cleared
         };
         if cleared {
             self.clear_link_query();
@@ -4269,7 +4308,7 @@ mod tests {
                 terminal.select_all(cx);
                 assert!(terminal.selection().is_some());
 
-                terminal.clear(cx);
+                terminal.clear(true, cx);
                 assert_eq!(terminal.selection(), None);
                 let mut grid = terminal.grid.borrow_mut();
                 assert_eq!(grid.vt.scrollbar().total, u64::from(grid.vt.rows));
@@ -4279,8 +4318,69 @@ mod tests {
                 grid.vt.write(b"\x1b[?1049h\x1b[Halt line 1\r\nalt line 2");
                 drop(grid);
                 terminal.select_all(cx);
-                terminal.clear(cx);
+                terminal.clear(true, cx);
                 assert!(terminal.selection().is_some(), "alternate screen must ignore terminal.clear");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn attached_clear_syncs_idle_shell_via_ctrl_l_and_avoids_cursor_desync(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let (core, frames) = crate::hc::offline_recording();
+        let terminal = cx.new(|cx| super::TerminalView::attach(core, "t1".into(), (24, 5), cx));
+        let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
+        cx.update(|_, app| {
+            terminal.update(app, |terminal, cx| {
+                {
+                    let mut g = terminal.grid.borrow_mut();
+                    g.channel = Some(7);
+                    for i in 1..=10 {
+                        g.vt.write(format!("line {i:02}\r\n").as_bytes());
+                    }
+                    g.vt.write(b"$ ");
+                }
+                let before_row = terminal.grid.borrow_mut().vt.frame().cursor_cell.unwrap().1;
+                assert_eq!(before_row, 4);
+
+                let take_data_frames = || -> Vec<Vec<u8>> {
+                    frames
+                        .try_iter()
+                        .filter(|f| f.len() >= 9 && f[4] == crate::hc::DATA)
+                        .map(|f| f[9..].to_vec())
+                        .collect()
+                };
+
+                // 1. Non-shell foreground process (allow_ctrl_l = false): clears scrollback
+                // only, sends no Ctrl+L, and preserves cursor row in sync with herdr-core.
+                terminal.clear(false, cx);
+                assert!(take_data_frames().is_empty(), "must not send Ctrl+L to non-shell foreground");
+                {
+                    let mut g = terminal.grid.borrow_mut();
+                    assert_eq!(g.vt.scrollbar().total, u64::from(g.vt.rows));
+                    assert_eq!(g.vt.frame().cursor_cell.unwrap().1, before_row);
+                }
+
+                // 2. Primary-screen TUI with kitty keyboard flags: sends no Ctrl+L and preserves cursor row.
+                terminal.ingest_test_output(b"\x1b[>1u", cx);
+                assert_ne!(terminal.grid.borrow().vt.kitty_keyboard_flags(), 0);
+                terminal.clear(true, cx);
+                assert!(take_data_frames().is_empty(), "must not send Ctrl+L when kitty keyboard is active");
+                terminal.ingest_test_output(b"\x1b[<u", cx);
+
+                // 3. Idle shell: clears scrollback, sends Ctrl+L (0x0c) through herdr-core,
+                // and keeps cursor row synced until shell's CSI H CSI 2 J arrives.
+                terminal.clear(true, cx);
+                assert_eq!(take_data_frames(), vec![b"\x0c".to_vec()]);
+                assert_eq!(terminal.grid.borrow_mut().vt.frame().cursor_cell.unwrap().1, before_row);
+
+                // Shell responds with CSI H CSI 2 J + prompt; even if Ghostty pushed lines into
+                // scrollback during CSI 2 J, the follow-up purge keeps scrollback empty.
+                terminal.ingest_test_output(b"\x1b[H\x1b[2J$ ", cx);
+                let mut g = terminal.grid.borrow_mut();
+                assert_eq!(g.vt.scrollbar().total, u64::from(g.vt.rows));
+                assert_eq!(g.vt.frame().cursor_cell.unwrap().1, 0);
             });
         });
     }

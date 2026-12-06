@@ -1522,6 +1522,23 @@ impl Vt {
         unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SELECTION, std::ptr::null()) };
     }
 
+    /// Clear scrollback (`CSI 3 J`) and selection without moving the cursor or
+    /// mutating active screen rows, keeping viewer cursor coordinates aligned
+    /// with `herdr-core`. Returns `false` on the alternate screen.
+    pub fn clear_scrollback(&mut self) -> bool {
+        if self.alt_screen() {
+            return false;
+        }
+        self.clear_selection();
+        self.scroll_to_bottom();
+        let seq = b"\x1b[3J";
+        self.placements_cache.get_mut().take();
+        // SAFETY: `self.term` is an initialized GhosttyTerminal and `seq` is valid UTF-8 bytes.
+        unsafe { ghostty_terminal_vt_write(self.term, seq.as_ptr(), seq.len()) };
+        self.feed_search();
+        true
+    }
+
     /// Clear scrollback and the active lines above the cursor, moving the
     /// current line to the top of the viewport. Returns `false` on the
     /// alternate screen so full-screen programs stay intact.
@@ -3449,9 +3466,28 @@ mod tests {
         assert_eq!(vt.selection_text().as_deref(), Some("row one\nrow two"));
 
         assert!(!vt.clear());
+        assert!(!vt.clear_scrollback());
         assert_eq!(vt.selection_text().as_deref(), Some("row one\nrow two"));
         assert_eq!(vt.cursor_position(), CellPosition { row: 1, col: 7 });
         let first: String = vt.frame().rows[0].iter().map(|c| c.text.as_str()).collect();
         assert_eq!(first.trim_end(), "row one");
+    }
+
+    #[test]
+    fn clear_scrollback_purges_history_without_shifting_cursor_row() {
+        let mut vt = Vt::new(24, 5);
+        for line in 1..=12 {
+            vt.write(format!("line {line:02}\r\n").as_bytes());
+        }
+        vt.write(b"$ prompt");
+        let before_viewport_cursor = vt.frame().cursor_cell.unwrap();
+        assert_eq!(before_viewport_cursor, (8, 4));
+        assert!(vt.scrollbar().total > u64::from(vt.rows));
+
+        assert!(vt.clear_scrollback());
+        assert_eq!(vt.scrollbar().total, u64::from(vt.rows));
+        assert_eq!(vt.scrollbar().offset, 0);
+        assert_eq!(vt.frame().cursor_cell.unwrap(), before_viewport_cursor);
+        assert_eq!(vt.cursor_position(), CellPosition { row: 4, col: 8 });
     }
 }
