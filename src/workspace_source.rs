@@ -24,6 +24,10 @@ impl Disk {
         }
     }
 
+    fn root(&self) -> &Path {
+        self.assets.root().as_path()
+    }
+
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         self.assets.load(path)
     }
@@ -63,10 +67,26 @@ impl WorkspaceSource {
 
     pub fn current() -> Self {
         let root = crate::mods::app_dir();
-        if crate::sealed::is_sealed() {
+        if Self::is_build_sealed() {
             Self::sealed(root)
         } else {
             Self::disk(root)
+        }
+    }
+
+    pub fn is_build_sealed() -> bool {
+        sealed_from(option_env!("HERDR_SEALED"))
+    }
+
+    pub fn root(&self) -> &Path {
+        self.disk_adapter().root()
+    }
+
+    pub fn active_mods_dir(&self) -> PathBuf {
+        if self.is_sealed() {
+            self.root().join(".sealed/mods")
+        } else {
+            self.root().join("mods")
         }
     }
 
@@ -79,7 +99,91 @@ impl WorkspaceSource {
     }
 
     pub fn is_current_path_locked(path: &Path) -> bool {
-        crate::sealed::is_sealed() && Self::is_locked_root(path)
+        Self::is_build_sealed() && Self::is_locked_root(path)
+    }
+
+    pub fn read_text(&self, path: &str) -> std::io::Result<Option<String>> {
+        match self {
+            Self::Sealed(sealed) => {
+                let normalized = Self::normalize(path).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                })?;
+                if Self::is_locked_root(Path::new(&normalized)) {
+                    return Self::embedded(&normalized)
+                        .map(|bytes| {
+                            std::str::from_utf8(bytes)
+                                .map(str::to_owned)
+                                .map_err(|error| {
+                                    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                                })
+                        })
+                        .transpose();
+                }
+                Self::read_disk_text(&sealed.disk.root().join(&normalized))
+            }
+            Self::Disk(disk) => Self::read_disk_text(&disk.root().join(path)),
+        }
+    }
+
+    pub fn list_names(&self, path: &str) -> std::io::Result<Vec<String>> {
+        match self {
+            Self::Sealed(sealed) => {
+                let normalized = Self::normalize(path).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                })?;
+                if normalized.is_empty() {
+                    let mut names: Vec<String> = Self::children("")
+                        .into_iter()
+                        .map(|name| name.to_string())
+                        .collect();
+                    names.extend(
+                        LOCKED_ROOTS
+                            .iter()
+                            .filter(|name| **name != ".sealed")
+                            .map(|name| (*name).to_owned()),
+                    );
+                    for name in Self::list_disk_names(sealed.disk.root())? {
+                        if !LOCKED_ROOTS.contains(&name.as_str()) {
+                            names.push(name);
+                        }
+                    }
+                    names.sort();
+                    names.dedup();
+                    return Ok(names);
+                }
+                if Self::is_locked_root(Path::new(&normalized)) {
+                    return Ok(Self::children(&normalized)
+                        .into_iter()
+                        .map(|name| name.to_string())
+                        .collect());
+                }
+                Self::list_disk_names(&sealed.disk.root().join(&normalized))
+            }
+            Self::Disk(disk) => Self::list_disk_names(&disk.root().join(path)),
+        }
+    }
+
+    fn read_disk_text(path: &Path) -> std::io::Result<Option<String>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn list_disk_names(path: &Path) -> std::io::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        Ok(names)
     }
 
     /// Workspace roots whose contents come from the IDEA Suite in Sealed Mode.
@@ -182,6 +286,10 @@ impl WorkspaceSource {
         }
         names.into_iter().map(SharedString::from).collect()
     }
+}
+
+pub(crate) fn sealed_from(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
 }
 
 impl AssetSource for WorkspaceSource {
@@ -341,7 +449,7 @@ mod tests {
     fn locked_root_policy_is_shared() {
         let sealed = WorkspaceSource::sealed(root());
         let disk = WorkspaceSource::disk(root());
-        for path in LOCKED_ROOTS.iter().map(|root| Path::new(root)) {
+        for path in LOCKED_ROOTS.iter().copied().map(Path::new) {
             assert!(WorkspaceSource::is_locked_root(path));
             assert!(sealed.is_path_locked(path));
             assert!(!disk.is_path_locked(path));
@@ -356,5 +464,50 @@ mod tests {
             assert!(!sealed.is_path_locked(Path::new(path)));
             assert!(!disk.is_path_locked(Path::new(path)));
         }
+    }
+
+    #[test]
+    fn only_one_enables_sealed_mode() {
+        assert!(sealed_from(Some("1")));
+        assert!(!sealed_from(Some("0")));
+        assert!(sealed_from(Some(" 1 ")));
+        assert!(!sealed_from(Some("")));
+        assert!(!sealed_from(None));
+    }
+
+    #[test]
+    fn disk_read_text_and_list_names_match_direct_fs_behavior() {
+        let missing_root = std::env::temp_dir().join(format!(
+            "herdr-workspace-source-missing-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&missing_root);
+        let missing = WorkspaceSource::disk(missing_root);
+        assert_eq!(missing.read_text("layouts/custom.json").unwrap(), None);
+        assert_eq!(missing.list_names("layouts").unwrap(), Vec::<String>::new());
+
+        let root = root();
+        std::fs::create_dir_all(root.join("layouts")).unwrap();
+        std::fs::write(root.join("layouts/bad.json"), [0xff]).unwrap();
+        std::fs::write(root.join("layouts/custom.json"), "{}").unwrap();
+        let disk = WorkspaceSource::disk(root.clone());
+        let error = disk.read_text("layouts/bad.json").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            disk.read_text("layouts/custom.json").unwrap().as_deref(),
+            Some("{}")
+        );
+        let names = disk.list_names("layouts").unwrap();
+        assert!(names.contains(&"custom.json".to_owned()));
+        assert!(names.contains(&"bad.json".to_owned()));
+
+        let sealed = WorkspaceSource::sealed(root.clone());
+        assert_eq!(sealed.read_text("layouts/custom.json").unwrap(), None);
+        assert_eq!(
+            sealed.read_text("../secret").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
