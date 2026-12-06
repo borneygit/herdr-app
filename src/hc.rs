@@ -699,6 +699,30 @@ pub fn with_test_rpc(mut rpc: impl FnMut(Value) -> Option<std::result::Result<Va
 }
 
 #[cfg(test)]
+pub(crate) fn offline_recording() -> (Arc<Core>, mpsc::Receiver<Vec<u8>>) {
+    let (writer, frames) = mpsc::channel();
+    let (lost_tx, lost) = async_channel::bounded(1);
+    std::mem::forget(lost_tx);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--help")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    (
+        Arc::new(Core {
+            hello: Value::Null,
+            writer,
+            routes: Arc::new(Mutex::new(Routes::default())),
+            next_id: AtomicU64::new(1),
+            child: Mutex::new(child),
+            lost,
+        }),
+        frames,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
