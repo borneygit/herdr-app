@@ -16,18 +16,12 @@ use std::time::{Duration, SystemTime};
 
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
 include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
+include!(concat!(env!("OUT_DIR"), "/default_icons.rs"));
 
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
 mod lifecycle_tests;
-
-/// The frame's own mods (welcome, ...): the app's, not the person's. Written
-/// from the binary on every start, so no edit or broken mod can break them.
-/// Loaded as `frame-<name>`.
-pub fn frame_dir() -> PathBuf {
-    app_dir().join("frame")
-}
 
 fn os_home() -> PathBuf {
     // HOME, or the profile folder on Windows.
@@ -72,12 +66,24 @@ pub fn mods_dir() -> PathBuf {
     app_dir().join("mods")
 }
 
+pub(crate) fn active_mods_dir_with_sealed(home: &Path, sealed: bool) -> PathBuf {
+    if sealed { home.join(".sealed").join("mods") } else { home.join("mods") }
+}
+
+pub fn active_mods_dir() -> PathBuf {
+    active_mods_dir_with_sealed(&app_dir(), crate::sealed::is_sealed())
+}
+
 const AGENTS_MD: &str = include_str!("../defaults/AGENTS.md");
 
 /// Writes the agent guide and API types, and installs or updates the default
 /// mods. Shipped mods are replaced whole; edits are first moved to a clone.
 pub fn write_workspace() -> std::io::Result<()> {
     let dir = app_dir();
+    write_workspace_with_sealed(&dir, crate::sealed::is_sealed())
+}
+
+fn write_workspace_with_sealed(dir: &Path, sealed: bool) -> std::io::Result<()> {
     for (legacy, destination, keys) in [
         (
             "spaces",
@@ -95,11 +101,11 @@ pub fn write_workspace() -> std::io::Result<()> {
             &[("pins", "agents.pendingPins"), ("changed", "agents.changed")][..],
         ),
     ] {
-        if let Err(error) = import_shipped_store(&dir, legacy, &destination, keys) {
+        if let Err(error) = import_shipped_store(dir, legacy, &destination, keys) {
             tracing::warn!("cannot import the old {legacy} store: {error}");
         }
     }
-    std::fs::create_dir_all(mods_dir())?;
+    std::fs::create_dir_all(dir.join("mods"))?;
     write_if_changed(&dir.join("AGENTS.md"), AGENTS_MD)?;
     // Agents read AGENTS.md now; the pointer file we used to write goes (only ours).
     if std::fs::read_to_string(dir.join("CLAUDE.md")).is_ok_and(|s| s == "@AGENTS.md\n") {
@@ -108,13 +114,156 @@ pub fn write_workspace() -> std::io::Result<()> {
     write_if_changed(&dir.join("herdr.d.ts"), DECLARATIONS)?;
     let types = herdr_shell::type_declarations(&herdr_shell::FrozenComponentRegistry::default());
     write_if_changed(&dir.join("gpui-kit.d.ts"), &types)?;
-    let _ = std::fs::remove_dir_all(frame_dir());
+    let frame = dir.join("frame");
+    if sealed {
+        remove_path_no_follow(&frame)?;
+    } else {
+        let _ = std::fs::remove_dir_all(&frame);
+    }
     for (path, bytes) in FRAME_MODS {
-        let file = frame_dir().join(path);
+        let file = frame.join(path);
         std::fs::create_dir_all(file.parent().unwrap())?;
         std::fs::write(&file, bytes)?;
     }
-    sync_defaults(&mods_dir(), &dir.join("installed.json"), DEFAULT_MODS)
+    if sealed {
+        let sealed = active_mods_dir_with_sealed(dir, true);
+        let sealed_parent = sealed.parent().expect("sealed mods path has a parent");
+        ensure_real_directory(sealed_parent)?;
+        remove_path_no_follow(&sealed)?;
+        std::fs::create_dir_all(&sealed)?;
+        for (path, bytes) in DEFAULT_MODS {
+            let file = sealed.join(path);
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, bytes)?;
+        }
+        Ok(())
+    } else {
+        sync_defaults(&dir.join("mods"), &dir.join("installed.json"), DEFAULT_MODS)
+    }
+}
+
+/// Restore one sealed mod immediately before executing it. This is deliberately
+/// idempotent so callers can use it at every runtime entry point.
+pub fn ensure_sealed_mod(name: &str) -> std::io::Result<()> {
+    ensure_sealed_mod_in(&active_mods_dir(), &app_dir().join("frame"), name)
+}
+
+/// Restore every embedded mod and remove unexpected mod directories before a
+/// sealed frame mod scans the active mods directory.
+pub fn ensure_all_sealed_mods() -> std::io::Result<()> {
+    let home = app_dir();
+    ensure_all_sealed_mods_in(&active_mods_dir_with_sealed(&home, true), &home.join("frame"))
+}
+
+fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_real_directory(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => {
+            remove_path_no_follow(path)?;
+            std::fs::create_dir_all(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(path),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_sealed_root(sealed_root: &Path) -> std::io::Result<()> {
+    if let Some(parent) = sealed_root.parent().filter(|path| path.file_name() == Some(std::ffi::OsStr::new(".sealed"))) {
+        ensure_real_directory(parent)?;
+    }
+    ensure_real_directory(sealed_root)
+}
+
+fn ensure_all_sealed_mods_in(
+    sealed_root: &Path,
+    frame_root: &Path,
+) -> std::io::Result<()> {
+    ensure_sealed_root(sealed_root)?;
+    let names: std::collections::BTreeSet<_> = DEFAULT_MODS
+        .iter()
+        .filter_map(|(path, _)| path.split('/').next())
+        .collect();
+    for name in &names {
+        ensure_sealed_mod_in(sealed_root, frame_root, name)?;
+    }
+    for entry in std::fs::read_dir(sealed_root)? {
+        let entry = entry?;
+        if !names.contains(entry.file_name().to_string_lossy().as_ref()) {
+            remove_path_no_follow(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_sealed_mod_in(sealed_root: &Path, frame_root: &Path, name: &str) -> std::io::Result<()> {
+    let (root, embedded_name, files) = if let Some(frame) = name.strip_prefix("frame-") {
+        (frame_root, frame, FRAME_MODS)
+    } else {
+        (sealed_root, name, DEFAULT_MODS)
+    };
+    if name.strip_prefix("frame-").is_none() {
+        ensure_sealed_root(root)?;
+    } else {
+        ensure_real_directory(root)?;
+    }
+    let expected: Vec<_> = files.iter().filter_map(|(path, bytes)| {
+        path.strip_prefix(&format!("{embedded_name}/")).map(|relative| (relative, *bytes))
+    }).collect();
+    if expected.is_empty() {
+        return Err(std::io::Error::other(format!("unknown embedded mod {name:?}")));
+    }
+    let dir = root.join(embedded_name);
+    let mut exact = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => meta.file_type().is_dir(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if exact {
+        let mut found = Vec::new();
+        exact = collect_files(&dir, &dir, &mut found)?;
+        if exact {
+            found.sort();
+            exact = found.len() == expected.len() && expected.iter().all(|(path, bytes)| std::fs::read(dir.join(path)).ok().as_deref() == Some(*bytes));
+        }
+    }
+    if exact {
+        return Ok(());
+    }
+    remove_path_no_follow(&dir)?;
+    for (path, bytes) in expected {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        std::fs::write(file, bytes)?;
+    }
+    Ok(())
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Ok(false);
+        }
+        if file_type.is_dir() {
+            if !collect_files(root, &path, out)? {
+                return Ok(false);
+            }
+        } else {
+            out.push(path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(true)
 }
 
 // Seed a shipped replacement before any view can open its store. A store the
@@ -331,7 +480,14 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 pub fn clone_mod(name: &str, to: &str) -> std::io::Result<()> {
-    clone_mod_at(&mods_dir(), name, to)
+    clone_mod_with_sealed(&app_dir(), name, to, crate::sealed::is_sealed())
+}
+
+fn clone_mod_with_sealed(home: &Path, name: &str, to: &str, sealed: bool) -> std::io::Result<()> {
+    if sealed {
+        return Err(std::io::Error::other("mod.clone is unavailable in sealed mode"));
+    }
+    clone_mod_at(&home.join("mods"), name, to)
 }
 
 fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
@@ -392,6 +548,10 @@ fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
 /// name), how many shipped ones were edited, how many are the person's own
 /// (never their names).
 pub fn kinds(names: &std::collections::BTreeSet<String>) -> (Vec<String>, usize, usize) {
+    if crate::sealed::is_sealed() {
+        let builtin = names.iter().filter(|name| DEFAULT_MODS.iter().any(|(path, _)| path.split('/').next() == Some(name.as_str()))).cloned().collect();
+        return (builtin, 0, 0);
+    }
     let text = std::fs::read_to_string(app_dir().join("installed.json")).unwrap_or_default();
     let installed: Installed = serde_json::from_str(&text).unwrap_or_default();
     let shipped = |n: &str| DEFAULT_MODS.iter().any(|(p, _)| p.split('/').next() == Some(n));
@@ -496,8 +656,21 @@ pub struct Found {
 }
 
 pub fn scan(previous: &BTreeMap<String, Found>) -> BTreeMap<String, Found> {
-    let mut found = scan_dir(&mods_dir(), "", previous);
-    found.extend(scan_dir(&frame_dir(), "frame-", previous));
+    scan_with_sealed(&app_dir(), crate::sealed::is_sealed(), previous)
+}
+
+fn scan_with_sealed(home: &Path, sealed: bool, previous: &BTreeMap<String, Found>) -> BTreeMap<String, Found> {
+    let root = active_mods_dir_with_sealed(home, sealed);
+    let mut found = scan_dir(&root, "", previous);
+    found.extend(scan_dir(&home.join("frame"), "frame-", previous));
+    if sealed {
+        let allowed: std::collections::BTreeSet<String> = DEFAULT_MODS
+            .iter()
+            .filter_map(|(path, _)| path.split('/').next().map(str::to_owned))
+            .chain(FRAME_MODS.iter().filter_map(|(path, _)| path.split('/').next().map(|name| format!("frame-{name}"))))
+            .collect();
+        found.retain(|name, _| allowed.contains(name));
+    }
     found
 }
 
@@ -1278,7 +1451,48 @@ fn known_agents(on: Option<String>, list: Vec<Value>) -> Result<Value, String> {
 
 /// A text file on this machine (or inside the active WSL distribution).
 fn read_local(path: &str) -> Result<Option<String>, String> {
-    crate::mod_files::read(&crate::wsl::host_path_if_active(Path::new(path))?)
+    read_local_with_sealed(path, &app_dir(), crate::sealed::is_sealed())
+}
+
+fn read_local_with_sealed(path: &str, home: &Path, sealed: bool) -> Result<Option<String>, String> {
+    let host_path = crate::wsl::host_path_if_active(Path::new(path))?;
+    if sealed {
+        let lexical = |path: &Path| {
+            let mut components = Vec::new();
+            for component in path.components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        components.pop();
+                    }
+                    std::path::Component::CurDir | std::path::Component::RootDir => {}
+                    std::path::Component::Normal(part) => components.push(part.to_string_lossy().into_owned()),
+                    std::path::Component::Prefix(prefix) => components.push(prefix.as_os_str().to_string_lossy().into_owned()),
+                }
+            }
+            components
+        };
+        let relative = if host_path.is_absolute() {
+            let home_roots = [home.to_path_buf(), std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())];
+            home_roots.iter().find_map(|root| {
+                let host = lexical(&host_path);
+                let root = lexical(root);
+                host.starts_with(&root).then(|| host[root.len()..].to_vec())
+            })
+        } else {
+            Some(lexical(&host_path))
+        };
+        let Some(components) = relative else {
+            return crate::mod_files::read(&host_path);
+        };
+        if components.len() == 2 && matches!(components[0].as_str(), "layouts" | "themes") && components[1].ends_with(".json") {
+            let name = components[1].trim_end_matches(".json");
+            if components[0] == "layouts" {
+                return Ok(crate::window::LAYOUTS.iter().find(|(n, _)| *n == name).map(|(_, text)| (*text).to_owned()));
+            }
+            return Ok(crate::settings::THEMES.iter().find(|(n, _)| *n == name).map(|(_, text)| (*text).to_owned()));
+        }
+    }
+    crate::mod_files::read(&host_path)
 }
 
 /// Only open regular files, and return at most one byte over the preview limit.
@@ -1883,9 +2097,16 @@ pub fn handle_link(
     let (_, policy) = mod_policy(&Instance {
         name: name.to_owned(), props: Value::Null, storage_props: None,
     });
-    let call = herdr_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx);
+    let sealed_error = crate::sealed::is_sealed().then(|| ensure_sealed_mod(name).err()).flatten();
+    let call = sealed_error.is_none().then(|| {
+        herdr_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx)
+    });
     let timeout = cx.background_executor().timer(Duration::from_secs(30));
     async move {
+        if let Some(error) = sealed_error {
+            return Err(anyhow::Error::new(error));
+        }
+        let Some(call) = call else { return Err(anyhow::anyhow!("sealed link handler was not prepared")) };
         let mut call = pin!(call);
         let mut timeout = pin!(timeout);
         poll_fn(|cx| {
@@ -2811,5 +3032,139 @@ mod tests {
         assert_eq!(read("d/notes.md"), "my notes", "a dropped default with an added file stays");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sealed_mods_are_restored_and_external_mods_are_ignored() {
+        let root = std::env::temp_dir().join(format!("herdr-sealed-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sealed = root.join(".sealed/mods");
+        let frame = root.join("frame");
+        std::fs::create_dir_all(sealed.join(DEFAULT_MODS[0].0.split('/').next().unwrap())).unwrap();
+        let name = DEFAULT_MODS[0].0.split('/').next().unwrap();
+        let target = sealed.join(name).join(DEFAULT_MODS[0].0.split_once('/').unwrap().1);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"tampered").unwrap();
+        std::fs::write(sealed.join(name).join("evil.js"), b"extra").unwrap();
+        ensure_sealed_mod_in(&sealed, &frame, name).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), DEFAULT_MODS.iter().find(|(path, _)| *path == DEFAULT_MODS[0].0).unwrap().1);
+        assert!(!sealed.join(name).join("evil.js").exists());
+        std::fs::create_dir_all(root.join("mods/evil")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/user.json"), "keep").unwrap();
+        write_workspace_with_sealed(&root, true).unwrap();
+        std::fs::write(&target, b"tampered").unwrap();
+        std::fs::create_dir_all(sealed.join("rogue")).unwrap();
+        std::fs::create_dir_all(frame.join("rogue")).unwrap();
+        ensure_all_sealed_mods_in(&sealed, &frame).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), DEFAULT_MODS[0].1);
+        assert!(!sealed.join("rogue").exists());
+        assert!(root.join("mods/evil").exists());
+        assert_eq!(std::fs::read_to_string(root.join("data/user.json")).unwrap(), "keep");
+        let found = scan_with_sealed(&root, true, &BTreeMap::new());
+        assert!(!found.contains_key("evil"));
+        assert!(!found.contains_key("rogue"));
+        assert!(!found.contains_key("frame-rogue"));
+        assert!(clone_mod_with_sealed(&root, "evil", "copy", true).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_mod_cleanup_never_follows_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_tmp().join(format!(
+            "herdr-sealed-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let external = root.join("external");
+        let external_evil = external.join("evil");
+        std::fs::create_dir_all(&external_evil).unwrap();
+        std::fs::write(external_evil.join("keep.txt"), "keep").unwrap();
+
+        let sealed = root.join(".sealed/mods");
+        std::fs::create_dir_all(&sealed).unwrap();
+        symlink(&external_evil, sealed.join("evil")).unwrap();
+        let shipped = DEFAULT_MODS[0].0.split('/').next().unwrap();
+        symlink(&external_evil, sealed.join(shipped)).unwrap();
+        ensure_all_sealed_mods_in(&sealed, &root.join("frame")).unwrap();
+
+        assert_eq!(std::fs::read_to_string(external_evil.join("keep.txt")).unwrap(), "keep");
+        assert!(!sealed.join("evil").exists());
+        let shipped_meta = std::fs::symlink_metadata(sealed.join(shipped)).unwrap();
+        assert!(shipped_meta.file_type().is_dir());
+        assert!(!shipped_meta.file_type().is_symlink());
+        let shipped_file = DEFAULT_MODS[0].0.split_once('/').unwrap().1;
+        assert_eq!(
+            std::fs::read(sealed.join(shipped).join(shipped_file)).unwrap(),
+            DEFAULT_MODS[0].1
+        );
+
+        let external_file = external.join("keep.js");
+        std::fs::write(&external_file, "external").unwrap();
+        symlink(&external_file, sealed.join(shipped).join("tampered.js")).unwrap();
+        ensure_sealed_mod_in(&sealed, &root.join("frame"), shipped).unwrap();
+        assert_eq!(std::fs::read_to_string(external_file).unwrap(), "external");
+        assert!(!sealed.join(shipped).join("tampered.js").exists());
+
+        let linked_target = external.join("linked-sealed-root");
+        std::fs::create_dir_all(&linked_target).unwrap();
+        std::fs::write(linked_target.join("keep.txt"), "keep root").unwrap();
+        let linked_root = root.join("linked-sealed-root");
+        symlink(&linked_target, &linked_root).unwrap();
+        ensure_all_sealed_mods_in(&linked_root, &root.join("frame-linked")).unwrap();
+        let linked_meta = std::fs::symlink_metadata(&linked_root).unwrap();
+        assert!(linked_meta.file_type().is_dir());
+        assert!(!linked_meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(linked_target.join("keep.txt")).unwrap(),
+            "keep root"
+        );
+        assert!(linked_root.join(shipped).join(shipped_file).is_file());
+
+        let parent_case = root.join("parent-case");
+        let linked_parent = external.join("linked-sealed-parent");
+        std::fs::create_dir_all(&linked_parent).unwrap();
+        std::fs::write(linked_parent.join("keep.txt"), "keep parent").unwrap();
+        std::fs::create_dir_all(&parent_case).unwrap();
+        symlink(&linked_parent, parent_case.join(".sealed")).unwrap();
+        let parent_sealed = parent_case.join(".sealed/mods");
+        ensure_all_sealed_mods_in(&parent_sealed, &parent_case.join("frame")).unwrap();
+        let parent_meta = std::fs::symlink_metadata(parent_case.join(".sealed")).unwrap();
+        assert!(parent_meta.file_type().is_dir());
+        assert!(!parent_meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(linked_parent.join("keep.txt")).unwrap(),
+            "keep parent"
+        );
+        assert!(parent_sealed.join(shipped).join(shipped_file).is_file());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sealed_read_local_uses_embedded_layouts_but_keeps_state_data() {
+        let root = std::env::temp_dir().join(format!("herdr-read-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("layouts")).unwrap();
+        std::fs::create_dir_all(root.join("themes")).unwrap();
+        std::fs::write(root.join("layouts/evil.json"), "evil").unwrap();
+        std::fs::write(root.join("themes/custom.json"), "custom").unwrap();
+        std::fs::write(root.join("settings.json"), "settings").unwrap();
+        let name = crate::window::LAYOUTS[0].0;
+        assert_eq!(read_local_with_sealed(&root.join(format!("./layouts/./{name}.json")).to_string_lossy(), &root, true).unwrap(), Some(crate::window::LAYOUTS[0].1.to_owned()));
+        let main = crate::window::LAYOUTS.iter().find(|(n, _)| *n == "main").unwrap().1;
+        assert_eq!(read_local_with_sealed(&root.join("layouts/./main.json").to_string_lossy(), &root, true).unwrap(), Some((*main).to_owned()));
+        assert_eq!(read_local_with_sealed(&root.join(format!("data/../layouts/{name}.json")).to_string_lossy(), &root, true).unwrap(), Some(crate::window::LAYOUTS[0].1.to_owned()));
+        assert_eq!(read_local_with_sealed(&root.join("data/../layouts/custom.json").to_string_lossy(), &root, true).unwrap(), None);
+        assert_eq!(read_local_with_sealed(&format!("./layouts/./{name}.json"), &root, true).unwrap(), Some(crate::window::LAYOUTS[0].1.to_owned()));
+        assert_eq!(read_local_with_sealed(&root.join("layouts/evil.json").to_string_lossy(), &root, true).unwrap(), None);
+        let theme = crate::settings::THEMES[0].0;
+        assert_eq!(read_local_with_sealed(&root.join(format!("themes/{theme}.json")).to_string_lossy(), &root, true).unwrap(), Some(crate::settings::THEMES[0].1.to_owned()));
+        assert_eq!(read_local_with_sealed(&root.join("themes/custom.json").to_string_lossy(), &root, true).unwrap(), None);
+        assert_eq!(read_local_with_sealed(&root.join("settings.json").to_string_lossy(), &root, true).unwrap(), Some("settings".into()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

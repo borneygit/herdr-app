@@ -31,6 +31,8 @@ mod process_cwd;
 mod programs;
 mod remote_shell;
 mod settings;
+mod sealed;
+mod sealed_assets;
 mod setup;
 mod sound;
 mod spawn;
@@ -203,11 +205,14 @@ fn main() {
     bench::start();
     if let Err(e) = mods::write_workspace() {
         eprintln!("herdr-app: cannot write {}: {e}", mods::app_dir().display());
+        if sealed::is_sealed() {
+            std::process::exit(1);
+        }
     }
 
     gpui_platform::application()
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
-        .with_assets(herdr_shell::AppAssets::new(mods::app_dir()).following_links())
+        .with_assets(sealed_assets::SealedAssets::new(mods::app_dir(), sealed::is_sealed()))
         .run(move |cx| {
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {

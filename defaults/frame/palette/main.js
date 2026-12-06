@@ -81,8 +81,8 @@ function titleOf(name) {
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 // The `palette` list of each mods/<name>/mod.json; unreadable ones are skipped.
-export async function modPalettes(root) {
-  const dir = `${root}/mods`;
+export async function modPalettes(root, modsDir) {
+  const dir = modsDir || `${root}/mods`;
   const found = [];
   let names;
   try {
@@ -290,7 +290,7 @@ export default class Palette extends View {
     this.handle = cx.focus_handle();
     this.mods = [];
     cx.spawn(async (cx) => {
-      const mods = await modPalettes(appHome());
+      const mods = await modPalettes(appHome(), props()?.modsDir);
       if (!mods.length) return;
       this.mods = mods;
       cx.notify();

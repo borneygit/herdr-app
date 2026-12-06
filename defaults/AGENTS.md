@@ -40,6 +40,11 @@ You can't: use HTML, CSS, a web view, Node APIs or `setTimeout`; draw
 outside your block except through overlays; change how a terminal itself
 draws text; read or change other mods' code at run time.
 
+In a sealed build (`HERDR_SEALED=1`), Herdr uses only layouts, themes and
+mods embedded in the application. Files under `mods/`, `layouts/` and
+`themes/` are ignored for loading and switching. Settings, layout state and
+mod data remain writable, and `layout.clone` / `mod.clone` are unavailable.
+
 ## What mods are written in
 
 Mods use **gpui-kit** (its gpui-shell): JavaScript that describes **GPUI**

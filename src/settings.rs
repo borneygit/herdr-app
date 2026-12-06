@@ -18,7 +18,7 @@ include!(concat!(env!("OUT_DIR"), "/default_themes.rs"));
 
 /// A terminal palette, as herdr-app shipped them.
 #[derive(Clone)]
-struct Palette {
+pub(crate) struct Palette {
     background: u32,
     foreground: u32,
     selection: u32,
@@ -158,6 +158,9 @@ const PREVIOUS_THEMES: &[(&str, &str)] = &[
 ];
 
 pub fn install_themes() {
+    if crate::sealed::is_sealed() {
+        return;
+    }
     let _ = std::fs::create_dir_all(crate::mods::app_dir().join("themes"));
     for (name, text) in THEMES {
         install_theme(&theme_path(name), name, text);
@@ -173,10 +176,19 @@ fn install_theme(path: &std::path::Path, name: &str, text: &str) {
 
 /// A theme by name: a preset, or `themes/<name>.json`.
 fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
+    palette_with_sealed(&crate::mods::app_dir(), name, crate::sealed::is_sealed())
+}
+
+pub(crate) fn palette_with_sealed(home: &std::path::Path, name: &str, sealed: bool) -> Result<(Palette, BTreeMap<String, String>), String> {
     if let Some(p) = preset(name) {
         return Ok((p.clone(), BTreeMap::new()));
     }
-    let path = theme_path(name);
+    if sealed {
+        let text = THEMES.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)
+            .ok_or_else(|| format!("theme {name:?} is not embedded"))?;
+        return parse_theme_file(name, text);
+    }
+    let path = home.join("themes").join(format!("{name}.json"));
     let text = std::fs::read_to_string(&path)
         .map_err(|_| format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", ")))?;
     parse_theme_file(name, &text)
@@ -247,14 +259,33 @@ fn shipped_theme_files() {
     assert_eq!(found, SHIPPED_THEMES.iter().map(|n| n.to_string()).collect());
 }
 
+#[test]
+fn theme_source_seam_keeps_embedded_themes_sealed() {
+    let root = std::env::temp_dir().join(format!("herdr-theme-source-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("themes")).unwrap();
+    let embedded = THEMES[0].0;
+    std::fs::write(root.join(format!("themes/{embedded}.json")), "tampered").unwrap();
+    std::fs::write(root.join("themes/custom.json"), THEMES[0].1).unwrap();
+    assert!(palette_with_sealed(&root, embedded, true).is_ok());
+    assert!(palette_with_sealed(&root, "custom", true).is_err());
+    assert!(palette_with_sealed(&root, "custom", false).is_ok());
+    let names = themes_with_sealed(&root, true).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    assert_eq!(&names[..PRESETS.len()], PRESETS.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>().as_slice());
+    assert!(names.contains(&embedded.to_owned()));
+    assert!(!names.contains(&"custom".to_owned()));
+    assert!(themes_with_sealed(&root, false).into_iter().any(|(name, _)| name == "custom"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Whether `name` is a theme that can be shown.
 pub fn theme_exists(name: &str) -> bool {
-    palette(name).is_ok()
+    palette_with_sealed(&crate::mods::app_dir(), name, crate::sealed::is_sealed()).is_ok()
 }
 
 /// Whether a theme is light (by its background), for picking its half of a pair.
 pub fn theme_is_light(name: &str) -> bool {
-    palette(name).map(|(p, _)| is_light(p.background)).unwrap_or(false)
+    palette_with_sealed(&crate::mods::app_dir(), name, crate::sealed::is_sealed()).map(|(p, _)| is_light(p.background)).unwrap_or(false)
 }
 
 fn is_light(c: u32) -> bool {
@@ -265,7 +296,19 @@ fn is_light(c: u32) -> bool {
 /// Every theme that can be shown, presets first, each with its colors
 /// (the settings screen draws them as swatches).
 pub fn themes() -> Vec<(String, Theme)> {
-    let mut files: Vec<String> = std::fs::read_dir(crate::mods::app_dir().join("themes"))
+    themes_with_sealed(crate::mods::app_dir().as_path(), crate::sealed::is_sealed())
+}
+
+pub(crate) fn themes_with_sealed(home: &std::path::Path, sealed: bool) -> Vec<(String, Theme)> {
+    if sealed {
+        let mut embedded: Vec<String> = THEMES.iter().map(|(n, _)| (*n).to_owned()).filter(|n| !PRESETS.contains(&n.as_str())).collect();
+        embedded.sort();
+        return PRESETS.iter().map(|n| n.to_string())
+            .chain(embedded)
+            .filter_map(|n| palette_with_sealed(home, &n, true).ok().map(|(p, o)| (n, resolve(&p, &o))))
+            .collect();
+    }
+    let mut files: Vec<String> = std::fs::read_dir(home.join("themes"))
         .into_iter()
         .flatten()
         .flatten()
@@ -277,7 +320,7 @@ pub fn themes() -> Vec<(String, Theme)> {
         .iter()
         .map(|n| n.to_string())
         .chain(files)
-        .filter_map(|n| palette(&n).ok().map(|(p, o)| (n, resolve(&p, &o))))
+        .filter_map(|n| palette_with_sealed(home, &n, false).ok().map(|(p, o)| (n, resolve(&p, &o))))
         .collect()
 }
 
@@ -1011,7 +1054,7 @@ pub fn load_home_fonts(cx: &mut gpui::App) -> bool {
     static LOADED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let home = crate::mods::app_dir();
     let mut dirs = vec![home.join("fonts")];
-    dirs.extend(std::fs::read_dir(home.join("mods")).into_iter().flatten().flatten().map(|e| e.path().join("fonts")));
+    dirs.extend(std::fs::read_dir(crate::mods::active_mods_dir()).into_iter().flatten().flatten().map(|e| e.path().join("fonts")));
     let mut new = Vec::new();
     let mut loaded = LOADED.lock().unwrap();
     for dir in dirs {

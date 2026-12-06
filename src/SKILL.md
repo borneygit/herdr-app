@@ -233,6 +233,9 @@ those files or the generated guide. The app rewrites them on start.
 - Shipped mods belong to Herdr: duplicate with `mod.clone` before editing.
   Shipped layouts likewise use `layout.clone` for a personal copy.
   Discover required arguments with `herdr-app commands`.
+- In a sealed build (`HERDR_SEALED=1`), layouts, themes and mods come from
+  the application and `layout.clone` / `mod.clone` are unavailable. User
+  settings, layout state and mod data remain writable.
 - `InputState`, `TextareaState` and `EditorState` use `focus()` to take the
   keyboard and `blur()` to hand it back to Herdr. `release()` frees the state.
 - Save to reload. A broken save keeps the old version running and reports
