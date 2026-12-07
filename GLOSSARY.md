@@ -1,0 +1,21 @@
+# herdr-app
+
+The native GPUI desktop client for Herdr (`custom/main` thin fork over upstream `herdrdev/herdr-app`). Cross-project terms such as **Sealed Mode** and **IDEA Suite** are defined in `../GLOSSARY.md`.
+
+## Language
+
+**Workspace Source**:
+The single origin from which `herdr-app` resolves layouts, themes, mods, icons, and file-watch eligibility — either the compile-time embedded **IDEA Suite** in **Sealed Mode** or the user's configuration directory on disk.
+_Avoid_: asset loader, sealed check, config reader
+
+**Keymap**:
+The canonical set of scoped keyboard bindings, normalized key chords, platform display labels, and resolved actions compiled from user or shipped key configuration.
+_Avoid_: shortcut parser, keys validator, binding map
+
+**Pane Presentation**:
+The mutually exclusive visual state currently shown inside a terminal pane — its own terminal, a temporarily swapped terminal, or an in-place view mod — while the underlying terminal remains attached.
+_Avoid_: pane mode, pane swap state, chat overlay
+
+**Browser Surface**:
+The window-level integration that binds embedded native browser views, slot geometry, focus synchronization, and transient browser state to the app's layout slots without exposing browser internals to the window or control socket.
+_Avoid_: browser glue, webview wrapper, browser widget
