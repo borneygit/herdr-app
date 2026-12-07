@@ -1,7 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { layout, shared, appHome, readTextFile, writeTextFile, notify, window, commands, defaultKeysText, validateKeysText, captureKeystroke, cancelKeystrokeCapture } from "herdr";
-import { buildScopePills, computeOverrides, diagnoseLayoutBindings, filterShortcuts, parseKeysConfig, findChordConflicts, patchKeysText, resetLayoutOverrides, collectLayoutIndex, normalizeKeyChord } from "../shortcuts.js";
+import { layout, shared, appHome, readTextFile, writeTextFile, notify, window, commands, defaultKeysText, validateKeysText, normalizeKeyChord, captureKeystroke, cancelKeystrokeCapture } from "herdr";
+import { buildScopePills, computeOverrides, diagnoseLayoutBindings, filterShortcuts, parseKeysConfig, findChordConflicts, patchKeysText, resetLayoutOverrides, collectLayoutIndex } from "../shortcuts.js";
 
 const SHORTCUT_TYPES = {
   command: "Command", object: "Command with arguments", send: "Send text", mod: "Mod command",
@@ -17,7 +17,6 @@ export const keyboardPage = {
     this.shortcutInput.on("blur", (_e, cx) => { this.shortcutSearchFocused = false; cx.notify(); });
     this.shortcutScope = "All";
     this.shortcutRaw = undefined;
-    this.shortcutValidator = null;
     this.shortcutIgnoreErrorRaw = null;
     this.shortcutSaving = false;
     this.shortcutEdits = Object.create(null);
@@ -74,11 +73,11 @@ export const keyboardPage = {
         errorText = null;
         this.shortcutIgnoreErrorRaw = null;
       }
-      const names = new Set(commands().map(({ name }) => name));
       const previousRaw = this.shortcutRaw;
       this.shortcutRaw = keys.status === "fulfilled" ? keys.value : null;
-      this.shortcutValidator = typeof validateKeysText === "function" ? validateKeysText : null;
-      this.shortcutConfig = parseKeysConfig(keys.status === "fulfilled" ? keys.value : null, errorText, names, window()?.platform === "macos", this.shortcutValidator);
+      this.shortcutConfig = parseKeysConfig(this.shortcutRaw, errorText, {
+        commands: new Set(commands().map(({ name }) => name)), validateKeysText, normalizeKeyChord,
+      });
       this.shortcutDefaultsConfirm = false;
       if ((previousRaw !== undefined && this.shortcutRaw !== previousRaw) || this.shortcutConfig?.locked) this.shortcutConflict = null;
       if (this.shortcutConfig?.locked && this.shortcutCapturing) this.stopShortcutCapture(cx);
@@ -104,12 +103,12 @@ export const keyboardPage = {
       notify({ title: "Shortcuts locked", body: "Load shortcuts before editing.", level: "error" });
       return;
     }
-    if (typeof this.shortcutValidator !== "function") {
+    if (typeof validateKeysText !== "function") {
       notify({ title: "Shortcuts locked", body: "The native shortcut validator is unavailable.", level: "error" });
       return;
     }
     try {
-      const result = this.shortcutValidator(next);
+      const result = validateKeysText(next);
       if (!(requireOk ? result?.ok : result?.loadable)) throw new Error(result?.error || "The native validator rejected this file");
     } catch (error) {
       notify({ title: "Invalid shortcuts", body: String(error?.message ?? error), level: "error" });
@@ -137,11 +136,11 @@ export const keyboardPage = {
 
   shortcutChangeResult(next, scope, keys, previousErrors) {
     let result;
-    try { result = this.shortcutValidator(next); }
+    try { result = validateKeysText(next); }
     catch (error) { return { error: String(error?.message ?? error) }; }
     const target = result?.entries?.find((entry) => entry.section === scope && entry.keys === keys);
     const errors = result?.entries?.filter((entry) => entry.error).length ?? Number.POSITIVE_INFINITY;
-    if (!result?.loadable || target?.error || errors > previousErrors) {
+    if (!result?.loadable || !target || target.error || errors > previousErrors) {
       return { error: target?.error || result?.error || "Invalid shortcut" };
     }
     return { result };
@@ -150,12 +149,12 @@ export const keyboardPage = {
   saveShortcut(entry, keys, action, cx) {
     if (this.shortcutSaving) return;
     this.stopShortcutCapture(cx);
-    if (this.shortcutConfig?.locked || this.shortcutRaw === undefined || !this.shortcutValidator) {
+    if (this.shortcutConfig?.locked || this.shortcutRaw === undefined) {
       notify({ title: "Shortcuts locked", body: "The native shortcut validator is unavailable.", level: "error" });
       return;
     }
-    const mac = window()?.platform === "macos";
-    const conflicts = findChordConflicts(this.shortcutConfig.entries, entry.scope, keys, mac, entry.isNew ? undefined : entry.keys);
+    const chord = normalizeKeyChord(keys);
+    const conflicts = findChordConflicts(this.shortcutConfig.entries, entry.scope, chord.normalized, entry.isNew ? undefined : entry.keys);
     if (conflicts.length) {
       this.shortcutConflict = { entry, keys, action, conflicts };
       notify({ title: "Shortcut already used", body: `Choose Replace to remove ${conflicts.map((item) => item.keys).join(", ")}.`, level: "error" });
@@ -163,7 +162,7 @@ export const keyboardPage = {
       return;
     }
     let next;
-    try { next = patchKeysText(this.shortcutRaw, { scope: entry.scope, oldKeys: entry.isNew ? undefined : entry.keys, keys, action, mac }); }
+    try { next = patchKeysText(this.shortcutRaw, { scope: entry.scope, oldKeys: entry.isNew ? undefined : entry.keys, keys, action }, normalizeKeyChord); }
     catch (error) { notify({ title: "Invalid shortcut", body: String(error?.message ?? error), level: "error" }); return; }
     const previousErrors = this.shortcutConfig.entries.filter((item) => item.issue).length;
     const validation = this.shortcutChangeResult(next, entry.scope, keys, previousErrors);
@@ -181,13 +180,12 @@ export const keyboardPage = {
 
   replaceShortcut(cx) {
     const conflict = this.shortcutConflict;
-    if (this.shortcutSaving || this.shortcutConfig?.locked || !conflict || this.shortcutRaw == null) return;
+    if (this.shortcutSaving || this.shortcutConfig?.locked || !conflict || this.shortcutRaw === undefined) return;
     let next;
     try {
       next = this.shortcutRaw;
-      const mac = window()?.platform === "macos";
-      for (const old of conflict.conflicts) next = patchKeysText(next, { scope: old.scope, oldKeys: old.keys, keys: old.keys, remove: true, mac });
-      next = patchKeysText(next, { scope: conflict.entry.scope, oldKeys: conflict.entry.isNew ? undefined : conflict.entry.keys, keys: conflict.keys, action: conflict.action, mac });
+      for (const old of conflict.conflicts) next = patchKeysText(next, { scope: old.scope, oldKeys: old.keys, keys: old.keys, remove: true }, normalizeKeyChord);
+      next = patchKeysText(next, { scope: conflict.entry.scope, oldKeys: conflict.entry.isNew ? undefined : conflict.entry.keys, keys: conflict.keys, action: conflict.action }, normalizeKeyChord);
     } catch (error) { notify({ title: "Cannot replace shortcut", body: String(error?.message ?? error), level: "error" }); return; }
     const previousErrors = this.shortcutConfig.entries.filter((item) => item.issue).length;
     const validation = this.shortcutChangeResult(next, conflict.entry.scope, conflict.keys, previousErrors);
@@ -206,8 +204,7 @@ export const keyboardPage = {
   removeShortcut(entry, cx) {
     if (this.shortcutSaving || this.shortcutConfig?.locked || entry.locked) return;
     try {
-      const mac = window()?.platform === "macos";
-      this.shortcutWrite(patchKeysText(this.shortcutRaw, { scope: entry.scope, oldKeys: entry.keys, keys: entry.keys, action: entry.rawAction, remove: true, mac }), cx, "Shortcuts not saved", false, false, () => {
+      this.shortcutWrite(patchKeysText(this.shortcutRaw, { scope: entry.scope, oldKeys: entry.keys, keys: entry.keys, remove: true }, normalizeKeyChord), cx, "Shortcuts not saved", false, false, () => {
         delete this.shortcutEdits[`${entry.scope}:${entry.keys}`];
       });
     }
@@ -215,7 +212,7 @@ export const keyboardPage = {
   },
 
   shortcutDraftIssue(entry, draft) {
-    if (typeof this.shortcutValidator !== "function" || this.shortcutRaw === undefined) return "Shortcut validation unavailable";
+    if (this.shortcutConfig?.locked || this.shortcutRaw === undefined) return "Shortcut validation unavailable";
     let action = draft.action;
     try {
       if (action.trim().startsWith("{")) action = JSON.parse(action);
@@ -223,7 +220,7 @@ export const keyboardPage = {
       return `Invalid action: ${String(error?.message ?? error)}`;
     }
     try {
-      const next = patchKeysText(this.shortcutRaw, { scope: draft.scope, oldKeys: entry.isNew ? undefined : entry.keys, keys: draft.keys, action, mac: window()?.platform === "macos" });
+      const next = patchKeysText(this.shortcutRaw, { scope: draft.scope, oldKeys: entry.isNew ? undefined : entry.keys, keys: draft.keys, action }, normalizeKeyChord);
       const previousErrors = this.shortcutConfig.entries.filter((item) => item.issue).length;
       return this.shortcutChangeResult(next, draft.scope, draft.keys, previousErrors).error ?? null;
     } catch (error) {
@@ -231,24 +228,22 @@ export const keyboardPage = {
     }
   },
 
-  shortcutDraftConflict(entry, draft) {
-    if (!this.shortcutConfig?.entries || !draft.keys.trim()) return null;
-    const mac = window()?.platform === "macos";
-    const conflicts = findChordConflicts(this.shortcutConfig.entries, draft.scope, draft.keys, mac, entry.isNew ? undefined : entry.keys);
+  shortcutDraftConflict(entry, draft, normalized) {
+    const conflicts = findChordConflicts(this.shortcutConfig.entries, draft.scope, normalized, entry.isNew ? undefined : entry.keys);
     if (!conflicts.length) return null;
     const summary = conflicts.map((item) => item.actionInfo?.command ? `${item.keys} (${item.actionInfo.command})` : item.keys).join(", ");
     return { conflicts, message: `Conflicts with ${summary} in ${draft.scope}` };
   },
 
   replaceDraftShortcut(entry, draft, cx) {
-    if (this.shortcutSaving || this.shortcutConfig?.locked || this.shortcutRaw === undefined || !this.shortcutValidator) return;
+    if (this.shortcutSaving || this.shortcutConfig?.locked || this.shortcutRaw === undefined) return;
     this.stopShortcutCapture(cx);
     let action = draft.action;
     try { if (action.trim().startsWith("{")) action = JSON.parse(action); }
     catch (error) { notify({ title: "Invalid action", body: String(error), level: "error" }); return; }
-    const mac = window()?.platform === "macos";
     const targetEntry = { ...entry, scope: draft.scope };
-    const conflicts = findChordConflicts(this.shortcutConfig.entries, draft.scope, draft.keys, mac, entry.isNew ? undefined : entry.keys);
+    const chord = normalizeKeyChord(draft.keys);
+    const conflicts = findChordConflicts(this.shortcutConfig.entries, draft.scope, chord.normalized, entry.isNew ? undefined : entry.keys);
     if (!conflicts.length) {
       this.saveShortcut(targetEntry, draft.keys, action, cx);
       return;
@@ -342,6 +337,7 @@ export const keyboardPage = {
     const draft = this.shortcutEdits[key] = {
       scope: entry.scope,
       keys: entry.keys,
+      label: entry.label,
       action,
       issue: null,
       conflict: null,
@@ -350,8 +346,10 @@ export const keyboardPage = {
       actionInput: InputState.new({ value: action }),
     };
     draft.refreshIssue = () => {
+      const chord = normalizeKeyChord(draft.keys);
+      draft.label = chord.label;
       draft.issue = this.shortcutDraftIssue(entry, draft);
-      draft.conflict = this.shortcutDraftConflict(entry, draft);
+      draft.conflict = this.shortcutDraftConflict(entry, draft, chord.normalized);
     };
     const stopCapture = (_event, cx) => { if (this.shortcutCapturing) this.stopShortcutCapture(cx); };
     draft.keysInput.on("focus", stopCapture);
@@ -373,7 +371,7 @@ export const keyboardPage = {
     cx.notify();
   },
 
-  shortcutEditor(t, entry, mac) {
+  shortcutEditor(t, entry) {
     const key = `${entry.isNew ? "new" : entry.scope}:${entry.keys}`;
     const draft = this.shortcutEdits[key];
     if (!draft?.keysInput || !draft.actionInput) return null;
@@ -401,6 +399,7 @@ export const keyboardPage = {
             .when(!capturing, (el) => el.hover((st) => st.bg(t.hover)))
             .on_click((_event, cx) => this.startShortcutCapture(entry, key, cx))
             .child(capturing ? "Stop recording" : "Record key")))
+        .when(Boolean(draft.label && draft.keys !== entry.keys), (el) => el.child(div().id("st-keys-edit-label").text_size(11.5).text_color(t.muted).child(draft.label)))
         .when(capturing, (el) => el.child(div().id("st-keys-recording-hint").text_size(11.5).text_color(t.accent)
           .child("Listening for keystroke… press Esc to cancel, or click input to type."))))
       .child(v_flex().gap(4)
@@ -462,7 +461,7 @@ export const keyboardPage = {
     }, cx);
   },
 
-  shortcutRow(t, entry, mac) {
+  shortcutRow(t, entry) {
     const status = [entry.scope, SHORTCUT_TYPES[entry.actionInfo.type]].join(" · ");
     const key = `${entry.scope}:${entry.keys}`;
     const editing = Boolean(this.shortcutEdits[key]);
@@ -479,7 +478,7 @@ export const keyboardPage = {
       .text_color(t.foreground)
       .whitespace_nowrap()
       .when(editable, (el) => el.cursor_pointer().hover((st) => st.border_color(t.muted)).on_click((_event, cx) => this.openShortcutEditor(entry, cx)))
-      .child(mac ? entry.formattedMac : entry.formatted);
+      .child(entry.label);
 
     return h_flex()
       .w_full()
@@ -537,10 +536,10 @@ export const keyboardPage = {
     if (!config) return page.child(this.caption(t, "Loading shortcuts…"));
 
     const activeLayout = shared("layout") ?? "main";
-    const entries = diagnoseLayoutBindings(computeOverrides(config.entries, activeLayout, mac), layout(), activeLayout);
+    const entries = diagnoseLayoutBindings(computeOverrides(config.entries, activeLayout), layout(), activeLayout);
     const pills = buildScopePills(entries);
     const scope = pills.includes(this.shortcutScope) ? this.shortcutScope : "All";
-    const matches = filterShortcuts(entries, this.shortcutInput.value(), scope, mac);
+    const matches = filterShortcuts(entries, this.shortcutInput.value(), scope, normalizeKeyChord);
     const layoutIssues = entries.filter((entry) => entry.issue?.layout).length;
     const hasActiveLayoutOverrides = config.entries.some((entry) => entry.scope === `layout:${activeLayout}`);
     const select = (selection) => (_event, cx) => { this.shortcutScope = selection; cx.notify(); };
@@ -653,12 +652,12 @@ export const keyboardPage = {
           .on_click(select("Issues")).child("Show issues"))))
       .when(this.shortcutNew && !config.locked, (el) => el.child(this.shortcutEditor(t, {
         scope: "global", keys: "", rawAction: "app.help", actionInfo: { command: "app.help", type: "command" }, locked: false, isNew: true,
-      }, mac)))
+      })))
       .child(matches.length ? this.card(t, [
         tableHeader,
         ...matches.map((entry) => {
-          const row = this.shortcutRow(t, entry, mac);
-          const editor = !config.locked && this.shortcutEdits[`${entry.scope}:${entry.keys}`] ? this.shortcutEditor(t, entry, mac) : null;
+          const row = this.shortcutRow(t, entry);
+          const editor = !config.locked && this.shortcutEdits[`${entry.scope}:${entry.keys}`] ? this.shortcutEditor(t, entry) : null;
           if (!entry.issue?.layout || entry.locked || config.locked) return editor ? v_flex().child(row).child(editor) : row;
           const repairCandidates = entry.actionInfo.command === "layout.select"
             ? [
