@@ -6784,9 +6784,60 @@ fn ready_orphans<'a>(
     ready
 }
 
+const MAX_ADOPTED_PANES_PER_COLUMN: usize = 3;
+
+struct SiblingColumn<'a> {
+    slot_id: &'a str,
+    last_sibling_id: &'a str,
+    pane_count: usize,
+}
+
+fn sibling_columns_in_row<'n, 'a>(
+    node: &'n Node,
+    parent: &str,
+    parent_of: &impl Fn(&str) -> Option<&'a str>,
+) -> Vec<SiblingColumn<'n>> {
+    if node.axis() == Some(Axis::Row) {
+        let mut cols = Vec::new();
+        for child in node.children() {
+            if child.terminal().and_then(parent_of) == Some(parent) {
+                cols.push(SiblingColumn {
+                    slot_id: &child.id,
+                    last_sibling_id: &child.id,
+                    pane_count: 1,
+                });
+            } else if child.axis() == Some(Axis::Column)
+                && let Some(last_sibling) = child
+                    .children()
+                    .iter()
+                    .rev()
+                    .find(|n| n.terminal().and_then(parent_of) == Some(parent))
+            {
+                cols.push(SiblingColumn {
+                    slot_id: &child.id,
+                    last_sibling_id: &last_sibling.id,
+                    pane_count: child.children().len(),
+                });
+            }
+        }
+        if !cols.is_empty() {
+            return cols;
+        }
+    }
+    for child in node.children() {
+        let found = sibling_columns_in_row(child, parent, parent_of);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
 /// Chooses the split target and axis when adopting `addr` into an existing tab:
-/// a child splits right of its parent (`Axis::Row`) when first in the tab, and
-/// stacks below its last sibling (`Axis::Column`) when siblings already exist.
+/// a child splits right of its parent (`Axis::Row`) when first in the tab, stacks
+/// below siblings inside the first column with fewer than
+/// `MAX_ADOPTED_PANES_PER_COLUMN` panes, and opens a new column to the right
+/// (`Axis::Row`) once existing sibling columns are full.
 fn adoption_split_target<'a>(
     tab: &Tab,
     addr: &str,
@@ -6794,6 +6845,17 @@ fn adoption_split_target<'a>(
 ) -> Option<(String, Axis)> {
     let panes = tab.root.panes();
     if let Some(parent) = parent_of(addr).filter(|p| !p.is_empty()) {
+        let sibling_cols = sibling_columns_in_row(&tab.root, parent, parent_of);
+        if !sibling_cols.is_empty() {
+            if let Some(col) =
+                sibling_cols.iter().find(|c| c.pane_count < MAX_ADOPTED_PANES_PER_COLUMN)
+            {
+                return Some((col.last_sibling_id.to_owned(), Axis::Column));
+            }
+            if let Some(last_col) = sibling_cols.last() {
+                return Some((last_col.slot_id.to_owned(), Axis::Row));
+            }
+        }
         if let Some(sibling) = panes
             .iter()
             .rev()
@@ -11404,6 +11466,90 @@ export default class Probe extends View { render() { return div().child("probe")
         assert_eq!(
             local.tab("other").unwrap().root.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(),
             [Some("other_term"), Some("w2")]
+        );
+    }
+
+    #[test]
+    fn child_adoption_opens_new_column_after_three_and_backfills_gaps() {
+        use std::collections::HashMap;
+        use crate::{layout::Axis, mirror::Document, model::Model};
+
+        let parents = HashMap::from([
+            ("w1", "pi"), ("w2", "pi"), ("w3", "pi"),
+            ("w4", "pi"), ("w5", "pi"), ("w6", "pi"), ("w7", "pi"),
+            ("server/w1", "server/pi"), ("server/w2", "server/pi"), ("server/w3", "server/pi"),
+            ("server/w4", "server/pi"), ("server/w5", "server/pi"), ("server/w6", "server/pi"),
+        ]);
+        let parent_of = |t: &str| parents.get(t).copied();
+
+        // 1. 6 siblings beside parent form [pi | Col1(w1..w3) | Col2(w4..w6)] with equal weights
+        //    and match identically across local/remote screens.
+        let mut local = Model::default();
+        let mut remote = Model::default();
+        super::adopt_layout(&mut local, "pi", "space", Some("tab"), parent_of, || "/work".into());
+        super::adopt_layout(&mut remote, "server/pi", "server/space", Some("server/tab"), parent_of, || "/work".into());
+        for (l, r) in [
+            ("w1", "server/w1"), ("w2", "server/w2"), ("w3", "server/w3"),
+            ("w4", "server/w4"), ("w5", "server/w5"), ("w6", "server/w6"),
+        ] {
+            super::adopt_layout(&mut local, l, "space", Some("tab"), parent_of, || "/work".into());
+            super::adopt_layout(&mut remote, r, "server/space", Some("server/tab"), parent_of, || "/work".into());
+        }
+        assert_eq!(Document::capture(&local, None), Document::capture(&remote, Some("server")));
+
+        let root = &local.tab("tab").unwrap().root;
+        assert_eq!(root.axis(), Some(Axis::Row));
+        assert_eq!(root.children().len(), 3);
+        assert_eq!(root.children()[0].terminal(), Some("pi"));
+        assert_eq!(root.children()[0].size, None);
+        let col1 = &root.children()[1];
+        let col2 = &root.children()[2];
+        assert_eq!(col1.axis(), Some(Axis::Column));
+        assert_eq!(col2.axis(), Some(Axis::Column));
+        assert_eq!(col1.size, None);
+        assert_eq!(col2.size, None);
+        assert_eq!(col1.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(), [Some("w1"), Some("w2"), Some("w3")]);
+        assert_eq!(col2.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(), [Some("w4"), Some("w5"), Some("w6")]);
+        assert!(col1.children().iter().chain(col2.children()).all(|n| n.size.is_none()));
+
+        // 2. Removing w2 leaves a gap in Col1; w7 backfills Col1 instead of opening a 3rd column.
+        let p_w2 = local.pane_of("w2").unwrap();
+        local.remove_pane(&p_w2);
+        super::adopt_layout(&mut local, "w7", "space", Some("tab"), parent_of, || "/work".into());
+        let root = &local.tab("tab").unwrap().root;
+        assert_eq!(root.children().len(), 3);
+        assert_eq!(
+            root.children()[1].children().iter().map(|n| n.terminal()).collect::<Vec<_>>(),
+            [Some("w1"), Some("w3"), Some("w7")]
+        );
+
+        // 3. Collapsing Col2 down to a single leaf pane still stacks the next sibling under it.
+        for addr in ["w4", "w5"] {
+            let p = local.pane_of(addr).unwrap();
+            local.remove_pane(&p);
+        }
+        assert_eq!(local.tab("tab").unwrap().root.children()[2].terminal(), Some("w6"));
+        super::adopt_layout(&mut local, "w4", "space", Some("tab"), parent_of, || "/work".into());
+        let col2 = &local.tab("tab").unwrap().root.children()[2];
+        assert_eq!(col2.axis(), Some(Axis::Column));
+        assert_eq!(col2.children().iter().map(|n| n.terminal()).collect::<Vec<_>>(), [Some("w6"), Some("w4")]);
+
+        // 4. Dedicated overflow tab (parent lives in another tab) forms pure 2 columns x 3 rows.
+        let mut overflow = Model::default();
+        overflow.add_space("space", "", "/work", crate::model::Tab::new("main", "", "p_pi", "pi"));
+        for addr in ["w1", "w2", "w3", "w4", "w5", "w6"] {
+            super::adopt_layout(&mut overflow, addr, "space", Some("overflow"), parent_of, || "/work".into());
+        }
+        let ov_root = &overflow.tab("overflow").unwrap().root;
+        assert_eq!(ov_root.axis(), Some(Axis::Row));
+        assert_eq!(ov_root.children().len(), 2);
+        assert_eq!(
+            ov_root.children()[0].children().iter().map(|n| n.terminal()).collect::<Vec<_>>(),
+            [Some("w1"), Some("w2"), Some("w3")]
+        );
+        assert_eq!(
+            ov_root.children()[1].children().iter().map(|n| n.terminal()).collect::<Vec<_>>(),
+            [Some("w4"), Some("w5"), Some("w6")]
         );
     }
 

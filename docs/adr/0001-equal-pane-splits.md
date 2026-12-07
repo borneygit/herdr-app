@@ -14,3 +14,7 @@ On `custom/main`, `Node::split` instead resets all non-`Size::Px` children in th
 
 - Upstream tests asserting "new pane takes half of target's share" and "closing a split gives its share back to the pane it came from" are intentionally replaced by equal-split and proportional-close tests; preserve this behavior when rebasing onto `upstream/master`.
 - `pane.equalize` adds a local app command, Command Palette entry, macOS menu item, and default bindings (`cmd-ctrl-=` on macOS, `ctrl-alt-=` on Linux/Windows) without changing `mirror.rs` schemas or the locked Mod API (`defaults/herdr.d.ts`, `api/`).
+
+## Amendment: Column cap for adopted sibling panes
+
+On `custom/main`, `adoption_split_target` caps each adopted sibling column at `MAX_ADOPTED_PANES_PER_COLUMN = 3` panes. When a parent spawns a 4th sibling in the same tab (or when siblings land in a dedicated overflow tab), adoption opens a new column to the right (`Axis::Row` on the full column container) instead of stacking indefinitely into one tall column, and backfills the first column with fewer than 3 panes when earlier panes close. Cross-tab overflow capacity remains orchestrated via `herdr.tab` labels so `mirror.rs` schemas and multi-screen adoption determinism stay unchanged.
