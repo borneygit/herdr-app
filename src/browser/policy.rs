@@ -69,8 +69,8 @@ impl FileNavigationGate {
                 navigation_kind,
                 NavigationKind::BackForward | NavigationKind::Reload
             ) {
-                validate_command_url(target_url)?;
                 let target = parse_url(target_url)?;
+                validate_main_scheme(&target)?;
                 if target.scheme() == "file" {
                     prepare_file_load(&target)?;
                 }
@@ -85,8 +85,65 @@ impl FileNavigationGate {
     }
 }
 
+const COMMAND_URL_SYNTAX_ERROR: &str = "url must be non-empty, have a valid scheme followed by ':', and contain no whitespace or control characters";
+
+enum CommandUrlError {
+    Syntax,
+    Invalid(String),
+    DisallowedScheme(String),
+}
+
+impl From<CommandUrlError> for String {
+    fn from(error: CommandUrlError) -> Self {
+        match error {
+            CommandUrlError::Syntax => COMMAND_URL_SYNTAX_ERROR.into(),
+            CommandUrlError::Invalid(message) | CommandUrlError::DisallowedScheme(message) => {
+                message
+            }
+        }
+    }
+}
+
+#[must_use]
+pub(crate) struct CommandUrlPolicyCheck(Result<(), String>);
+
+impl CommandUrlPolicyCheck {
+    pub(crate) fn finish(self) -> Result<(), String> {
+        self.0
+    }
+}
+
+/// Validates a command URL in a single pass: fails immediately on syntax errors,
+/// and defers parse/scheme policy errors until `.finish()` so caller argument checks
+/// preserve their existing precedence.
+pub(crate) fn prepare_command_url(value: &str) -> Result<CommandUrlPolicyCheck, String> {
+    match validate_command_url_inner(value) {
+        Err(CommandUrlError::Syntax) => Err(COMMAND_URL_SYNTAX_ERROR.into()),
+        Ok(()) => Ok(CommandUrlPolicyCheck(Ok(()))),
+        Err(other) => Ok(CommandUrlPolicyCheck(Err(other.into()))),
+    }
+}
+
 pub(crate) fn validate_command_url(value: &str) -> Result<(), String> {
-    let url = parse_url(value)?;
+    validate_command_url_inner(value).map_err(String::from)
+}
+
+fn validate_command_url_inner(value: &str) -> Result<(), CommandUrlError> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(CommandUrlError::Syntax);
+    }
+    let url = Url::parse(value).map_err(|error| match error {
+        url::ParseError::RelativeUrlWithoutBase => CommandUrlError::Syntax,
+        _ => CommandUrlError::Invalid(format!("invalid browser URL: {error}")),
+    })?;
+    validate_main_scheme(&url).map_err(CommandUrlError::DisallowedScheme)
+}
+
+fn validate_main_scheme(url: &Url) -> Result<(), String> {
     if !MAIN_SCHEMES.contains(&url.scheme()) {
         return Err(format!(
             "browser URL scheme {:?} is not allowed",
@@ -124,12 +181,7 @@ pub(crate) fn decide_navigation(
                 )
             });
     }
-    if !MAIN_SCHEMES.contains(&target.scheme()) {
-        return Err(format!(
-            "browser URL scheme {:?} is not allowed",
-            target.scheme()
-        ));
-    }
+    validate_main_scheme(&target)?;
     if target.scheme() != "file" {
         return Ok(NavigationDecision::Allow);
     }
@@ -377,8 +429,60 @@ mod tests {
 
     #[test]
     fn command_validation_does_not_require_file_io() {
-        assert!(validate_command_url("file:///path/that/does/not/exist.html").is_ok());
-        assert!(validate_command_url("custom:page").is_err());
+        for url in [
+            "http://example.test",
+            "https://example.test",
+            "file:///path/that/does/not/exist.html",
+            "about:blank",
+        ] {
+            assert!(validate_command_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn command_validation_distinguishes_raw_syntax_parse_and_scheme_errors() {
+        for invalid in [
+            "",
+            "no-scheme",
+            "1http://example.test",
+            "bad_scheme:page",
+            "http://bad path",
+            "http://bad\u{0}path",
+            "https://example.test/a\u{2003}b",
+            "\nabout:blank",
+        ] {
+            assert_eq!(
+                validate_command_url(invalid),
+                Err("url must be non-empty, have a valid scheme followed by ':', and contain no whitespace or control characters".into()),
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            validate_command_url("http://"),
+            Err("invalid browser URL: empty host".into())
+        );
+        assert_eq!(
+            validate_command_url("custom+scheme:page").unwrap_err(),
+            "browser URL scheme \"custom+scheme\" is not allowed"
+        );
+        assert_eq!(
+            prepare_command_url("http://bad path").err().as_deref(),
+            Some(COMMAND_URL_SYNTAX_ERROR)
+        );
+        assert_eq!(
+            prepare_command_url("http://").unwrap().finish(),
+            Err("invalid browser URL: empty host".into())
+        );
+        assert_eq!(
+            prepare_command_url("custom+scheme:page").unwrap().finish(),
+            Err("browser URL scheme \"custom+scheme\" is not allowed".into())
+        );
+        assert!(
+            prepare_command_url("https://example.test")
+                .unwrap()
+                .finish()
+                .is_ok()
+        );
     }
 
     #[test]

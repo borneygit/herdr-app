@@ -501,7 +501,7 @@ struct LaunchView {
 
 pub struct AppWindow {
     core: Arc<Core>,
-    browser: crate::browser::BrowserManager,
+    browser: browser::BrowserSurface,
     runtime: Option<Rc<ShellRuntime>>,
     restarting_mods: bool,
     load_recovery: Option<Instant>,
@@ -546,9 +546,6 @@ pub struct AppWindow {
     /// View placements and link enrollments already offered to a layout.
     seen: BTreeSet<String>,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    browser_bounds: Rc<RefCell<BTreeMap<String, crate::browser::BrowserRect>>>,
-    browser_views: HashMap<String, browser::BrowserView>,
-    failed_browser_views: HashMap<String, u64>,
     hidden_fit: pane_size::HiddenFit,
     drag: Option<Drag>,
     written_layout: String,
@@ -662,7 +659,7 @@ impl AppWindow {
         }
         mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let (browser, browser_events) = browser::platform_manager(window);
+        let (browser, browser_events) = browser::BrowserSurface::for_window(window);
         let mut w = AppWindow {
             core,
             browser,
@@ -700,9 +697,6 @@ impl AppWindow {
             link_tasks: HashMap::new(),
             seen,
             bounds: Default::default(),
-            browser_bounds: Default::default(),
-            browser_views: HashMap::new(),
-            failed_browser_views: HashMap::new(),
             hidden_fit: Default::default(),
             drag: None,
             written_layout: String::new(),
@@ -814,7 +808,7 @@ impl AppWindow {
                 return false;
             }
             let _ = closing.update(cx, |this, cx| {
-                this.close_browsers();
+                this.browser.close();
                 this.drain_documents(window, cx);
                 this.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
             });
@@ -824,7 +818,7 @@ impl AppWindow {
         settings::install_themes();
         crate::programs::install_icons();
         install_layouts();
-        w.start_browser_events(browser_events, window, cx);
+        w.browser.start_events(browser_events, window, cx);
         let missing = w.load_initial_layout(window, cx);
         #[cfg(target_os = "macos")]
         crate::macos::refresh_menus(cx);
@@ -1755,7 +1749,7 @@ impl AppWindow {
                 self.model.tab_of(pane).is_none() && !overlay
             })
             .collect();
-        self.destroy_browser_slots(gone.iter().cloned());
+        self.browser.destroy_slots(gone.iter().cloned());
         for slot in gone {
             self.remove_copy(&slot, window, cx);
         }
@@ -1998,7 +1992,8 @@ impl AppWindow {
             .filter(|(slot, copy)| owned.get(*slot).is_none_or(|inst| *inst != copy.inst))
             .map(|(slot, _)| slot.clone())
             .collect();
-        self.reconcile_browser_owned_with_replacements(&owned, &gone);
+        self.browser
+            .reconcile_owned_with_replacements(owned.keys().cloned(), &gone);
         for slot in gone {
             self.remove_copy(&slot, window, cx);
         }
@@ -3750,7 +3745,7 @@ impl AppWindow {
         }
         self.reply = None;
         if name.starts_with("browser.") {
-            return self.run_browser(window, name, &args, reply, cx);
+            return self.run_browser_command(window, name, &args, reply, cx);
         }
         self.dispatch(name, &args, person, window, cx);
         self.flush_documents(false, window, cx);
@@ -4947,7 +4942,7 @@ impl AppWindow {
                 self.sync(window, cx);
             } else {
                 let owned = self.owned_mods();
-                self.reconcile_browser_owned(&owned);
+                self.browser.reconcile_owned(owned.keys().cloned());
                 self.publish_shown_copies();
             }
             // The keyboard never ends up nowhere: back to a dialog still open,
@@ -5800,12 +5795,10 @@ impl AppWindow {
         // the focused pane, and the keyboard is its own (an editor, a chat view), like a terminal's.
         let pane_id = pane_presentation::pane_id_from_view_slot(slot);
         let in_pane = self.model.tab_of(pane_id).is_some();
-        let measure = self.browser.has_slot(slot)
-            .then(|| Self::browser_measure_canvas(
-                slot,
-                self.browser_bounds.clone(),
-            ));
-        let mut native_views = self.browser_native_children(slot);
+        let measure = self.browser.measure_slot(slot);
+        let mut native_views = self
+            .browser
+            .native_children(slot, self.has_blocking_overlay());
         let mut append_native = |container: Div| {
             container
                 .relative()
@@ -6910,8 +6903,8 @@ impl Render for AppWindow {
         crate::bench::count(&crate::bench::WINDOW);
         let _timed = crate::bench::timed(&crate::bench::WINDOW_US);
         crate::bench::frame_start();
-        self.sync_browser_views(window, cx);
-        self.browser_bounds.borrow_mut().clear();
+        self.browser.sync_views(window, cx);
+        self.browser.clear_bounds();
         crate::terminal::next_frame();
         window.set_rem_size(px(settings::ui_font_size()));
         self.sync_browser_focus(window, cx);

@@ -1,6 +1,7 @@
 //! Owns instances and rejects callbacks from destroyed or replaced generations.
 
 use super::geometry::{content_rect, hidden_reason};
+use super::policy;
 use super::{
     BrowserEvent, BrowserHost, BrowserInsets, BrowserInstanceState, BrowserPageState,
     BrowserPageUpdate, BrowserRect, BrowserReply, EvalRequest, HiddenReason, args, state_key,
@@ -189,20 +190,22 @@ impl BrowserManager {
             return self.attach(id, arguments);
         }
         self.require_supported()?;
-        let url = if name == "browser.navigate" {
-            Some(args::url(arguments)?)
-        } else {
-            None
+        let require_instance = || {
+            self.instances
+                .contains_key(id)
+                .then_some(())
+                .ok_or_else(|| format!("unknown browser id {id:?}"))
         };
-        if !self.instances.contains_key(id) {
-            return Err(format!("unknown browser id {id:?}"));
+        if name == "browser.navigate" {
+            let url = args::string(arguments, "url")?;
+            let url_policy = policy::prepare_command_url(url)?;
+            require_instance()?;
+            url_policy.finish()?;
+            self.host.navigate(id, url)?;
+            return Ok(Vec::new());
         }
+        require_instance()?;
         match name {
-            "browser.navigate" => {
-                let url = url.expect("navigate validated its URL");
-                super::policy::validate_command_url(url)?;
-                self.host.navigate(id, url)?;
-            }
             "browser.back" => self.host.back(id)?,
             "browser.forward" => self.host.forward(id)?,
             "browser.reload" => self.host.reload(id)?,
@@ -231,13 +234,14 @@ impl BrowserManager {
         let slot = args::slot(arguments)?;
         self.require_supported()?;
         let url = if arguments.get("url").is_some() {
-            args::url(arguments)?
+            args::string(arguments, "url")?
         } else {
             "about:blank"
         };
+        let url_policy = policy::prepare_command_url(url)?;
         let insets = args::insets(arguments)?;
         let hidden = args::hidden(arguments)?;
-        super::policy::validate_command_url(url)?;
+        url_policy.finish()?;
         if self.instances.contains_key(id) {
             return self.rebind(id, slot, url, insets, hidden, arguments.get("url").is_some());
         }
@@ -352,7 +356,6 @@ impl BrowserManager {
     }
 
     /// Destroys instances whose slots are no longer owned by the layout.
-    #[cfg(test)]
     pub fn reconcile_owned(&mut self, owned: &HashSet<String>) -> (Updates, Vec<String>) {
         self.reconcile_owned_with_replacements(owned, &HashSet::new())
     }
@@ -519,7 +522,7 @@ impl Instance {
 
 impl Drop for BrowserManager {
     fn drop(&mut self) {
-        // AppWindow::drop calls shutdown first and logs teardown errors.
+        // BrowserSurface closes first and logs teardown errors.
         let _ = self.shutdown();
     }
 }

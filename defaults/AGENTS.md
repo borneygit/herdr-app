@@ -1011,6 +1011,7 @@ herdr-app commands    # every command and its arguments
 
 `herdr-app do` prints what the command made (`{ "space", "tab",
 "terminal" }`, `{ "pane", "terminal" }`) or `{ "error": "..." }` and exits 1.
+If a command closes before replying, the error is `command closed without a reply`.
 
 ## The person: `settings.json`
 

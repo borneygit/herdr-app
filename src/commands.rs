@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 pub struct Arg {
     pub name: &'static str,
     pub required: bool,
+    pub resolve_cli_path: bool,
 }
 
 pub struct Command {
@@ -14,22 +15,57 @@ pub struct Command {
     pub args: &'static [Arg],
     pub about: &'static str,
     pub control_only: bool,
+    pub long_control_timeout: bool,
 }
 
 const fn req(name: &'static str) -> Arg {
-    Arg { name, required: true }
+    Arg {
+        name,
+        required: true,
+        resolve_cli_path: false,
+    }
 }
 
 const fn opt(name: &'static str) -> Arg {
-    Arg { name, required: false }
+    Arg {
+        required: false,
+        ..req(name)
+    }
+}
+
+const fn req_path(name: &'static str) -> Arg {
+    Arg {
+        resolve_cli_path: true,
+        ..req(name)
+    }
 }
 
 const fn cmd(name: &'static str, args: &'static [Arg], about: &'static str) -> Command {
-    Command { name, args, about, control_only: false }
+    Command {
+        name,
+        args,
+        about,
+        control_only: false,
+        long_control_timeout: false,
+    }
 }
 
 const fn control_cmd(name: &'static str, args: &'static [Arg], about: &'static str) -> Command {
-    Command { name, args, about, control_only: true }
+    Command {
+        control_only: true,
+        ..cmd(name, args, about)
+    }
+}
+
+const fn long_control_cmd(
+    name: &'static str,
+    args: &'static [Arg],
+    about: &'static str,
+) -> Command {
+    Command {
+        long_control_timeout: true,
+        ..control_cmd(name, args, about)
+    }
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -131,8 +167,16 @@ pub const COMMANDS: &[Command] = &[
     cmd("browser.focus", &[req("id")], "Focus an attached browser."),
     cmd("browser.destroy", &[req("id")], "Destroy an attached browser."),
     control_cmd("browser.list", &[], "List active attached browsers and their state (control socket only)."),
-    control_cmd("browser.eval", &[req("id"), req("script"), opt("timeout_ms"), opt("world")], "Evaluate an async JavaScript function body in an attached browser's main frame (use `return`; world: \"isolated\" default or \"page\"; timeout_ms up to 25000; control socket only)."),
-    control_cmd("browser.screenshot", &[req("id"), req("path")], "Save a PNG screenshot of a visible attached browser's viewport to path (control socket only)."),
+    long_control_cmd(
+        "browser.eval",
+        &[req("id"), req("script"), opt("timeout_ms"), opt("world")],
+        "Evaluate an async JavaScript function body in an attached browser's main frame (use `return`; world: \"isolated\" default or \"page\"; timeout_ms up to 25000; control socket only).",
+    ),
+    long_control_cmd(
+        "browser.screenshot",
+        &[req("id"), req_path("path")],
+        "Save a PNG screenshot of a visible attached browser's viewport to path (control socket only).",
+    ),
 ];
 
 pub fn find(name: &str) -> Option<&'static Command> {
@@ -197,6 +241,59 @@ pub fn listing() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_control_timeouts_are_reserved_for_eval_and_screenshot() {
+        let long_commands: std::collections::BTreeSet<_> = COMMANDS
+            .iter()
+            .filter(|command| command.long_control_timeout)
+            .map(|command| command.name)
+            .collect();
+        assert_eq!(
+            long_commands,
+            std::collections::BTreeSet::from(["browser.eval", "browser.screenshot"])
+        );
+        for name in ["browser.list", "pane.close", "space.new"] {
+            assert!(!find(name).unwrap().long_control_timeout, "{name}");
+        }
+    }
+
+    #[test]
+    fn cli_path_resolution_is_reserved_for_screenshot_path() {
+        let path_args: std::collections::BTreeSet<_> = COMMANDS
+            .iter()
+            .flat_map(|command| {
+                command
+                    .args
+                    .iter()
+                    .filter(|arg| arg.resolve_cli_path)
+                    .map(move |arg| (command.name, arg.name))
+            })
+            .collect();
+        assert_eq!(
+            path_args,
+            std::collections::BTreeSet::from([("browser.screenshot", "path")])
+        );
+    }
+
+    #[test]
+    fn listing_keeps_control_metadata_private() {
+        let listing = listing();
+        let screenshot = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == "browser.screenshot")
+            .unwrap();
+        assert_eq!(
+            screenshot,
+            &json!({
+                "name": "browser.screenshot",
+                "args": [{ "name": "id", "required": true }, { "name": "path", "required": true }],
+                "about": "Save a PNG screenshot of a visible attached browser's viewport to path (control socket only)."
+            })
+        );
+    }
 
     /// The guide agents read (written to the home folder) names every command.
     #[test]
