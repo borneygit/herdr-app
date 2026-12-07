@@ -1,4 +1,4 @@
-//! Validation at the command boundary, without restricting URL schemes.
+//! Validation of browser command arguments.
 
 use super::{BrowserInsets, EvalWorld};
 use serde_json::Value;
@@ -33,23 +33,6 @@ pub(super) fn slot(args: &Value) -> Result<&str, String> {
         return Err("slot must be non-empty and cannot be an overlay or #frame header".into());
     }
     Ok(slot)
-}
-
-pub(super) fn url(args: &Value) -> Result<&str, String> {
-    let url = string(args, "url")?;
-    let scheme = url.split_once(':').map(|(scheme, _)| scheme).unwrap_or("");
-    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-        || !scheme
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-        || !scheme
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-    {
-        return Err("url must be non-empty, have a valid scheme followed by ':', and contain no whitespace or control characters".into());
-    }
-    Ok(url)
 }
 
 pub(super) fn insets(args: &Value) -> Result<BrowserInsets, String> {

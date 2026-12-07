@@ -1,6 +1,9 @@
 //! Exercises the real command dispatcher and queued callback task in an isolated app.
 
-use super::AppWindow;
+use super::{
+    AppWindow,
+    browser::{BrowserFocusEffect, BrowserSurface, FrameVisibility},
+};
 use crate::{
     browser::{
         BrowserEvent, BrowserManager, BrowserPageState, BrowserPageUpdate, BrowserRect,
@@ -8,9 +11,7 @@ use crate::{
     },
     mods,
 };
-use gpui::{
-    Entity, Focusable, KeyBinding, KeyDownEvent, Keystroke, TestAppContext, VisualTestContext,
-};
+use gpui::{Entity, KeyBinding, KeyDownEvent, Keystroke, TestAppContext, VisualTestContext};
 use gpui::{div, point, prelude::*, px, size};
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
@@ -99,12 +100,12 @@ impl AppWindow {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> FakeBrowserHost {
-        self.close_browsers();
+        self.browser.close();
         let (sender, receiver) = async_channel::unbounded::<BrowserEvent>();
         let host = FakeBrowserHost::new(sender);
         host.enable_native_views();
-        self.browser = BrowserManager::new(Box::new(host.clone()));
-        self.start_browser_events(receiver, window, cx);
+        self.browser = BrowserSurface::new(BrowserManager::new(Box::new(host.clone())));
+        self.browser.start_events(receiver, window, cx);
         host
     }
 }
@@ -292,24 +293,16 @@ fn assert_native_view_focus(view: &Entity<AppWindow>, cx: &mut VisualTestContext
         .focused_native_view()
         .expect("browser.focus must focus the attached native view");
     view.update_in(cx, |this, window, cx| {
-        assert!(
-            this.browser_views["docs"]
-                .view
-                .focus_handle(cx)
-                .is_focused(window)
-        );
+        assert!(this.browser.is_view_focused("docs", window, cx));
+        assert_eq!(this.browser.focused_slot(window, cx), Some("main"));
         this.focused_block = Some("mod-focus".into());
         this.focus.focus(window, cx);
     });
     assert_eq!(platform_window.focused_native_view(), None);
     platform_window.simulate_native_view_focused(native_view_id);
     view.update_in(cx, |this, window, cx| {
-        assert!(
-            this.browser_views["docs"]
-                .view
-                .focus_handle(cx)
-                .is_focused(window)
-        );
+        assert!(this.browser.is_view_focused("docs", window, cx));
+        assert_eq!(this.browser.focused_slot(window, cx), Some("main"));
     });
     draw(cx);
     assert!(view.read_with(cx, |this, _| this.focused_block.is_none()));
@@ -513,9 +506,22 @@ fn assert_hidden_tab_swap(
 }
 
 fn assert_content_mask(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
-    let bounds = Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
+    let (sender, _receiver) = async_channel::unbounded();
+    let host = FakeBrowserHost::new(sender);
+    let mut surface = BrowserSurface::new(BrowserManager::new(Box::new(host)));
+    view.update_in(cx, |_, window, cx| {
+        let reply = surface.run_command(
+            window,
+            "browser.attach",
+            &json!({"id":"mask", "slot":"main"}),
+            &mut None,
+            cx,
+        );
+        assert_eq!(reply, (Some(json!({"ok": true})), BrowserFocusEffect::None));
+    });
     for offset in [0., 80.] {
-        bounds.borrow_mut().clear();
+        surface.clear_bounds();
+        let measure = surface.measure_slot("main").unwrap();
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             div()
                 .relative()
@@ -528,17 +534,17 @@ fn assert_content_mask(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
                         .left(px(offset))
                         .w(px(40.))
                         .h(px(40.))
-                        .child(AppWindow::browser_measure_canvas("main", bounds.clone())),
+                        .child(measure),
                 )
         });
-        assert_eq!(bounds.borrow().contains_key("main"), offset == 0.);
-        view.update_in(cx, |this, window, _| {
-            this.browser_bounds
-                .borrow_mut()
-                .clone_from(&bounds.borrow());
-            this.reconcile_browser_frame(window);
+        cx.update(|window, _| {
+            assert_eq!(surface.has_measured_bounds("main"), offset == 0.);
+            surface.reconcile_frame(FrameVisibility {
+                window_visible: window.is_visible(),
+                overlay_visible: false,
+            });
             assert_visible(
-                "docs",
+                "mask",
                 if offset == 0. {
                     None
                 } else {
@@ -841,12 +847,8 @@ fn assert_pane_close(
     platform_window.simulate_native_view_focused(native_id);
     draw(cx);
     view.update_in(cx, |this, window, cx| {
-        assert!(
-            this.browser_views["pane"]
-                .view
-                .focus_handle(cx)
-                .is_focused(window)
-        );
+        assert!(this.browser.is_view_focused("pane", window, cx));
+        assert_eq!(this.browser.focused_slot(window, cx), pane.as_str());
         assert_eq!(this.focused_pane.as_deref(), pane.as_str());
         assert!(this.focused_block.is_none());
     });
@@ -1096,6 +1098,7 @@ fn browser_window(cx: &mut TestAppContext) {
     assert_layout_lifecycle(&view, cx, &host);
     assert_pane_props(&view, cx);
     assert_layout_detaches_all_views(&view, cx, &host);
+    assert_close_cancels_event_task(&view, cx);
     attach(&view, cx, json!({"id":"docs", "slot":"other"}));
     host.calls.borrow_mut().clear();
     let platform_window = cx.platform_test_window();
@@ -1127,6 +1130,24 @@ fn browser_window(cx: &mut TestAppContext) {
     );
     assert_eq!(mods::shared("browser.state.docs"), None);
     assert_ephemeral_not_saved(&saved);
+}
+
+fn assert_close_cancels_event_task(view: &Entity<AppWindow>, cx: &mut VisualTestContext) {
+    let (sender, receiver) = async_channel::unbounded();
+    view.update_in(cx, |this, window, cx| {
+        this.browser.start_events(receiver, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!sender.is_closed());
+    view.update_in(cx, |this, _, _| {
+        this.browser.close();
+        this.browser.close();
+    });
+    cx.run_until_parked();
+    assert!(
+        sender.is_closed(),
+        "closing the surface must stop its event task"
+    );
 }
 
 fn assert_ephemeral_not_saved(saved: &[u8]) {

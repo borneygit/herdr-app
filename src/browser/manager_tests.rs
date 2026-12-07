@@ -103,22 +103,7 @@ fn attach_rebind_navigates_before_mutating_and_rolls_back_on_failure() {
 }
 
 #[test]
-fn arguments_accept_file_and_about_urls_and_reject_invalid_shapes() {
-    for url in [
-        "http://example.test",
-        "https://example.test",
-        "file:///tmp/a.html",
-        "about:blank",
-    ] {
-        assert_eq!(args::url(&json!({"url": url})).unwrap(), url);
-    }
-    for value in [
-        json!({"url": ""}),
-        json!({"url": "no-scheme"}),
-        json!({"url": "http://bad path"}),
-    ] {
-        assert!(args::url(&value).is_err(), "accepted {value}");
-    }
+fn insets_accept_only_nonnegative_known_edges() {
     assert!(args::insets(&json!({"insets": {"top": 2.5}})).is_ok());
     for value in [
         json!({"insets": null}),
@@ -141,13 +126,158 @@ fn arguments_reject_boundary_ids_slots_and_required_types() {
     }
     assert!(args::id(&json!({})).is_err());
     assert!(args::slot(&json!({})).is_err());
-    assert!(args::url(&json!({})).is_err());
     assert!(args::id(&json!({"id": 1})).is_err());
     assert!(args::slot(&json!({"slot": false})).is_err());
-    assert!(args::url(&json!({"url": "http://bad\u{0}path"})).is_err());
     assert!(args::insets(&json!({"insets": []})).is_err());
     assert!(args::insets(&json!({"insets": {"top": "1"}})).is_err());
     assert!(args::insets(&json!({"insets": {"top": null}})).is_err());
+}
+
+#[test]
+fn url_validation_preserves_command_argument_error_priority() {
+    const SYNTAX_ERROR: &str = "url must be non-empty, have a valid scheme followed by ':', and contain no whitespace or control characters";
+    let (sender, _receiver) = async_channel::unbounded();
+    let host = FakeBrowserHost::new(sender);
+    let mut manager = BrowserManager::new(Box::new(host.clone()));
+    assert_eq!(
+        manager.command("browser.navigate", &json!({"id": "docs"})),
+        Err("url must be a string".into())
+    );
+    for url in [json!(null), json!(42), json!(false)] {
+        assert_eq!(
+            manager.command("browser.navigate", &json!({"id": "docs", "url": url})),
+            Err("url must be a string".into())
+        );
+        assert_eq!(
+            manager.command(
+                "browser.attach",
+                &json!({"id": "docs", "slot": "main", "url": url, "insets": null, "hidden": "yes"})
+            ),
+            Err("url must be a string".into())
+        );
+    }
+    for url in ["", "bad", "http://bad path"] {
+        assert_eq!(
+            manager.command("browser.attach", &json!({"id": "docs", "url": url})),
+            Err("slot must be a string".into())
+        );
+        assert_eq!(
+            manager.command("browser.navigate", &json!({"id": "docs", "url": url})),
+            Err(SYNTAX_ERROR.into())
+        );
+        assert_eq!(
+            manager.command(
+                "browser.attach",
+                &json!({"id": "docs", "slot": "main", "url": url, "insets": null, "hidden": "yes"})
+            ),
+            Err(SYNTAX_ERROR.into())
+        );
+        assert_eq!(
+            manager.command(
+                "browser.attach",
+                &json!({"id": "docs", "slot": "main", "url": url, "hidden": "yes"})
+            ),
+            Err(SYNTAX_ERROR.into())
+        );
+    }
+    for url in ["http://", "custom+scheme:page"] {
+        assert_eq!(
+            manager.command("browser.navigate", &json!({"id": "docs", "url": url})),
+            Err("unknown browser id \"docs\"".into())
+        );
+        assert_eq!(
+            manager.command("browser.attach", &json!({"id": "docs", "url": url})),
+            Err("slot must be a string".into())
+        );
+        assert_eq!(
+            manager.command(
+                "browser.attach",
+                &json!({"id": "docs", "slot": "main", "url": url, "insets": null, "hidden": "yes"})
+            ),
+            Err("insets must be an object".into())
+        );
+        assert_eq!(
+            manager.command(
+                "browser.attach",
+                &json!({"id": "docs", "slot": "main", "url": url, "hidden": "yes"})
+            ),
+            Err("hidden must be a boolean".into())
+        );
+    }
+    assert!(host.calls.borrow().is_empty());
+}
+
+#[test]
+fn command_urls_reject_syntax_parse_and_scheme_errors_before_calling_host() {
+    let (sender, _receiver) = async_channel::unbounded();
+    let host = FakeBrowserHost::new(sender);
+    let mut manager = BrowserManager::new(Box::new(host.clone()));
+    manager
+        .command("browser.attach", &json!({"id": "docs", "slot": "main"}))
+        .unwrap();
+    host.calls.borrow_mut().clear();
+    for (url, error) in [
+        (
+            "",
+            "url must be non-empty, have a valid scheme followed by ':', and contain no whitespace or control characters",
+        ),
+        (
+            "bad",
+            "url must be non-empty, have a valid scheme followed by ':', and contain no whitespace or control characters",
+        ),
+        (
+            "http://bad path",
+            "url must be non-empty, have a valid scheme followed by ':', and contain no whitespace or control characters",
+        ),
+        ("http://", "invalid browser URL: empty host"),
+        (
+            "custom+scheme:page",
+            "browser URL scheme \"custom+scheme\" is not allowed",
+        ),
+    ] {
+        for name in ["browser.navigate", "browser.attach"] {
+            assert_eq!(
+                manager.command(name, &json!({"id": "docs", "slot": "main", "url": url})),
+                Err(error.into()),
+                "{name}: {url:?}"
+            );
+        }
+    }
+    assert!(host.calls.borrow().is_empty());
+}
+
+#[test]
+fn command_urls_accept_supported_schemes_for_attach_and_navigate() {
+    let (sender, _receiver) = async_channel::unbounded();
+    let host = FakeBrowserHost::new(sender);
+    let mut manager = BrowserManager::new(Box::new(host.clone()));
+    for url in [
+        "http://example.test",
+        "https://example.test",
+        "file:///path/that/does/not/exist.html",
+        "about:blank",
+    ] {
+        manager
+            .command(
+                "browser.attach",
+                &json!({"id": "docs", "slot": "main", "url": url}),
+            )
+            .unwrap();
+        assert!(matches!(
+            host.calls.borrow().last(),
+            Some(Call::Create { url: created, .. }) if created == url
+        ));
+        manager
+            .command("browser.navigate", &json!({"id": "docs", "url": url}))
+            .unwrap();
+        assert_eq!(
+            host.calls.borrow().last(),
+            Some(&Call::Navigate("docs".into(), url.into()))
+        );
+        manager
+            .command("browser.destroy", &json!({"id": "docs"}))
+            .unwrap();
+    }
 }
 
 #[test]

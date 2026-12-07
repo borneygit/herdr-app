@@ -36,6 +36,7 @@ which shares page globals and cookies; 1 MB result cap); and
 `browser.screenshot {id, path}` saves a PNG of the visible viewport (overwrites existing
 file; relative `path` is resolved by `herdr-app do`; missing parent directories and
 hidden or zero-sized views are rejected).
+If a control command closes before replying, the error is `command closed without a reply`.
 
 `app.check_updates` checks for newer releases on demand, even when automatic
 checks are off. When Settings → Updates finds a version available, use
