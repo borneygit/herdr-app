@@ -2,7 +2,10 @@
 //! and `herdr-app status`: drive a running window from a shell (agents, tests)
 //! over `$HERDR_APP_HOME/herdr-app.sock`, one JSON line each way.
 
-use crate::mods::{self, Request};
+use crate::{
+    commands,
+    mods::{self, Request},
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
@@ -60,10 +63,11 @@ pub fn listen(tx: async_channel::Sender<Request>) {
 
 fn control_timeout(cmd: &Value) -> Duration {
     let long = cmd.get("shot").is_some()
-        || matches!(
-            cmd.get("do").and_then(Value::as_str),
-            Some("browser.eval" | "browser.screenshot")
-        );
+        || cmd
+            .get("do")
+            .and_then(Value::as_str)
+            .and_then(commands::find)
+            .is_some_and(|command| command.long_control_timeout);
     Duration::from_secs(if long { 30 } else { 5 })
 }
 
@@ -80,7 +84,7 @@ fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
             match reply_rx.recv_timeout(timeout) {
                 Ok(reply) => reply,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    json!({ "error": "browser closed / no result" })
+                    json!({ "error": "command closed without a reply" })
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     json!({ "error": "the window did not answer" })
@@ -166,14 +170,17 @@ pub fn client(args: &[String]) -> i32 {
 }
 
 fn normalize_do_args(command: &str, mut args: Value) -> Result<Value, String> {
-    if command == "browser.screenshot"
-        && let Some(path_value) = args.as_object_mut().and_then(|obj| obj.get_mut("path"))
-        && let Some(raw) = path_value.as_str()
-        && !raw.trim().is_empty()
-    {
-        let resolved = std::path::absolute(PathBuf::from(raw))
-            .map_err(|e| format!("cannot resolve screenshot path: {e}"))?;
-        *path_value = Value::String(resolved.to_string_lossy().into_owned());
+    if let (Some(command), Some(object)) = (commands::find(command), args.as_object_mut()) {
+        for arg in command.args.iter().filter(|arg| arg.resolve_cli_path) {
+            if let Some(path_value) = object.get_mut(arg.name)
+                && let Some(raw) = path_value.as_str()
+                && !raw.trim().is_empty()
+            {
+                let resolved = std::path::absolute(raw)
+                    .map_err(|error| format!("cannot resolve {}: {error}", arg.name))?;
+                *path_value = Value::String(resolved.to_string_lossy().into_owned());
+            }
+        }
     }
     Ok(args)
 }
@@ -244,21 +251,80 @@ mod tests {
     }
 
     #[test]
-    fn control_timeout_and_screenshot_path_normalization() {
-        assert_eq!(control_timeout(&json!({ "status": true })), Duration::from_secs(5));
-        assert_eq!(control_timeout(&json!({ "do": "browser.list" })), Duration::from_secs(5));
-        assert_eq!(control_timeout(&json!({ "shot": "/tmp/a.png" })), Duration::from_secs(30));
-        assert_eq!(control_timeout(&json!({ "do": "browser.eval" })), Duration::from_secs(30));
-        assert_eq!(control_timeout(&json!({ "do": "browser.screenshot" })), Duration::from_secs(30));
+    fn control_timeout_follows_command_metadata_and_keeps_top_level_shot_long() {
+        let normal = Duration::from_secs(5);
+        let long = Duration::from_secs(30);
+        assert_eq!(control_timeout(&json!({ "status": true })), normal);
+        assert_eq!(control_timeout(&json!({ "do": "unknown" })), normal);
+        assert_eq!(control_timeout(&json!({ "shot": "/tmp/a.png" })), long);
+        let (long_commands, normal_commands): (Vec<_>, Vec<_>) = commands::COMMANDS
+            .iter()
+            .partition(|command| command.long_control_timeout);
+        assert!(!long_commands.is_empty());
+        assert!(long_commands.len() >= 2);
+        for command in long_commands {
+            assert_eq!(
+                control_timeout(&json!({ "do": command.name })),
+                long,
+                "{}",
+                command.name
+            );
+        }
+        for command in normal_commands {
+            assert_eq!(
+                control_timeout(&json!({ "do": command.name })),
+                normal,
+                "{}",
+                command.name
+            );
+        }
+    }
 
-        let normalized = normalize_do_args("browser.screenshot", json!({ "id": "docs", "path": "shot.png" })).unwrap();
-        let resolved = normalized["path"].as_str().unwrap();
-        assert!(std::path::Path::new(resolved).is_absolute(), "{resolved}");
-        assert!(resolved.ends_with("shot.png"), "{resolved}");
-
-        // Other commands keep their path arguments untouched.
-        let untouched = normalize_do_args("browser.eval", json!({ "id": "docs", "path": "shot.png" })).unwrap();
-        assert_eq!(untouched["path"], "shot.png");
+    #[test]
+    fn normalize_do_args_resolves_only_marked_non_empty_paths() {
+        for command in commands::COMMANDS {
+            let unmarked = json!({ "unmarked": "shot.png" });
+            assert_eq!(
+                normalize_do_args(command.name, unmarked.clone()).unwrap(),
+                unmarked
+            );
+            for arg in command.args {
+                let relative = json!({ arg.name: "shot.png" });
+                if !arg.resolve_cli_path {
+                    assert_eq!(
+                        normalize_do_args(command.name, relative.clone()).unwrap(),
+                        relative
+                    );
+                    continue;
+                }
+                let absolute = json!({
+                    arg.name: std::env::current_dir().unwrap().join("shot.png")
+                });
+                assert_eq!(normalize_do_args(command.name, relative).unwrap(), absolute);
+                assert_eq!(
+                    normalize_do_args(command.name, absolute.clone()).unwrap(),
+                    absolute
+                );
+                for args in [
+                    Value::Null,
+                    json!({}),
+                    json!({arg.name: ""}),
+                    json!({arg.name: "  \t\n"}),
+                    json!({arg.name: 42}),
+                ] {
+                    assert_eq!(normalize_do_args(command.name, args.clone()).unwrap(), args);
+                }
+            }
+            if command.args.iter().all(|arg| !arg.resolve_cli_path) {
+                let args = json!({ "path": "shot.png" });
+                assert_eq!(normalize_do_args(command.name, args.clone()).unwrap(), args);
+            }
+        }
+        let unknown = json!({ "path": "shot.png" });
+        assert_eq!(
+            normalize_do_args("unknown", unknown.clone()).unwrap(),
+            unknown
+        );
     }
 
     #[test]
@@ -266,16 +332,13 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let (req_tx, req_rx) = async_channel::unbounded();
         let handler = std::thread::spawn(move || serve(server, req_tx));
-        (&client)
-            .write_all(b"{\"do\":\"browser.eval\",\"args\":{\"id\":\"docs\",\"script\":\"return 1\"}}\n")
-            .unwrap();
+        (&client).write_all(b"{\"do\":\"tab.select\"}\n").unwrap();
         let req = req_rx.recv_blocking().unwrap();
-        // Drop the reply sender without sending -> simulates browser destroyed mid-eval.
         drop(req);
         let mut line = String::new();
         BufReader::new(&client).read_line(&mut line).unwrap();
         let reply: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(reply["error"], "browser closed / no result");
+        assert_eq!(reply["error"], "command closed without a reply");
         handler.join().unwrap();
     }
 
