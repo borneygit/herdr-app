@@ -323,10 +323,14 @@ fn tab(section: &str) -> Result<KeyBindingContextPredicate, String> {
 /// 0.1.0's words in a keys.json from then (installed once, so still theirs):
 /// projects became spaces, contexts tabs, the start popup the new tab.
 pub(crate) fn current(action: &str) -> String {
+    current_with_lookup(action, |name| crate::commands::find(name).is_some())
+}
+
+fn current_with_lookup(action: &str, exists: impl Fn(&str) -> bool) -> String {
     if action == "mod.open:start" {
         return "tab.new".into();
     }
-    let command = |a: &str| crate::commands::find(a.split_once(':').map_or(a, |(n, _)| n)).is_some();
+    let command = |name: &str| exists(name.split_once(':').map_or(name, |(prefix, _)| prefix));
     for (old, new) in [("project.", "space."), ("context.", "tab.")] {
         if let Some(rest) = action.strip_prefix(old) {
             let renamed = format!("{new}{rest}");
@@ -623,43 +627,132 @@ mod tests {
     #[test]
     fn normalize_key_chord_uses_the_native_grammar_and_labels() {
         use super::normalize_key_chord;
-        use gpui::OperatingSystem;
+        use gpui::OperatingSystem::{Linux, Mac, Windows};
         use serde_json::json;
 
+        for (os, raw, normalized, label) in [
+            (
+                Linux,
+                "secondary-T f2 ctrl--",
+                "ctrl-shift-t f2 ctrl--",
+                "Ctrl ⇧ T, F2, Ctrl -",
+            ),
+            (Mac, "cmd-shift-P", "shift-platform-p", "⇧⌘P"),
+            (
+                Windows,
+                "win-pageup super-pagedown",
+                "platform-pageup platform-pagedown",
+                "Super Page Up, Super Page Down",
+            ),
+            (
+                Mac,
+                "fn-escape secondary-pageup pagedown",
+                "fn-escape platform-pageup pagedown",
+                "FnEsc, ⌘Page Up, Page Down",
+            ),
+            (
+                Linux,
+                "shift-alt-ctrl-escape",
+                super::ESCAPE_HATCH,
+                "Ctrl Alt ⇧ Esc",
+            ),
+            (
+                Mac,
+                "SHIFT-secondary-K CTRL-S",
+                "shift-platform-k ctrl-shift-s",
+                "⇧⌘K, ⌃⇧S",
+            ),
+            (
+                Mac,
+                "CMD-shift-k ctrl-shift-s",
+                "shift-platform-k ctrl-shift-s",
+                "⇧⌘K, ⌃⇧S",
+            ),
+            (Linux, "shift-secondary-k", "ctrl-shift-k", "Ctrl ⇧ K"),
+            (Linux, "CTRL--", "ctrl--", "Ctrl -"),
+            (
+                Mac,
+                "secondary-k ctrl-shift-s",
+                "platform-k ctrl-shift-s",
+                "⌘K, ⌃⇧S",
+            ),
+            (
+                Linux,
+                "secondary-k ctrl-shift-s",
+                "ctrl-k ctrl-shift-s",
+                "Ctrl K, Ctrl ⇧ S",
+            ),
+            (
+                Mac,
+                "fn-cmd-SHIFT-alt-ctrl-a",
+                "ctrl-alt-shift-platform-fn-a",
+                "⌃⌥⇧⌘FnA",
+            ),
+            (
+                Linux,
+                "ctrl-alt-shift-super-fn-a",
+                "ctrl-alt-shift-platform-fn-a",
+                "Ctrl Alt ⇧ Super Fn A",
+            ),
+            (Mac, "alt-e->é", "alt-e", "⌥E"),
+            (
+                Mac,
+                "ctrl alt shift cmd fn",
+                "control alt shift platform function",
+                "⌃, ⌥, ⇧, ⌘, Fn",
+            ),
+            (
+                Linux,
+                "ctrl alt shift super fn",
+                "control alt shift platform function",
+                "Ctrl, Alt, ⇧, Super, Fn",
+            ),
+            (
+                Mac,
+                "escape pageup pagedown",
+                "escape pageup pagedown",
+                "Esc, Page Up, Page Down",
+            ),
+            (
+                Linux,
+                "escape pageup pagedown",
+                "escape pageup pagedown",
+                "Esc, Page Up, Page Down",
+            ),
+        ] {
+            assert_eq!(
+                normalize_key_chord(raw, os),
+                json!({"ok": true, "normalized": normalized, "label": label, "error": null}),
+                "{os:?} {raw}",
+            );
+        }
         assert_eq!(
-            normalize_key_chord("secondary-T f2 ctrl--", OperatingSystem::Linux),
-            json!({"ok": true, "normalized": "ctrl-shift-t f2 ctrl--", "label": "Ctrl ⇧ T, F2, Ctrl -", "error": null}),
+            normalize_key_chord(super::ESCAPE_HATCH, Linux)["normalized"],
+            "ctrl-alt-shift-escape",
         );
         assert_eq!(
-            normalize_key_chord("cmd-shift-P", OperatingSystem::Mac),
-            json!({"ok": true, "normalized": "shift-platform-p", "label": "⇧⌘P", "error": null}),
-        );
-        assert_eq!(
-            normalize_key_chord("win-pageup super-pagedown", OperatingSystem::Windows),
-            json!({"ok": true, "normalized": "platform-pageup platform-pagedown", "label": "Super Page Up, Super Page Down", "error": null}),
-        );
-        assert_eq!(
-            normalize_key_chord("fn-escape secondary-pageup pagedown", OperatingSystem::Mac),
-            json!({"ok": true, "normalized": "fn-escape platform-pageup pagedown", "label": "FnEsc, ⌘Page Up, Page Down", "error": null}),
-        );
-        assert_eq!(
-            normalize_key_chord("shift-alt-ctrl-escape", OperatingSystem::Linux),
-            json!({"ok": true, "normalized": super::ESCAPE_HATCH, "label": "Ctrl Alt ⇧ Esc", "error": null}),
-        );
-        assert_eq!(
-            normalize_key_chord("  \t", OperatingSystem::Linux),
+            normalize_key_chord("  \t", Linux),
             json!({"ok": false, "normalized": null, "label": null, "error": "key shortcut cannot be empty"}),
         );
-        let malformed = normalize_key_chord("hyper-a", OperatingSystem::Linux);
-        assert_eq!(malformed["ok"], json!(false));
-        assert_eq!(malformed["normalized"], json!(null));
-        assert_eq!(malformed["label"], json!(null));
-        assert!(
-            malformed["error"]
-                .as_str()
-                .unwrap()
-                .contains("Invalid keystroke")
-        );
+        for raw in [
+            "hyper-a",
+            "ctrl-alt-shift-platform-fn-a",
+            "ctrl-platform-a",
+            "control-function-a",
+            "ctrl-a hyper-b",
+        ] {
+            let chord = normalize_key_chord(raw, Linux);
+            assert_eq!(chord["ok"], false, "{raw}: {chord}");
+            assert!(chord["normalized"].is_null(), "{raw}: {chord}");
+            assert!(chord["label"].is_null(), "{raw}: {chord}");
+            assert!(
+                chord["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Invalid keystroke"),
+                "{raw}: {chord}",
+            );
+        }
     }
 
     #[test]
@@ -696,8 +789,18 @@ mod tests {
     fn keys_from_0_1_0_mean_the_same_now() {
         assert_eq!(super::current("project.select:2"), "space.select:2");
         assert_eq!(super::current("context.new"), "tab.new");
+        assert_eq!(super::current("context.new:start"), "tab.new:start");
+        assert_eq!(super::current("project.new"), "space.new");
+        assert_eq!(super::current("project.new:start"), "space.new:start");
         assert_eq!(super::current("mod.open:start"), "tab.new");
         assert_eq!(super::current("pane.zoom"), "pane.zoom");
+        assert_eq!(super::current("project.editor.save"), "project.editor.save");
+        assert_eq!(
+            super::current_with_lookup("project.focus", |name| {
+                matches!(name, "project.focus" | "space.focus")
+            }),
+            "project.focus"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -886,12 +989,18 @@ mod tests {
     #[gpui::test]
     fn escape_hatch_cannot_be_rebound_with_reordered_modifiers(cx: &mut gpui::TestAppContext) {
         use serde_json::json;
-        for keys in [super::ESCAPE_HATCH, "shift-alt-ctrl-escape"] {
-            let text = json!({"global": {keys: "app.help"}}).to_string();
+        for (keys, action) in [
+            (super::ESCAPE_HATCH, "app.help"),
+            ("shift-alt-ctrl-escape", "app.help"),
+            ("ALT-Shift-CTRL-ESCAPE", "app.help"),
+            ("shift-ctrl-alt-escape", "app.reset"),
+        ] {
+            let text = json!({"global": {keys: action}}).to_string();
             let error = cx.read(|cx| super::parse(&text, cx)).unwrap_err();
             assert!(error.contains("reserved"), "{error}");
             let result = cx.read(|cx| super::validate_keys_text(&text, cx));
             assert_eq!(result["loadable"], false, "{result}");
+            assert_eq!(result["entries"][0]["keys"], keys);
             assert_eq!(result["entries"][0]["normalized"], super::ESCAPE_HATCH);
             assert!(
                 result["entries"][0]["error"]
@@ -946,10 +1055,6 @@ mod tests {
             (r#"{"global":{"ctrl-a":"not-a-command"}}"#, "unknown action"),
             (r#"{"global":{"ctrl-a":"browser.list"}}"#, "control-only"),
             (
-                r#"{"global":{"ctrl-a":{"command":"app.help","args":null}}}"#,
-                "args",
-            ),
-            (
                 r#"{"global":{"shift-alt-ctrl-escape":"app.help"}}"#,
                 "reserved",
             ),
@@ -995,10 +1100,12 @@ mod tests {
         assert_eq!(object_error["ok"], json!(false));
         assert!(object_error["error"].as_str().unwrap().contains("args"));
 
-        let malformed = cx.read(|cx| super::validate_keys_text("{", cx));
-        assert_eq!(malformed["loadable"], json!(false));
-        assert_eq!(malformed["ok"], json!(false));
-        assert_eq!(malformed["entries"], json!([]));
+        for text in ["{", r#"{"global":{"ctrl-a":42}}"#] {
+            let malformed = cx.read(|cx| super::validate_keys_text(text, cx));
+            assert_eq!(malformed["loadable"], json!(false), "{text}: {malformed}");
+            assert_eq!(malformed["ok"], json!(false), "{text}: {malformed}");
+            assert_eq!(malformed["entries"], json!([]), "{text}: {malformed}");
+        }
 
         let malformed = cx.read(|cx| {
             super::validate_keys_text(
@@ -1021,20 +1128,57 @@ mod tests {
                 .contains("unknown section")
         );
 
-        let bad_field = cx.read(|cx| {
-            super::validate_keys_text(
-                r#"{"global":{"ctrl-a":{"command":"app.help","extra":true}}}"#,
-                cx,
-            )
-        });
-        assert_eq!(bad_field["loadable"], true);
-        assert_eq!(bad_field["ok"], false);
-        assert!(
-            bad_field["entries"][0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("unknown key binding field")
-        );
+        for (action, diagnostic) in [
+            (json!({"args":{}}), "command must be a string"),
+            (
+                json!({"command":"editor.save","args":{}}),
+                "unknown key binding command",
+            ),
+            (
+                json!({"command":"app.unknown"}),
+                "unknown key binding command",
+            ),
+            (
+                json!({"command":"app.help","extra":true}),
+                "unknown key binding field",
+            ),
+            (
+                json!({"command":"app.help","args":[]}),
+                "args must be an object",
+            ),
+            (
+                json!({"command":"app.help","args":1}),
+                "args must be an object",
+            ),
+            (
+                json!({"command":"app.help","args":"sidebar"}),
+                "args must be an object",
+            ),
+            (
+                json!({"command":"app.help","args":null}),
+                "args must be an object",
+            ),
+            (
+                json!({"command":"layout.select","args":{"stack":"s","child":"c","keep":true}}),
+                "unknown argument",
+            ),
+        ] {
+            let text = json!({"global":{"ctrl-a":action}}).to_string();
+            let result = cx.read(|cx| super::validate_keys_text(&text, cx));
+            assert_eq!(result["loadable"], true, "{text}: {result}");
+            assert_eq!(result["ok"], false, "{text}: {result}");
+            assert!(
+                result["error"].as_str().unwrap().contains(diagnostic),
+                "{text}: {result}",
+            );
+            assert!(
+                result["entries"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(diagnostic),
+                "{text}: {result}",
+            );
+        }
     }
 
     #[gpui::test]
