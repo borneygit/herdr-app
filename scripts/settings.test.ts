@@ -2,6 +2,22 @@ import { test, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
 import * as shortcuts from "../defaults/frame/settings/shortcuts.js";
 
+function fixtureChord(keys: string) {
+  const fixtures = new Map([
+    ["ctrl-alt-shift-escape", ["ctrl-alt-shift-escape", platform === "macos" ? "⌃⌥⇧Esc" : "Ctrl Alt ⇧ Esc"]],
+    ["shift-ctrl-alt-escape", ["ctrl-alt-shift-escape", "Ctrl Alt ⇧ Esc"]],
+    ["secondary-a", platform === "macos" ? ["platform-a", "⌘A"] : ["ctrl-a", "Ctrl A"]],
+    ["secondary-b", platform === "macos" ? ["platform-b", "⌘B"] : ["ctrl-b", "Ctrl B"]],
+    ["cmd-a", ["platform-a", "⌘A"]],
+    ["cmd-b", ["platform-b", "⌘B"]],
+    ["cmd-ctrl-a", ["ctrl-platform-a", "⌃⌘A"]],
+    ["ctrl-cmd-a", ["ctrl-platform-a", "⌃⌘A"]],
+  ]);
+  if (!keys.trim()) return { ok: false, normalized: null, label: null, error: "key shortcut cannot be empty" };
+  const [normalized, label] = fixtures.get(keys) ?? [keys, keys];
+  return { ok: true, normalized, label, error: null };
+}
+
 // What a click in the Settings window writes to settings.json, without a window or a core.
 const source = await readFile(new URL("../defaults/frame/settings/main.js", import.meta.url), "utf8");
 // settings.json as the mod sees it through readTextFile / writeTextFile.
@@ -148,67 +164,19 @@ const values: Record<string, any> = {
     while (captureWaiters.length) captureWaiters.shift()?.(null);
   },
   defaultKeysText: () => '{"global":{"ctrl-a":"app.help"}}',
+  normalizeKeyChord: fixtureChord,
   validateKeysText: (text: string) => {
-    let root: Record<string, Record<string, unknown>>;
-    try { root = JSON.parse(text); }
-    catch (error) { return { ok: false, loadable: false, error: String(error), entries: [] }; }
-    const known = new Set(["app.help", "app.reset", "space.new", "space.focus", "tab.new", "terminal", "terminal.search", "layout.toggle", "layout.show", "layout.hide", "layout.resize", "layout.select"]);
-    const modifiers = new Map([["ctrl", "ctrl"], ["control", "ctrl"], ["alt", "alt"], ["shift", "shift"], ["cmd", "platform"], ["super", "platform"], ["win", "platform"], ["platform", "platform"], ["fn", "fn"], ["function", "fn"]]);
-    const normalize = (keys: string) => {
-      const raw = keys.split(/\s+/u).filter(Boolean);
-      if (!raw.length) return null;
-      const out: string[] = [];
-      for (const stroke of raw) {
-        const parts = stroke.toLowerCase().split("-");
-        const held = new Set<string>();
-        const key = parts.pop();
-        if (!key) return null;
-        for (const part of parts) {
-          const modifier = part === "secondary" ? (platform === "macos" ? "platform" : "ctrl") : modifiers.get(part);
-          if (!modifier) return null;
-          held.add(modifier);
-        }
-        out.push([...["ctrl", "alt", "shift", "platform", "fn"].filter((modifier) => held.has(modifier)), key].join("-"));
-      }
-      return out.join(" ");
-    };
-    const allowedArgs: Record<string, Set<string>> = {
-      "layout.toggle": new Set(["id"]),
-      "layout.show": new Set(["id"]),
-      "layout.hide": new Set(["id"]),
-      "layout.resize": new Set(["id", "px", "weight"]),
-      "layout.select": new Set(["stack", "child"]),
-    };
+    const root: Record<string, Record<string, unknown>> = JSON.parse(text);
     const entries = Object.entries(root).flatMap(([section, bindings]) => Object.entries(bindings).map(([keys, action]) => {
-      const object = action && typeof action === "object" && !Array.isArray(action) ? action as Record<string, unknown> : null;
-      const command = typeof action === "string" ? action.split(":", 1)[0] : typeof object?.command === "string" ? object.command : "";
-      const normalized = normalize(keys);
-      const empty = !keys.trim();
+      const { normalized, label } = fixtureChord(keys);
       const reserved = normalized === "ctrl-alt-shift-escape";
-      const validSection = section === "global" || section === "terminal" || section.startsWith("layout:") || section.startsWith("mod:");
-      const isKnownAction = typeof action === "string"
-        ? action.startsWith("send:") || action === "terminal" || known.has(command) || command.includes(".")
-        : Boolean(object && typeof object.command === "string" && (known.has(command) || command.includes(".")));
-      let malformedObject: string | undefined;
-      if (object) {
-        if (Object.keys(object).some((field) => field !== "command" && field !== "args")) malformedObject = "unknown object field";
-        else if (Object.hasOwn(object, "args")) {
-          const objArgs = object.args;
-          if (!objArgs || typeof objArgs !== "object" || Array.isArray(objArgs)) malformedObject = "args must be an object";
-          else if (allowedArgs[command] && Object.keys(objArgs).some((key) => !allowedArgs[command].has(key))) malformedObject = "unknown argument";
-        }
-      }
-      const error = !validSection ? `unknown section ${section}`
-        : empty ? "key shortcut cannot be empty"
-        : !normalized ? "Invalid keystroke"
-          : malformedObject ? malformedObject
-            : reserved ? "ctrl-alt-shift-escape is reserved for resetting Herdr"
-              : !isKnownAction ? `unknown action ${String(command)}` : undefined;
-      const loadable = validSection && !reserved && isKnownAction && (empty || Boolean(normalized));
-      return { section, keys, normalized, error, loadable };
+      const malformedArgs = action && typeof action === "object" && "args" in action && action.args === null;
+      const error = reserved ? "ctrl-alt-shift-escape is reserved for resetting Herdr"
+        : malformedArgs ? "args must be an object" : null;
+      return { section, keys, normalized, label, resolvedAction: action, error, reserved };
     }));
-    const errors = entries.filter((entry) => entry.error).map((entry) => entry.error!);
-    return { ok: errors.length === 0, loadable: entries.every((entry) => entry.loadable), error: errors.join("; ") || null, entries };
+    const errors = entries.flatMap(({ error }) => error ? [error] : []);
+    return { ok: errors.length === 0, loadable: !entries.some(({ reserved }) => reserved), error: errors.join("; ") || null, entries };
   },
   commands: () => [
     "app.help", "app.reset", "space.new", "tab.new", "terminal.search",
@@ -670,27 +638,6 @@ test("Keyboard loads and reloads shortcuts, searches live, and never writes", as
     delete otherLayouts.withSidebar;
     shown.name = "example";
     cleanup();
-  }
-});
-
-test("Keyboard validator stub mirrors native empty, alias, and action contracts", () => {
-  platform = "macos";
-  try {
-    const empty = values.validateKeysText('{"global":{"   ":"app.help"}}');
-    expect(empty.loadable).toBe(true);
-    expect(empty.entries[0]).toMatchObject({ error: "key shortcut cannot be empty" });
-    expect(values.validateKeysText('{"global":{"   ":"not-a-command"}}').loadable).toBe(false);
-    const send = values.validateKeysText('{"global":{"secondary-a":"send:x"}}');
-    expect(send.ok).toBe(true);
-    expect(send.entries[0]).toMatchObject({ normalized: "platform-a", error: undefined });
-    expect(values.validateKeysText('{"global":{"ctrl-a hyper-b":"app.help"}}')).toMatchObject({ ok: false, loadable: false });
-    expect(values.validateKeysText('{"global":{"ctrl-a":"not-a-command"}}').loadable).toBe(false);
-    expect(values.validateKeysText('{"unknown":{"ctrl-a":"app.help"}}').loadable).toBe(false);
-    expect(values.validateKeysText('{"global":{"ctrl-alt-shift-escape":"app.help"}}').loadable).toBe(false);
-    expect(values.validateKeysText('{"global":{"shift-ctrl-alt-escape":"app.reset"}}').loadable).toBe(false);
-    expect(values.validateKeysText('{"global":{"ctrl-a":{"command":"layout.select","args":{"stack":"s","child":"c","keep":true}}}}').ok).toBe(false);
-  } finally {
-    platform = "linux";
   }
 });
 
@@ -1249,6 +1196,7 @@ test("Keyboard records live keystrokes, validates conflicts inline, cancels safe
     const draft = harness.view.shortcutEdits["global:cmd-a"];
     expect(draft.keys).toBe("cmd-b");
     expect(draft.keysInput.value()).toBe("cmd-b");
+    expect([...renderedItems(control(harness.tree(), "st-keys-edit-label")!)]).toContain("⌘B");
     expect(draft.conflict?.message).toContain("cmd-b");
     expect(control(harness.tree(), "st-keys-edit-conflict")).toBeDefined();
     expect(control(harness.tree(), "st-keys-edit-replace")).toBeDefined();

@@ -68,7 +68,7 @@ fn mod_text_selection_stays_in_its_shell_root(cx: &mut TestAppContext) {
         cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
-        let copied = cx.update(|window, cx| TextSelection::selected_text(window, cx));
+        let copied = cx.update(TextSelection::selected_text);
         assert!(copied.contains("CENTER first block"), "{copied:?}");
         assert!(copied.contains("CENTER middle block"), "end {end:?}: {copied:?}");
         assert!(copied.contains("CENTER second block"), "end {end:?}: {copied:?}");
@@ -77,7 +77,7 @@ fn mod_text_selection_stays_in_its_shell_root(cx: &mut TestAppContext) {
             assert!(copied.contains("CENTER plain text"), "{copied:?}");
         }
         cx.simulate_mouse_move(neighbor.center(), None, Modifiers::default());
-        assert_eq!(cx.update(|window, cx| TextSelection::selected_text(window, cx)), copied);
+        assert_eq!(cx.update(TextSelection::selected_text), copied);
     }
 }
 
@@ -623,6 +623,20 @@ fn describe_with_values(
             .get("props")
             .and_then(|props| props["section"].as_str())
             == Some("keyboard");
+    if keyboard {
+        let os = match values
+            .get("window")
+            .and_then(|window| window["platform"].as_str())
+        {
+            Some("macos") => gpui::OperatingSystem::Mac,
+            Some("windows") => gpui::OperatingSystem::Windows,
+            _ => gpui::OperatingSystem::Linux,
+        };
+        cx.set_platform_info(gpui::PlatformInfo {
+            os,
+            target: gpui::PlatformTarget::Native,
+        });
+    }
     if entry == "frame/settings" {
         values.insert("unavailableLayoutOptions".into(), json!({}));
     }
@@ -1132,7 +1146,7 @@ export default class Demo extends View {
         context.update(|window, cx| window.draw(cx).clear(cx));
         click(&mut context, 48.);
         context.simulate_keystrokes(select_all);
-        let text = context.update(|window, cx| TextSelection::selected_text(window, cx));
+        let text = context.update(TextSelection::selected_text);
         if literal {
             assert!(text.contains(r#"hello <b>bold</b> <span title="*a* &amp;">text</span>"#), "{text:?}");
             assert!(text.contains("<div>\n*b* &amp;\n</div>"), "{text:?}");
@@ -1465,19 +1479,19 @@ fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let keys = r#"{
-        "global": {"ctrl-a":"app.help", "secondary-b":"send:fixture text", "ctrl-c":"tab.new"},
+        "global": {"ctrl-a":"app.help", "secondary-b":"send:fixture text", "ctrl-c":"context.new", "ctrl-p":"project.new:notes"},
         "terminal": {"ctrl-a":"terminal.search"},
         "layout:main": {"ctrl-c":{"command":"layout.show", "args":{"id":"sidebar"}}},
         "layout:other": {"ctrl-e":"terminal"},
-        "mod:editor": {"ctrl-a":"editor.save"}
+        "mod:editor": {"ctrl-a":"project.editor.save"}
     }"#;
     for platform in ["linux", "windows", "macos"] {
         let values = keyboard_values(platform, keys, None);
         let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
-        let secondary_key = if platform == "macos" {
-            "⌘B"
+        let (secondary_key, escape_hatch) = if platform == "macos" {
+            ("⌘B", "⌃⌥⇧Esc")
         } else {
-            "Ctrl B"
+            ("Ctrl B", "Ctrl Alt ⇧ Esc")
         };
         for needle in [
             "st-s-keyboard",
@@ -1488,6 +1502,10 @@ fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
             "st-keys-edit-global-ctrl-a",
             "st-keys-remove-global-ctrl-a",
             "app.help",
+            "tab.new",
+            "space.new",
+            "space new notes",
+            "project.editor.save",
             "global · Send text",
             "fixture text",
             "terminal · Command",
@@ -1499,6 +1517,7 @@ fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
             "Overridden by layout:main",
             "Overridden in focus: terminal, mod:editor",
             secondary_key,
+            escape_hatch,
         ] {
             assert!(
                 tree.contains(needle),
@@ -1506,6 +1525,8 @@ fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
             );
         }
         assert!(!tree.contains("st-keys-scope-issues"), "{platform}: {tree}");
+        assert!(!tree.contains("context.new"), "{platform}: {tree}");
+        assert!(!tree.contains("project.new"), "{platform}: {tree}");
         assert!(
             !tree.contains("st-keys-edit-global-ctrl-alt-shift-escape"),
             "{platform}: reserved escape hatch must hide edit: {tree}"
@@ -1515,6 +1536,55 @@ fn settings_keyboard_lists_shortcuts_on_each_platform(cx: &mut TestAppContext) {
             "{platform}: reserved escape hatch must hide remove: {tree}"
         );
     }
+}
+
+#[gpui::test]
+fn settings_keyboard_uses_native_chords_for_search_and_drafts(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let keys = r#"{"global":{"secondary-w":"app.help","secondary-shift-w":"tab.new"}}"#;
+    for query in ["shift+cmd+w", "cmd shift w", "⇧⌘W"] {
+        let setup = format!("this.shortcutInput.set_value({query:?});");
+        let tree = describe_with_values(
+            cx,
+            &staged,
+            "frame/settings",
+            keyboard_values("macos", keys, None),
+            Some(&setup),
+        )
+        .unwrap();
+        assert!(
+            tree.contains("tab.new") && !tree.contains("app.help"),
+            "{query}: {tree}"
+        );
+    }
+
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "frame/settings",
+        keyboard_values("macos", keys, None),
+        Some(
+            r#"
+            this.newShortcut({}, { notify() {} });
+            const render = this.render;
+            this.render = function(cx) {
+                const draft = this.shortcutEdits["new:"];
+                draft.keys = "CMD-W";
+                draft.action = "tab.new";
+                draft.refreshIssue();
+                return render.call(this, cx);
+            };
+        "#,
+        ),
+    )
+    .unwrap();
+    assert!(tree.contains("st-keys-edit-label"), "{tree}");
+    assert_eq!(tree.matches("⇧⌘W").count(), 2, "{tree}");
+    assert!(
+        tree.contains("Conflicts with secondary-shift-w (tab.new) in global"),
+        "{tree}"
+    );
 }
 
 #[gpui::test]
