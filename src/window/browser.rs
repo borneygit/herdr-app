@@ -293,7 +293,7 @@ impl AppWindow {
         };
         let mut focus_changed = self.focused_block.take().is_some();
         if let Some(slot) = self.browser.slot(&id).map(str::to_owned) {
-            let pane = slot.strip_suffix(VIEW).unwrap_or(&slot);
+            let pane = pane_presentation::pane_id_from_view_slot(&slot);
             if (self.model.tab_of(pane).is_some()
                 || terminal_block(self.shown_chrome(), Some(pane)).is_some())
                 && self.focused_pane.as_deref() != Some(pane)

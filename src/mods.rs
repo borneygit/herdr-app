@@ -1141,8 +1141,10 @@ fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot)
             PANE_VIEWS.with_borrow(|views| {
                 for pane in panes.as_array_mut().into_iter().flatten() {
                     let id = pane["pane"].as_str().unwrap_or_default();
-                    let view = views.get(&format!("{id}#swap")).and_then(|v| v.upgrade())
-                        .or_else(|| views.get(id).and_then(|v| v.upgrade()));
+                    let view =
+                        crate::window::pane_presentation::lookup_pane_terminal_view(id, |slot| {
+                            views.get(slot).and_then(|view| view.upgrade())
+                        });
                     if let Some(view) = view {
                         pane["scroll"] = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
                     }

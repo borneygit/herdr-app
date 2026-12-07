@@ -42,7 +42,8 @@ fn covered_pane_deadline(cx: &mut gpui::TestAppContext) {
         this.model.add_space("space", "test", "/", super::Tab::new("tab", "", "a", "probe-a"));
         this.sync(window, cx);
         this.live.insert("replacement".into(), serde_json::json!({"state": "live"}));
-        this.swapped.insert("a".into(), "replacement".into());
+        this.presentation
+            .show_terminal("a", Some("replacement"), |_| true, |_| None);
         this.sync(window, cx);
     });
     cx.run_until_parked();
