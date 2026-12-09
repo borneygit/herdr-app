@@ -111,31 +111,29 @@ Keep `master` strictly identical to `upstream/master` and replay local fork patc
 
 ## Step 6 (Optional) — Clean macOS build and `Herdr.app` replacement
 
-Execute only on macOS (`uname -s == Darwin`) when explicitly requested or confirmed after Step 5.
+Execute only on macOS for an explicitly authorized install. Pin the verified target commit (`git rev-parse "<target>^{commit}"`). Resolve the destination from the launcher symlink ending in `/Contents/MacOS/Herdr`, else an existing `/Applications/Herdr.app`, else `$HOME/Applications/Herdr.app`. Confirm the commit, destination, replacement impact and backup/rollback with the user **before** they quit the app. Installation does not authorize pushing, quitting Herdr or editing personal configuration.
 
-1. **Isolated release build**:
-   - Create a staging directory `STAGE=$(mktemp -d "${TMPDIR:-/tmp}/herdr-app-build-XXXXXX")` and add a detached worktree at `WT="$STAGE/worktree"`: `git worktree add --detach "$WT" "<target>"`.
-   - Confirm `$REPO_ROOT/vendor/ghostty/build.zig.zon` exists, replace empty `$WT/vendor/ghostty` with a symlink to `$REPO_ROOT/vendor/ghostty` (`crates/ghostty-sys/build.rs` places Zig build artifacts under Cargo's `OUT_DIR`, keeping the main checkout clean).
-   - Build inside `$WT` and resolve the actual artifact path from Cargo JSON output (some host Cargo wrappers ignore `CARGO_TARGET_DIR` and always write to `./target`):
-     `REL_BIN=$(cd "$WT" && unset HERDR_APP_RELEASE HERDR_RELEASES_URL && ZIG="$ZIG_BIN" cargo build --release --locked --bin herdr-app --message-format=json | python3 -c 'import sys,json; [print(d["executable"]) for d in map(json.loads, sys.stdin) if d.get("reason")=="compiler-artifact" and d.get("executable")]')`
-   - **Keep `HERDR_APP_RELEASE` and `HERDR_RELEASES_URL` unset** so the built-in self-updater stays disabled and cannot overwrite this fork with official releases.
-   - Verify binary freshness before packaging: confirm `otool -l "$REL_BIN"` `LC_UUID` differs from the currently installed `Herdr.app` (when the commit changed), and inspect binary bytes via Python (`Path(rel_bin).read_bytes()`) rather than `strings | grep -q` under `set -o pipefail` (which can fail with SIGPIPE `141`). If untracked files existed under `defaults/mods/`, `defaults/icons/`, or `defaults/frame/` in `$REPO_ROOT`, confirm none of their relative paths appear in `$REL_BIN`.
-   - Always clean up on exit (even on build failure): `git worktree remove --force "$WT"`, `git worktree prune`, and `rm -rf "$STAGE"`.
-2. **Resolve target `.app` location**:
-   - If `$HOME/.local/bin/herdr-app` is a symlink ending in `/Contents/MacOS/Herdr`, use its enclosing `.app`.
-   - Else if `/Applications/Herdr.app` exists, use `/Applications/Herdr.app`.
-   - Else use `$HOME/Applications/Herdr.app`.
-3. **Package and sign**:
-   - Read the macOS bundle structure and `Info.plist` template from `scripts/package` (do not invoke `scripts/package` directly because it sets `HERDR_APP_RELEASE=1`).
-   - Assemble `$STAGE/Herdr.app` with `$REL_BIN` (`Contents/MacOS/Herdr`), `assets/icons/Herdr.icns`, `LICENSE`, `THIRD-PARTY-NOTICES`, and `Contents/Info.plist` populated with `version` from `Cargo.toml`.
-   - Preserve `LSEnvironment:PATH` from the existing installed `Info.plist` if present; otherwise set it via `/usr/libexec/PlistBuddy` to `$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
-   - Ad-hoc sign and verify: `codesign --force --sign - "$STAGE/Herdr.app"` and `codesign --verify --deep --strict "$STAGE/Herdr.app"`.
-4. **Backup and replace**:
-   - If the target `.app` exists, move it into `$HOME/backups/<YYYY-MM-DD>-herdr-app/` (if that batch directory already exists, use `<YYYY-MM-DD>-<HHMMSS>-herdr-app/`) mirroring its parent path (e.g. `Applications/Herdr.app`), and write `MANIFEST.md` in that batch directory recording original path, previous/new version and commit, and the exact rollback `mv` command.
-   - Install `$STAGE/Herdr.app` into the target location using `ditto` (safe across volumes) or `mv` on the same volume; if installation fails, immediately restore the backed-up `.app` and stop.
-   - Launcher symlink (`$HOME/.local/bin/herdr-app`): update with `ln -sfn "<target-app>/Contents/MacOS/Herdr" "$HOME/.local/bin/herdr-app"` only if the path does not exist or is already a symlink; if it is a regular file or wrapper script, leave it untouched and warn the user.
-   - Register the bundle with `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "<target-app>"`, and restore `$ORIG_BRANCH` if it differed from `<target>`.
-5. **Running process safety**:
-   - **Never kill or signal a running Herdr process.** Check `pgrep -fl "Herdr.app"`; if running, remind the user to quit (`Cmd+Q`) and reopen manually, and note that ad-hoc re-signing may require re-confirming macOS privacy permissions.
+1. **Build and stage while Herdr can still be running.**
+   - Create a private staging directory and a detached worktree at the pinned commit. Link its empty `vendor/ghostty` directory to the clean, initialized submodule at the exact pinned revision. Stop on a mismatch.
+   - Check the target source supports the compile-time `HERDR_DISABLE_UPSTREAM_UPDATE` and runtime `HERDR_APP_NO_UPDATE` guards. If either is missing, report the unsupported guard rather than promising update protection. In the worktree run:
+     ```sh
+     unset HERDR_APP_RELEASE HERDR_RELEASES_URL
+     HERDR_DISABLE_UPSTREAM_UPDATE=1 ZIG="$ZIG_BIN" cargo build --release --locked --bin herdr-app --message-format=json > "$STAGE/build.jsonl"
+     ```
+     Check the exit code and select the `herdr-app` executable from Cargo's `compiler-artifact` records, not a guessed `target/release` path. If Step 1 found untracked embedded assets, check their relative paths are absent with `Path(rel_bin).read_bytes()`.
+   - Assemble the app using the pinned `scripts/package` plist template and resources (icon, `LICENSE`, `THIRD-PARTY-NOTICES`), not the release packaging command. Preserve the installed `LSEnvironment:PATH` or use `$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`. Set the plist string `LSEnvironment:HERDR_APP_NO_UPDATE` to `1` **before** ad-hoc signing. This protects this build; it cannot change the updater in an already running process.
+   - Record the old bundle identity (or absence), pinned commit, staged version and Mach-O UUID (`dwarfdump --uuid` for the host architecture). Sign with `codesign --force --sign -`. Verify `codesign --verify --deep --strict`, read back the plist guard, and run the staged binary with `--version` and `commands` only. Parse the JSON `name` fields: for `custom/main` check `terminal.clear`, `pane.equalize`, `pane.view` and `browser.eval`; for another target choose distinguishing commands from that commit. Record these expected names for the installed and running checks. A valid signature, matching version or total command count alone cannot distinguish the fork from an official build.
 
-*Done when*: the signed `Herdr.app` passes `codesign --verify`, replaces the target with a documented backup in `~/backups/`, temporary worktree/staging directories are removed, and any running-process notice is reported.
+2. **Wait for the target app to quit before replacing it.** Detect the actual target executable, including when launched with arguments; do not match arbitrary processes containing “Herdr”. Never signal the app or core. If already closed, proceed immediately. Otherwise start a single detached installer with a bounded wait, closed stdin and a durable log outside staging. Verify it is waiting, give the user the log path and deadline, and ask them to press `Cmd+Q` and reopen only after `INSTALLED`; no reply in the closed UI is needed. Report `WAITING`, not installed. Recheck both process absence and the recorded destination identity immediately before the swap. On timeout or a changed destination, leave the target untouched and log why.
+
+3. **Swap, verify on disk, then record `INSTALLED`.**
+   - Reserve a unique batch in `~/backups/<date>[-<time>]-herdr-app/`, mirroring the installed path. Prepare the signed bundle on the destination volume (if copied there with `ditto`, verify the copy first). For replacement use an atomic same-volume exchange (macOS `renamex_np` with `RENAME_SWAP`); for first install rename into the still-absent destination. Retain the original intact until verification and backup succeed.
+   - Repeat the staged checks **at the final path**, including exact UUID and expected command names. Keep a regular launcher file untouched and report it; for a missing or symlink launcher, ensure `$HOME/.local/bin/herdr-app` points to the installed executable. Register the verified bundle with `lsregister -f`. If verification or installation fails, restore the original bundle and launcher state (or undo only this new installation if none existed) and report failure.
+   - Verify the old bundle in the backup against its recorded identity. Write `MANIFEST.md` as literal text: include paths, old/new versions and UUIDs, new commit (old commit only if known), expected commands and rollback instructions. To roll back after quitting, first move the new app to an **unused** path, then move the backup into the **absent** target. Never evaluate the rollback commands while writing the manifest: `mv` into an existing `.app` directory nests the bundle and breaks its signature.
+   - Keep the backup and installer log. Remove only this task's worktree and temporary files on success, timeout or failure; transfer ownership of the staged bundle to the waiter before cleaning the build worktree. If recovery fails, keep both bundles and report their paths. Restore `ORIG_BRANCH` if needed.
+
+4. **Verify the first manual reopen.** Until the user reopens the app, report `INSTALLED — restart not verified`. Do not launch their GUI to complete this check. After reopen, match the running executable's device/inode (`lsof -a -p <pid> -d txt`) to the installed executable (`stat -f '%d:%i'`); confirm the on-disk UUID still matches the staged UUID and `commands` still lists the expected names. `commands` describes the binary you invoked, not the running process. If identity changed, report the mismatch; do not infer which updater replaced it without evidence. Ad-hoc signing may require the user to reconfirm macOS privacy permissions.
+
+   If a shortcut still fails on the verified fork, check its command first, then the relevant binding and context in the active app home's `keys.json` against the pinned defaults (`terminal` for `Cmd+K`, `global` for `Cmd+Ctrl+=`). Edited personal keymaps are intentionally preserved. Report a missing or conflicting binding; do not replace the file or equate command presence with a tested keystroke.
+
+*Done when*: report `VERIFIED AFTER REOPEN` only when the live process, installed UUID and fork commands agree. Otherwise report the actual state (`WAITING`, `INSTALLED — restart not verified`, or failure) with the log or backup path needed to continue.
