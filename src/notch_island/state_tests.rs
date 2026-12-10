@@ -209,27 +209,7 @@ fn entry(
 }
 
 fn group(parent: AgentEntry, children: Vec<AgentEntry>) -> ParentGroup {
-    let mut group_status = parent.status.group_status();
-    let mut latest_seq = if parent.status.is_active() {
-        parent.seq
-    } else {
-        0
-    };
-    for c in &children {
-        if let Some(cs) = c.status.group_status() {
-            group_status = Some(match group_status {
-                Some(cur) => cur.max(cs),
-                None => cs,
-            });
-        }
-        latest_seq = latest_seq.max(c.seq);
-    }
-    ParentGroup {
-        parent,
-        children,
-        group_status: group_status.unwrap(),
-        latest_seq,
-    }
+    ParentGroup::from_parts(parent, children).expect("active parent group")
 }
 
 #[test]

@@ -115,35 +115,55 @@ fn reset_island_workspace(this: &mut super::AppWindow, active: bool) {
     this.window_active = active;
 }
 
+struct LiveSpec<'a> {
+    addr: &'a str,
+    status: &'a str,
+    turn: u64,
+    app: &'a str,
+    name: &'a str,
+    parent: Option<&'a str>,
+    seen_turn: u64,
+}
+
+fn live_spec<'a>(
+    addr: &'a str,
+    status: &'a str,
+    turn: u64,
+    app: &'a str,
+    name: &'a str,
+    parent: Option<&'a str>,
+    seen_turn: u64,
+) -> LiveSpec<'a> {
+    LiveSpec {
+        addr,
+        status,
+        turn,
+        app,
+        name,
+        parent,
+        seen_turn,
+    }
+}
+
 fn push_live(
     this: &mut super::AppWindow,
-    entries: &[(
-        &str,
-        &str,
-        u64,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        u64,
-    )],
+    entries: &[LiveSpec<'_>],
     window: &mut gpui::Window,
     cx: &mut gpui::Context<super::AppWindow>,
 ) {
     this.live.clear();
-    for &(addr, status, turn, app, name, parent, seen_turn) in entries {
+    for spec in entries {
         let mut obj = serde_json::json!({
-            "status": status,
-            "turn": turn,
-            "report": { "app": app.unwrap_or("") },
-            "labels": { "herdr.seen": seen_turn.to_string() },
+            "status": spec.status,
+            "turn": spec.turn,
+            "report": { "app": spec.app },
+            "name": spec.name,
+            "labels": { "herdr.seen": spec.seen_turn.to_string() },
         });
-        if let Some(name) = name {
-            obj["name"] = serde_json::json!(name);
-        }
-        if let Some(parent) = parent {
+        if let Some(parent) = spec.parent {
             obj["parent"] = serde_json::json!(parent);
         }
-        this.live.insert(addr.to_owned(), obj);
+        this.live.insert(spec.addr.to_owned(), obj);
     }
     this.tend_terminals(true, window, cx);
 }
@@ -214,24 +234,16 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
         push_live(
             this,
             &[
-                (
+                live_spec(
                     "parent-1",
                     "working",
                     0,
-                    Some("claude-code"),
-                    Some("Claude Lead"),
+                    "claude-code",
+                    "Claude Lead",
                     None,
                     0,
                 ),
-                (
-                    "parent-2",
-                    "working",
-                    0,
-                    Some("codex"),
-                    Some("Codex"),
-                    None,
-                    0,
-                ),
+                live_spec("parent-2", "working", 0, "codex", "Codex", None, 0),
             ],
             window,
             cx,
@@ -242,24 +254,16 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
         push_live(
             this,
             &[
-                (
+                live_spec(
                     "parent-1",
                     "blocked",
                     0,
-                    Some("claude-code"),
-                    Some("Claude Lead"),
+                    "claude-code",
+                    "Claude Lead",
                     None,
                     0,
                 ),
-                (
-                    "parent-2",
-                    "working",
-                    0,
-                    Some("codex"),
-                    Some("Codex"),
-                    None,
-                    0,
-                ),
+                live_spec("parent-2", "working", 0, "codex", "Codex", None, 0),
             ],
             window,
             cx,
@@ -271,16 +275,16 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
         push_live(
             this,
             &[
-                (
+                live_spec(
                     "parent-1",
                     "blocked",
                     0,
-                    Some("claude-code"),
-                    Some("Claude Lead"),
+                    "claude-code",
+                    "Claude Lead",
                     None,
                     0,
                 ),
-                ("parent-2", "done", 1, Some("codex"), Some("Codex"), None, 0),
+                live_spec("parent-2", "done", 1, "codex", "Codex", None, 0),
             ],
             window,
             cx,
@@ -291,25 +295,17 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
         push_live(
             this,
             &[
-                (
+                live_spec(
                     "parent-1",
                     "blocked",
                     0,
-                    Some("claude-code"),
-                    Some("Claude Lead"),
+                    "claude-code",
+                    "Claude Lead",
                     None,
                     0,
                 ),
-                ("parent-2", "done", 1, Some("codex"), Some("Codex"), None, 0),
-                (
-                    "child-1",
-                    "blocked",
-                    0,
-                    Some("pi"),
-                    Some("Sub Pi"),
-                    Some("parent-1"),
-                    0,
-                ),
+                live_spec("parent-2", "done", 1, "codex", "Codex", None, 0),
+                live_spec("child-1", "blocked", 0, "pi", "Sub Pi", Some("parent-1"), 0),
             ],
             window,
             cx,
@@ -351,12 +347,12 @@ fn notch_island_hover_window(cx: &mut gpui::TestAppContext) {
         reset_island_workspace(this, true);
         push_live(
             this,
-            &[(
+            &[live_spec(
                 "parent-1",
                 "working",
                 0,
-                Some("claude-code"),
-                Some("Claude"),
+                "claude-code",
+                "Claude",
                 None,
                 0,
             )],
@@ -451,31 +447,23 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
         push_live(
             this,
             &[
-                (
-                    "parent-1",
-                    "working",
-                    0,
-                    Some("claude-code"),
-                    Some("Claude"),
-                    None,
-                    0,
-                ),
-                (
+                live_spec("parent-1", "working", 0, "claude-code", "Claude", None, 0),
+                live_spec(
                     "child-blocked",
                     "blocked",
                     0,
-                    Some("pi"),
-                    Some("Worker Pi"),
+                    "pi",
+                    "Worker Pi",
                     Some("parent-1"),
                     0,
                 ),
-                ("parent-2", "done", 1, Some("codex"), Some("Codex"), None, 0),
-                (
+                live_spec("parent-2", "done", 1, "codex", "Codex", None, 0),
+                live_spec(
                     "child-done",
                     "done",
                     2,
-                    Some("codex"),
-                    Some("Worker Done"),
+                    "codex",
+                    "Worker Done",
                     Some("parent-1"),
                     1,
                 ),
@@ -556,16 +544,8 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
         push_live(
             this,
             &[
-                (
-                    "parent-1",
-                    "working",
-                    0,
-                    Some("claude-code"),
-                    Some("Claude"),
-                    None,
-                    0,
-                ),
-                ("parent-2", "done", 2, Some("codex"), Some("Codex"), None, 1),
+                live_spec("parent-1", "working", 0, "claude-code", "Claude", None, 0),
+                live_spec("parent-2", "done", 2, "codex", "Codex", None, 1),
             ],
             window,
             cx,
@@ -583,12 +563,12 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
     view.update_in(cx, |this, window, cx| {
         push_live(
             this,
-            &[(
+            &[live_spec(
                 "parent-1",
                 "done",
                 1,
-                Some("claude-code"),
-                Some("Claude"),
+                "claude-code",
+                "Claude",
                 None,
                 0,
             )],
@@ -623,12 +603,12 @@ fn notch_island_settings_window(cx: &mut gpui::TestAppContext) {
         reset_island_workspace(this, false);
         push_live(
             this,
-            &[(
+            &[live_spec(
                 "parent-1",
                 "working",
                 0,
-                Some("claude-code"),
-                Some("Claude"),
+                "claude-code",
+                "Claude",
                 None,
                 0,
             )],
@@ -637,12 +617,12 @@ fn notch_island_settings_window(cx: &mut gpui::TestAppContext) {
         );
         push_live(
             this,
-            &[(
+            &[live_spec(
                 "parent-1",
                 "blocked",
                 0,
-                Some("claude-code"),
-                Some("Claude"),
+                "claude-code",
+                "Claude",
                 None,
                 0,
             )],
@@ -687,12 +667,12 @@ fn notch_island_env_override_window(cx: &mut gpui::TestAppContext) {
         reset_island_workspace(this, false);
         push_live(
             this,
-            &[(
+            &[live_spec(
                 "parent-1",
                 "blocked",
                 0,
-                Some("claude-code"),
-                Some("Claude"),
+                "claude-code",
+                "Claude",
                 None,
                 0,
             )],

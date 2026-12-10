@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::notch_island::{
-    NotchIslandEngine, NotchIslandEvent, NotchIslandHost, NotchIslandSnapshot, ParentGroup,
-    collect_parent_groups,
+    AgentStatus, NotchIslandEngine, NotchIslandEvent, NotchIslandHost, NotchIslandSnapshot,
+    ParentGroup, collect_parent_groups,
 };
 
 pub(super) struct NotchIslandSurface {
@@ -79,6 +79,17 @@ impl NotchIslandSurface {
         }));
     }
 
+    fn apply_transition(
+        &mut self,
+        cx: &mut Context<AppWindow>,
+        mutate: impl FnOnce(&mut NotchIslandEngine, std::time::Instant),
+    ) {
+        let now = cx.background_executor().now();
+        mutate(&mut self.engine, now);
+        self.publish_if_changed();
+        self.arm_timer(cx);
+    }
+
     pub(super) fn sync_and_publish(
         &mut self,
         groups: Vec<ParentGroup>,
@@ -87,11 +98,38 @@ impl NotchIslandSurface {
         allow_peek: bool,
         cx: &mut Context<AppWindow>,
     ) {
-        let now = cx.background_executor().now();
-        self.engine
-            .sync(groups, enabled, app_active, allow_peek, now);
-        self.publish_if_changed();
+        self.apply_transition(cx, |engine, now| {
+            engine.sync(groups, enabled, app_active, allow_peek, now);
+        });
+    }
+
+    pub(super) fn tick(&mut self, cx: &mut Context<AppWindow>) {
+        self.apply_transition(cx, |engine, now| engine.tick(now));
+    }
+
+    pub(super) fn hover_enter(&mut self, cx: &mut Context<AppWindow>) {
+        self.apply_transition(cx, |engine, now| engine.on_hover_enter(now));
+    }
+
+    pub(super) fn hover_leave(&mut self, cx: &mut Context<AppWindow>) {
+        self.apply_transition(cx, |engine, now| engine.on_hover_leave(now));
+    }
+
+    pub(super) fn click_wings(&mut self, cx: &mut Context<AppWindow>) {
+        self.apply_transition(cx, |engine, _| engine.on_click_wings());
+    }
+
+    pub(super) fn collapse_immediate(&mut self, cx: &mut Context<AppWindow>) {
+        self.apply_transition(cx, |engine, _| engine.on_collapse_immediate());
+    }
+
+    pub(super) fn collapse_before_sync(&mut self, cx: &mut Context<AppWindow>) {
+        self.engine.on_collapse_immediate();
         self.arm_timer(cx);
+    }
+
+    pub(super) fn done_addresses(&self) -> Vec<String> {
+        self.engine.done_addresses()
     }
 
     pub(super) fn shutdown(&mut self) {
@@ -124,18 +162,19 @@ impl AppWindow {
     }
 
     pub(super) fn tick_notch_island(&mut self, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
-        self.notch_island.engine.tick(now);
-        self.notch_island.publish_if_changed();
-        self.notch_island.arm_timer(cx);
+        self.notch_island.tick(cx);
     }
 
     pub(crate) fn shutdown_notch_island(&mut self) {
         self.notch_island.shutdown();
     }
 
+    fn is_agent_done(&self, addr: &str) -> bool {
+        AgentStatus::from_model_status(self.model.status(addr)) == Some(AgentStatus::Done)
+    }
+
     fn mark_agent_seen(&mut self, addr: &str, cx: &mut Context<Self>) -> bool {
-        if self.model.status(addr) != Some("done") {
+        if !self.is_agent_done(addr) {
             return false;
         }
         let mut changed = self.model.mark_seen(&[addr.to_owned()]);
@@ -174,34 +213,17 @@ impl AppWindow {
         cx: &mut Context<Self>,
     ) {
         match event {
-            NotchIslandEvent::HoverEnter => {
-                let now = cx.background_executor().now();
-                self.notch_island.engine.on_hover_enter(now);
-                self.notch_island.publish_if_changed();
-                self.notch_island.arm_timer(cx);
-            }
-            NotchIslandEvent::HoverLeave => {
-                let now = cx.background_executor().now();
-                self.notch_island.engine.on_hover_leave(now);
-                self.notch_island.publish_if_changed();
-                self.notch_island.arm_timer(cx);
-            }
-            NotchIslandEvent::ClickWings => {
-                self.notch_island.engine.on_click_wings();
-                self.notch_island.publish_if_changed();
-                self.notch_island.arm_timer(cx);
-            }
+            NotchIslandEvent::HoverEnter => self.notch_island.hover_enter(cx),
+            NotchIslandEvent::HoverLeave => self.notch_island.hover_leave(cx),
+            NotchIslandEvent::ClickWings => self.notch_island.click_wings(cx),
             NotchIslandEvent::ClickOutside | NotchIslandEvent::Escape => {
-                self.notch_island.engine.on_collapse_immediate();
-                self.notch_island.publish_if_changed();
-                self.notch_island.arm_timer(cx);
+                self.notch_island.collapse_immediate(cx);
             }
             NotchIslandEvent::FocusAgent { address } => {
-                self.notch_island.engine.on_collapse_immediate();
-                self.notch_island.arm_timer(cx);
+                self.notch_island.collapse_before_sync(cx);
                 cx.activate(true);
                 window.activate_window();
-                if self.model.status(&address) == Some("done") {
+                if self.is_agent_done(&address) {
                     self.mark_agent_seen(&address, cx);
                 }
                 if self.model.pane_of(&address).is_none() {
@@ -225,7 +247,7 @@ impl AppWindow {
                 }
             }
             NotchIslandEvent::MarkAllDoneSeen => {
-                let addrs = self.notch_island.engine.done_addresses();
+                let addrs = self.notch_island.done_addresses();
                 let mut changed = false;
                 for addr in addrs {
                     changed |= self.mark_agent_seen(&addr, cx);
