@@ -196,7 +196,6 @@ fn query_screens(mtm: MainThreadMarker) -> Vec<ScreenMetrics> {
                 .is_some_and(|main| std::ptr::eq(main, &*screen));
             ScreenMetrics {
                 frame: to_rect(screen.frame()),
-                visible_frame: to_rect(screen.visibleFrame()),
                 safe_area_top: screen.safeAreaInsets().top,
                 aux_top_left: to_rect(screen.auxiliaryTopLeftArea()),
                 aux_top_right: to_rect(screen.auxiliaryTopRightArea()),
