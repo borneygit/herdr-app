@@ -775,7 +775,6 @@ pub fn notch_island_disabled_by_env() -> bool {
 }
 
 impl Person {
-    #[allow(dead_code)] // Wired by #23 (Notch Island host/state engine)
     pub fn notch_island_enabled(&self) -> bool {
         notch_island_enabled_with_env(self.notch_island, std::env::var_os("HERDR_APP_NO_ISLAND").as_deref())
     }

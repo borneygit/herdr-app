@@ -18,6 +18,7 @@ mod links;
 mod model;
 mod mirror;
 mod mirror_sync;
+mod notch_island;
 mod place;
 mod persist;
 #[cfg(any(target_os = "macos", test))]
@@ -232,6 +233,7 @@ fn main() {
                 for w in cx.windows() {
                     if let Some(w) = w.downcast::<window::AppWindow>() {
                         let _ = w.update(cx, |this, window, cx| {
+                            this.shutdown_notch_island();
                             this.drain_documents(window, cx);
                             this.close_mods_now(deadline, window, cx);
                             place::save(window, cx);
