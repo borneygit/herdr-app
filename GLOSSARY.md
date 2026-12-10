@@ -19,3 +19,7 @@ _Avoid_: pane mode, pane swap state, chat overlay
 **Browser Surface**:
 The window-level integration that binds embedded native browser views, slot geometry, focus synchronization, and transient browser state to the app's layout slots without exposing browser internals to the window or control socket.
 _Avoid_: browser glue, webview wrapper, browser widget
+
+**Notch Island**:
+The macOS top-edge live activity surface integrated around the display notch (or centered as a floating pill on notchless screens) that aggregates active workspace parent agents and their live sub-agents, expanding on hover and peeking automatically only when an agent is blocked while the app is not frontmost.
+_Avoid_: dynamic island, toast popup, floating bar, status widget
