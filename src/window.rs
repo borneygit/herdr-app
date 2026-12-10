@@ -9,6 +9,7 @@ mod corners;
 mod dock_badge;
 mod floats;
 mod movable;
+mod notch_island;
 mod pane_drag;
 pub(crate) mod pane_presentation;
 mod pane_size;
@@ -668,6 +669,7 @@ pub struct AppWindow {
     /// Set when `_key_capture` swallowed a keystroke so root `capture_key_down` ignores it.
     key_capture_swallowed: std::cell::Cell<bool>,
     dock_badge: dock_badge::DockBadge,
+    notch_island: notch_island::NotchIslandSurface,
 }
 
 impl AppWindow {
@@ -684,6 +686,7 @@ impl AppWindow {
         mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let (browser, browser_events) = browser::BrowserSurface::for_window(window);
+        let (notch_island, notch_island_events) = notch_island::NotchIslandSurface::for_window();
         let mut w = AppWindow {
             core,
             browser,
@@ -792,6 +795,7 @@ impl AppWindow {
             key_capture: None,
             key_capture_swallowed: std::cell::Cell::new(false),
             dock_badge: dock_badge::DockBadge::default(),
+            notch_island,
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
@@ -834,6 +838,7 @@ impl AppWindow {
                 return false;
             }
             let _ = closing.update(cx, |this, cx| {
+                this.notch_island.shutdown();
                 this.browser.close();
                 this.drain_documents(window, cx);
                 this.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
@@ -845,6 +850,7 @@ impl AppWindow {
         crate::programs::install_icons();
         install_layouts();
         w.browser.start_events(browser_events, window, cx);
+        w.notch_island.start_events(notch_island_events, window, cx);
         let missing = w.load_initial_layout(window, cx);
         #[cfg(target_os = "macos")]
         crate::macos::refresh_menus(cx);
@@ -1223,6 +1229,7 @@ impl AppWindow {
             window.refresh();
         }
         self.sync_dock_badge(); // custom/main: settings also arbitrate badge ownership.
+        self.sync_notch_island(cx);
     }
 
     fn read_config(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
@@ -2368,6 +2375,7 @@ impl AppWindow {
             self.track_launch_view();
         }
         self.sync_dock_badge(); // custom/main: keep attention current even without rendering.
+        self.sync_notch_island(cx);
         self.sync_terminal_padding(cx);
         let m = &self.model;
         let home = home();
@@ -2811,12 +2819,12 @@ impl AppWindow {
             }
             self.tell_term(&t.view, &t.address, cx);
         }
-        self.listed_once = true;
         if changed {
             self.sync(window, cx);
         } else if listed {
             self.publish(cx);
         }
+        self.listed_once = true;
     }
 
     /// Plays the attention sound and, unless the person is looking at that agent,
@@ -5257,6 +5265,7 @@ impl AppWindow {
             } else {
                 self.looked.clear();
                 self.cancel_key_capture();
+                self.sync_notch_island(cx);
             }
             // Tell mods now: render publishes window() too, but a mod it refreshes
             // waits for another frame, which an idle window that just lost focus
@@ -10554,6 +10563,7 @@ export default class Probe extends View {
 
     include!("window/pane_size_tests.rs");
     include!("window/dock_badge_tests.rs");
+    include!("window/notch_island_tests.rs");
 
     /// What a `{"command":"tab.move","args":{"by":-1}}` key runs.
     #[test]
