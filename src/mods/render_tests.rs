@@ -1805,6 +1805,30 @@ fn dock_badge_alert_settings_are_macos_only_and_follow_person(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn notch_island_alert_settings_are_macos_only_and_follow_person(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for platform in ["linux", "windows", "macos"] {
+        for enabled in [true, false] {
+            let mut props = props();
+            props["section"] = json!("alerts");
+            let mut values = fixture(true, props, updates("current", "current"));
+            values.insert("window".into(), json!({"platform": platform}));
+            let setup = if enabled { "this.person = {};" } else { "this.person = {notch_island: false};" };
+            let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(setup)).unwrap();
+            assert!(tree.contains("st-sounds"), "{platform}: {tree}");
+            let dock = tree.lines().position(|line| line.contains("st-dock-badge"));
+            let island = tree.lines().position(|line| line.contains("st-notch-island"));
+            assert_eq!(island.is_some(), platform == "macos", "{platform}: {tree}");
+            if let (Some(dock), Some(island)) = (dock, island) {
+                assert!(island > dock, "{tree}");
+                assert_eq!(tree.lines().nth(island).unwrap().contains("justify_end"), enabled, "{tree}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn settings_sections_and_updates(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let start = Instant::now();

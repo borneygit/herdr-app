@@ -1873,6 +1873,7 @@ export default class Settings extends View {
     ], "Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3.");
     if (window()?.platform !== "macos") return soundCard;
     const dockBadge = this.person.dock_badge !== false;
+    const notchIsland = this.person.notch_island !== false;
     return v_flex().w_full().gap(26)
       .child(soundCard)
       .child(this.group(t, "Dock badge", [
@@ -1884,6 +1885,19 @@ export default class Settings extends View {
             this.change((p) => {
               if (dockBadge) p.dock_badge = false;
               else delete p.dock_badge;
+            }, cx),
+          ),
+        ),
+      ]))
+      .child(this.group(t, "Notch island", [
+        this.row(
+          t,
+          "Show live activity",
+          "Show active workspace agents around the top edge of the screen while they are running.",
+          this.toggle(t, "st-notch-island", notchIsland, (_e, cx) =>
+            this.change((p) => {
+              if (notchIsland) p.notch_island = false;
+              else delete p.notch_island;
             }, cx),
           ),
         ),

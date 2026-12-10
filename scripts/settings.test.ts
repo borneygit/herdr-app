@@ -266,6 +266,38 @@ test("a change writes settings.json, keeping what else it holds", async () => {
   expect(toasts).toEqual([]);
 });
 
+test("Alerts shows Notch island only on macOS and toggles the default setting", async () => {
+  record = true;
+  const view = new Settings();
+  try {
+    for (const nonMacPlatform of ["linux", "windows"] as const) {
+      platform = nonMacPlatform;
+      view.person = {};
+      expect(control(view.alerts({}), "st-notch-island")).toBeUndefined();
+    }
+
+    platform = "macos";
+    resetDisk('{"font_size":15,"dock_badge":false}');
+    view.person = { dock_badge: false };
+    let tree = view.alerts({});
+    const dock = control(tree, "st-dock-badge");
+    const island = control(tree, "st-notch-island");
+    expect(dock).toBeDefined();
+    expect(island).toBeDefined();
+    const ids = Array.from(renderedItems(tree)).flatMap((item) => typeof item === "string" ? [] : item.id ? [item.id] : []);
+    expect(ids.indexOf("st-notch-island")).toBeGreaterThan(ids.indexOf("st-dock-badge"));
+
+    await settled((context) => island!.click!(null, context));
+    expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, dock_badge: false, notch_island: false });
+    tree = view.alerts({});
+    await settled((context) => control(tree, "st-notch-island")!.click!(null, context));
+    expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, dock_badge: false });
+  } finally {
+    record = false;
+    platform = "linux";
+  }
+});
+
 type Choice = (value: string, cx: unknown) => void;
 
 function captureChoice(view: InstanceType<typeof Settings>, render: () => void) {

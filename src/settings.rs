@@ -398,6 +398,9 @@ pub struct Person {
     /// Lets the app own the Dock badge; false leaves it to mods.
     #[serde(skip_serializing_if = "is_true")]
     pub dock_badge: bool,
+    /// Show the macOS Notch Island live activity surface.
+    #[serde(skip_serializing_if = "is_true")]
+    pub notch_island: bool,
     /// The herdr-core to use, when it isn't where Herdr looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -515,6 +518,7 @@ impl Default for Person {
             zoom: 1.0,
             sounds: Sounds::default(),
             dock_badge: true,
+            notch_island: true,
             core: None,
             wsl: None,
             font: None,
@@ -588,6 +592,7 @@ pub struct Settings {
     pub wsl: Option<String>,
     pub sounds: Sounds,
     pub dock_badge: bool,
+    pub notch_island: bool,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -639,6 +644,7 @@ impl Default for Settings {
             wsl: crate::wsl::active().map(str::to_owned),
             sounds: Sounds::default(),
             dock_badge: true,
+            notch_island: true,
         }
     }
 }
@@ -681,6 +687,7 @@ impl Settings {
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
             dock_badge: person.dock_badge,
+            notch_island: person.notch_island,
             clipboard_write: person.clipboard_write,
             copy_on_select: person.copy_on_select,
             minimum_contrast: person.minimum_contrast,
@@ -716,6 +723,11 @@ pub fn rgb(s: &str) -> Rgb {
 }
 
 impl Settings {
+    #[allow(dead_code)] // Wired by #23 (Notch Island host/state engine)
+    pub fn notch_island_enabled(&self) -> bool {
+        notch_island_enabled_with_env(self.notch_island, std::env::var_os("HERDR_APP_NO_ISLAND").as_deref())
+    }
+
     /// Problems an agent should hear about before the file is applied.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -742,6 +754,30 @@ impl Settings {
             out.push(format!("font_size {} is outside 6..72", self.font_size));
         }
         out
+    }
+}
+
+fn env_disables_notch_island(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.to_string_lossy();
+        let value = value.trim();
+        !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+    })
+}
+
+fn notch_island_enabled_with_env(setting: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    setting && !env_disables_notch_island(value)
+}
+
+#[allow(dead_code)] // Wired by #23 (Notch Island host/state engine)
+pub fn notch_island_disabled_by_env() -> bool {
+    env_disables_notch_island(std::env::var_os("HERDR_APP_NO_ISLAND").as_deref())
+}
+
+impl Person {
+    #[allow(dead_code)] // Wired by #23 (Notch Island host/state engine)
+    pub fn notch_island_enabled(&self) -> bool {
+        notch_island_enabled_with_env(self.notch_island, std::env::var_os("HERDR_APP_NO_ISLAND").as_deref())
     }
 }
 
@@ -1370,6 +1406,46 @@ mod tests {
     }
 
     #[test]
+    fn notch_island_defaults_on_and_roundtrips() {
+        let default: Person = serde_json::from_str("{}").unwrap();
+        assert!(default.notch_island);
+        assert!(Settings::default().notch_island);
+        assert!(serde_json::to_value(&default).unwrap().get("notch_island").is_none());
+        for enabled in [false, true] {
+            let person: Person = serde_json::from_value(serde_json::json!({"notch_island": enabled})).unwrap();
+            let saved = serde_json::to_value(&person).unwrap();
+            let restored: Person = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(restored.notch_island, enabled);
+            assert_eq!(saved.get("notch_island"), (!enabled).then_some(&serde_json::Value::Bool(false)));
+            let composed = Settings::compose(&restored, &crate::layout::Look::default(), true);
+            assert_eq!(composed.notch_island, enabled);
+            let effective = serde_json::to_value(composed).unwrap();
+            assert_eq!(effective["notch_island"], enabled);
+            assert_eq!(serde_json::from_value::<Settings>(effective).unwrap().notch_island, enabled);
+        }
+    }
+
+    #[test]
+    fn notch_island_env_override_respects_herdr_app_no_island() {
+        use std::ffi::OsStr;
+        for (raw, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("   "), true),
+            (Some("0"), true),
+            (Some("false"), true),
+            (Some("FALSE"), true),
+            (Some("1"), false),
+            (Some("true"), false),
+            (Some("yes"), false),
+        ] {
+            let value = raw.map(OsStr::new);
+            assert_eq!(notch_island_enabled_with_env(true, value), expected, "{raw:?}");
+            assert!(!notch_island_enabled_with_env(false, value), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn shipped_looks_and_theme_clicks_have_the_same_precedence() {
         use crate::layout::{Node, ThemeChoice};
         let person = Person { font_size: Some(19.0), theme: Some(ThemeChoice::One("moss".into())), ..Person::default() };
@@ -1394,7 +1470,7 @@ mod tests {
     /// settings.json key.
     #[test]
     fn the_guide_explains_every_setting() {
-        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, dock_badge: false, appearance: Appearance::Light, updates: UpdateMode::Off, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
+        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, dock_badge: false, notch_island: false, appearance: Appearance::Light, updates: UpdateMode::Off, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
         let keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
         let guide = include_str!("../defaults/AGENTS.md");
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();
