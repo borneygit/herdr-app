@@ -37,7 +37,6 @@ impl Rect {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ScreenMetrics {
     pub frame: Rect,
-    pub visible_frame: Rect,
     pub safe_area_top: f64,
     pub aux_top_left: Rect,
     pub aux_top_right: Rect,
@@ -180,7 +179,6 @@ mod tests {
     fn mbp_14_screen(x: f64, y: f64, is_main: bool) -> ScreenMetrics {
         ScreenMetrics {
             frame: Rect::new(x, y, 1512.0, 982.0),
-            visible_frame: Rect::new(x, y + 65.0, 1512.0, 884.0),
             safe_area_top: 32.0,
             aux_top_left: Rect::new(x, y + 950.0, 663.0, 32.0),
             aux_top_right: Rect::new(x + 848.0, y + 950.0, 664.0, 32.0),
@@ -191,7 +189,6 @@ mod tests {
     fn external_screen(x: f64, y: f64, width: f64, height: f64, is_main: bool) -> ScreenMetrics {
         ScreenMetrics {
             frame: Rect::new(x, y, width, height),
-            visible_frame: Rect::new(x, y, width, height - 25.0),
             safe_area_top: 0.0,
             aux_top_left: Rect::new(0.0, 0.0, 0.0, 0.0),
             aux_top_right: Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -236,7 +233,6 @@ mod tests {
 
         let mbp16_offset = ScreenMetrics {
             frame: Rect::new(-1728.0, 120.0, 1728.0, 1117.0),
-            visible_frame: Rect::new(-1728.0, 185.0, 1728.0, 1014.0),
             safe_area_top: 38.0,
             aux_top_left: Rect::new(-1728.0, 1199.0, 756.0, 38.0),
             aux_top_right: Rect::new(-756.0, 1199.0, 756.0, 38.0),
@@ -309,7 +305,6 @@ mod tests {
 
         let mbp16_neg = ScreenMetrics {
             frame: Rect::new(-1728.0, -120.0, 1728.0, 1117.0),
-            visible_frame: Rect::new(-1728.0, -55.0, 1728.0, 1014.0),
             safe_area_top: 38.0,
             aux_top_left: Rect::new(-1728.0, 959.0, 756.0, 38.0),
             aux_top_right: Rect::new(-756.0, 959.0, 756.0, 38.0),
@@ -347,7 +342,6 @@ mod tests {
 
         let narrow_notched = ScreenMetrics {
             frame: Rect::new(0.0, 0.0, 240.0, 800.0),
-            visible_frame: Rect::new(0.0, 0.0, 240.0, 768.0),
             safe_area_top: 32.0,
             aux_top_left: Rect::new(0.0, 768.0, 30.0, 32.0),
             aux_top_right: Rect::new(210.0, 768.0, 30.0, 32.0),

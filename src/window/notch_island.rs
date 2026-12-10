@@ -18,6 +18,7 @@ pub(super) struct NotchIslandSurface {
 impl NotchIslandSurface {
     pub(super) fn for_window(window: &Window) -> (Self, async_channel::Receiver<NotchIslandEvent>) {
         let (sender, receiver) = async_channel::unbounded::<NotchIslandEvent>();
+        // Test windows lack a native window handle; skip AppKit NSPanel creation in tests.
         #[cfg(target_os = "macos")]
         let native_window = raw_window_handle::HasWindowHandle::window_handle(window).is_ok();
         #[cfg(not(target_os = "macos"))]
