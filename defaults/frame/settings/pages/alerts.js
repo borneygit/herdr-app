@@ -8,6 +8,7 @@ export const alertsPage = {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
     const dockBadge = this.person.dock_badge !== false;
+    const notchIsland = this.person.notch_island !== false;
     const file = (f) => (f ? div().font_family(MONO).child(f.split(/[\\/]/).pop()) : "Herdr's sound");
     return v_flex().w_full().gap(26)
       .child(this.group(t, "Sounds", [
@@ -53,6 +54,18 @@ export const alertsPage = {
             else delete person.dock_badge;
           }, cx, "dock_badge")),
           "dock_badge",
+        ),
+      ])))
+      .when(window()?.platform === "macos", (el) => el.child(this.group(t, "Notch island", [
+        this.row(
+          t,
+          "Show live activity",
+          "Show active workspace agents around the top edge of the screen while they are running.",
+          this.toggle(t, "st-notch-island", notchIsland, (_e, cx) => this.change((person) => {
+            if (notchIsland) person.notch_island = false;
+            else delete person.notch_island;
+          }, cx, "notch_island")),
+          "notch_island",
         ),
       ])));
   },

@@ -1038,6 +1038,13 @@ What's about the user, never a look:
   that need you (`blocked`) and finished agents you haven't viewed (`done`).
   Settings > Alerts changes it live. Set it to `false` to clear the app's
   badge and let mods control `setBadge` instead. Other platforms ignore it.
+- `notch_island` defaults to `true`: on macOS, it enables the **Notch Island**
+  top-edge live activity surface around the display notch, or a centered
+  floating pill on notchless screens. It tracks active workspace parent agents
+  and live sub-agents, peeking automatically only on background `blocked`
+  events. Settings > Alerts > `Notch island` changes it live. A nonempty
+  `HERDR_APP_NO_ISLAND` overrides it unless the value is `0` or `false`.
+  Other platforms ignore it.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
