@@ -103,6 +103,47 @@ pub(crate) struct NotchIslandSnapshot {
     pub peek: Option<PeekItem>,
 }
 
+impl ParentGroup {
+    pub(crate) fn from_parts(parent: AgentEntry, mut children: Vec<AgentEntry>) -> Option<Self> {
+        if !parent.status.is_active() && children.is_empty() {
+            return None;
+        }
+        children.sort_by(|a, b| {
+            (
+                Reverse(a.status.group_status()),
+                Reverse(a.seq),
+                a.address.as_str(),
+            )
+                .cmp(&(
+                    Reverse(b.status.group_status()),
+                    Reverse(b.seq),
+                    b.address.as_str(),
+                ))
+        });
+        let mut group_status = parent.status.group_status();
+        let mut latest_seq = if parent.status.is_active() {
+            parent.seq
+        } else {
+            0
+        };
+        for child in &children {
+            if let Some(cs) = child.status.group_status() {
+                group_status = Some(match group_status {
+                    Some(cur) => cur.max(cs),
+                    None => cs,
+                });
+            }
+            latest_seq = latest_seq.max(child.seq);
+        }
+        Some(Self {
+            parent,
+            children,
+            group_status: group_status?,
+            latest_seq,
+        })
+    }
+}
+
 fn display_name(addr: &str, app: Option<&str>, live: &HashMap<String, Value>) -> String {
     live.get(addr)
         .and_then(|r| r.get("name"))
@@ -243,45 +284,7 @@ pub(crate) fn collect_parent_groups(
 
     let mut groups: Vec<ParentGroup> = top_parents
         .into_values()
-        .filter_map(|(parent, mut children)| {
-            if !parent.status.is_active() && children.is_empty() {
-                return None;
-            }
-            children.sort_by(|a, b| {
-                (
-                    Reverse(a.status.group_status()),
-                    Reverse(a.seq),
-                    a.address.as_str(),
-                )
-                    .cmp(&(
-                        Reverse(b.status.group_status()),
-                        Reverse(b.seq),
-                        b.address.as_str(),
-                    ))
-            });
-            let mut group_status = parent.status.group_status();
-            let mut latest_seq = if parent.status.is_active() {
-                parent.seq
-            } else {
-                0
-            };
-            for child in &children {
-                if let Some(cs) = child.status.group_status() {
-                    group_status = Some(match group_status {
-                        Some(cur) => cur.max(cs),
-                        None => cs,
-                    });
-                }
-                latest_seq = latest_seq.max(child.seq);
-            }
-            let group_status = group_status?;
-            Some(ParentGroup {
-                parent,
-                children,
-                group_status,
-                latest_seq,
-            })
-        })
+        .filter_map(|(parent, children)| ParentGroup::from_parts(parent, children))
         .collect();
 
     groups.sort_by(|a, b| {
@@ -349,14 +352,18 @@ pub(crate) struct NotchIslandEngine {
 }
 
 impl NotchIslandEngine {
+    fn clear_transient_timers(&mut self) {
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
+        self.peek_expires_at = None;
+        self.peek = None;
+    }
+
     fn reset_hidden(&mut self) {
         self.phase = SurfacePhase::Hidden;
         self.pointer_inside = false;
         self.hovered = false;
-        self.peek = None;
-        self.hover_enter_at = None;
-        self.hover_leave_at = None;
-        self.peek_expires_at = None;
+        self.clear_transient_timers();
     }
 
     pub(crate) fn sync(
@@ -440,10 +447,7 @@ impl NotchIslandEngine {
             self.reset_hidden();
             return;
         }
-        self.hover_enter_at = None;
-        self.hover_leave_at = None;
-        self.peek_expires_at = None;
-        self.peek = None;
+        self.clear_transient_timers();
         if self.phase == SurfacePhase::Expanded {
             self.phase = SurfacePhase::Compact;
             self.hovered = false;
@@ -455,10 +459,7 @@ impl NotchIslandEngine {
     pub(crate) fn on_collapse_immediate(&mut self) {
         self.pointer_inside = false;
         self.hovered = false;
-        self.hover_enter_at = None;
-        self.hover_leave_at = None;
-        self.peek_expires_at = None;
-        self.peek = None;
+        self.clear_transient_timers();
         self.phase = if self.enabled && !self.groups.is_empty() {
             SurfacePhase::Compact
         } else {
