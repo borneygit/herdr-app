@@ -16,9 +16,16 @@ pub(super) struct NotchIslandSurface {
 }
 
 impl NotchIslandSurface {
-    pub(super) fn for_window() -> (Self, async_channel::Receiver<NotchIslandEvent>) {
+    pub(super) fn for_window(window: &Window) -> (Self, async_channel::Receiver<NotchIslandEvent>) {
         let (sender, receiver) = async_channel::unbounded::<NotchIslandEvent>();
-        let host = crate::notch_island::platform_host(sender);
+        #[cfg(target_os = "macos")]
+        let native_window = raw_window_handle::HasWindowHandle::window_handle(window).is_ok();
+        #[cfg(not(target_os = "macos"))]
+        let native_window = {
+            let _ = window;
+            false
+        };
+        let host = crate::notch_island::platform_host(native_window, sender);
         (Self::with_host(host), receiver)
     }
 
