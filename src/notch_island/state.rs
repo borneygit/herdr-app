@@ -60,7 +60,7 @@ impl AgentStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // Fields rendered by macOS host in #24-#26.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub(crate) struct AgentEntry {
     pub address: String,
     pub parent_address: Option<String>,
@@ -73,7 +73,7 @@ pub(crate) struct AgentEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // Fields rendered by macOS host in #24-#26.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub(crate) struct ParentGroup {
     pub parent: AgentEntry,
     pub children: Vec<AgentEntry>,
@@ -82,7 +82,7 @@ pub(crate) struct ParentGroup {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // Fields rendered by macOS host in #24-#26.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub(crate) struct PeekItem {
     pub address: String,
     pub app: Option<String>,
@@ -94,7 +94,7 @@ pub(crate) struct PeekItem {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // Fields rendered by macOS host in #24-#26.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub(crate) struct NotchIslandSnapshot {
     pub phase: SurfacePhase,
     pub top_status: Option<GroupStatus>,

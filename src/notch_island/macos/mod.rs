@@ -1,4 +1,4 @@
-//! macOS AppKit NSPanel host, outside-click monitors, and window activation for Notch Island.
+//! macOS AppKit NSPanel host, dismissal monitors, and window activation for Notch Island.
 
 mod icons;
 mod panel;
@@ -7,7 +7,8 @@ mod view;
 use self::panel::NotchIslandPanel;
 use self::view::NotchIslandView;
 use crate::notch_island::geometry::{
-    DisplayStyle, Rect, ScreenMetrics, compute_compact_layout, compute_peek_layout, select_screen,
+    DisplayStyle, IslandLayout, Rect, ScreenMetrics, compute_compact_layout,
+    compute_expanded_layout, compute_peek_layout, select_screen,
 };
 use crate::notch_island::{NotchIslandEvent, NotchIslandHost, NotchIslandSnapshot, SurfacePhase};
 use block2::RcBlock;
@@ -17,14 +18,27 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions,
-    NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSRunningApplication,
-    NSScreen, NSView, NSWindow,
+    NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventType,
+    NSRunningApplication, NSScreen, NSView, NSWindow,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
+
+const ESCAPE_KEY_CODE: u16 = 53;
+
+fn should_emit_escape(phase: SurfacePhase, key_code: u16) -> bool {
+    phase == SurfacePhase::Expanded && key_code == ESCAPE_KEY_CODE
+}
+
+fn dismiss_monitor_scopes(phase: SurfacePhase) -> (bool, bool) {
+    (
+        matches!(phase, SurfacePhase::Expanded | SurfacePhase::Peeking),
+        phase == SurfacePhase::Expanded,
+    )
+}
 
 pub(super) struct ScreenObserverIvars {
     inner: Weak<RefCell<HostInner>>,
@@ -59,21 +73,19 @@ struct HostInner {
     view: Retained<NotchIslandView>,
     events: async_channel::Sender<NotchIslandEvent>,
     self_weak: Weak<RefCell<HostInner>>,
-    global_monitor: Option<Retained<AnyObject>>,
+    global_mouse_monitor: Option<Retained<AnyObject>>,
+    global_key_monitor: Option<Retained<AnyObject>>,
     local_monitor: Option<Retained<AnyObject>>,
     last_snapshot: NotchIslandSnapshot,
     shutdown_done: bool,
 }
 
 impl HostInner {
-    fn install_outside_click_monitors(&mut self, mtm: MainThreadMarker) {
-        if self.global_monitor.is_some() && self.local_monitor.is_some() {
-            return;
-        }
-        let mask =
+    fn install_dismiss_monitors(&mut self, mtm: MainThreadMarker, include_global_escape: bool) {
+        let mouse_mask =
             NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
 
-        if self.global_monitor.is_none() {
+        if self.global_mouse_monitor.is_none() {
             let weak = self.self_weak.clone();
             let events = self.events.clone();
             let block = RcBlock::new(move |_event: NonNull<NSEvent>| {
@@ -83,18 +95,41 @@ impl HostInner {
                 let Ok(guard) = inner.try_borrow() else {
                     return;
                 };
-                let frame = guard.panel.frame();
-                let pt = NSEvent::mouseLocation();
-                let inside = pt.x >= frame.origin.x
-                    && pt.x <= frame.origin.x + frame.size.width
-                    && pt.y >= frame.origin.y
-                    && pt.y <= frame.origin.y + frame.size.height;
-                if !inside {
+                let frame = to_rect(guard.panel.frame());
+                let point = NSEvent::mouseLocation();
+                if !frame.contains(point.x, point.y) {
                     let _ = events.try_send(NotchIslandEvent::ClickOutside);
                 }
             });
-            self.global_monitor =
-                NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
+            self.global_mouse_monitor =
+                NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mouse_mask, &block);
+        }
+
+        if include_global_escape {
+            if self.global_key_monitor.is_none() {
+                let weak = self.self_weak.clone();
+                let events = self.events.clone();
+                let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    let Ok(guard) = inner.try_borrow() else {
+                        return;
+                    };
+                    // SAFETY: AppKit owns this valid key-down NSEvent throughout the synchronous callback.
+                    let event = unsafe { event_ptr.as_ref() };
+                    if should_emit_escape(guard.last_snapshot.phase, event.keyCode()) {
+                        let _ = events.try_send(NotchIslandEvent::Escape);
+                    }
+                });
+                self.global_key_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::KeyDown,
+                    &block,
+                );
+            }
+        } else if let Some(monitor) = self.global_key_monitor.take() {
+            // SAFETY: AppKit returned this token when the global key monitor was installed. It is removed once.
+            unsafe { NSEvent::removeMonitor(&monitor) };
         }
 
         if self.local_monitor.is_none() {
@@ -105,7 +140,17 @@ impl HostInner {
                 let event = unsafe { event_ptr.as_ref() };
                 if let Some(inner) = weak.upgrade()
                     && let Ok(guard) = inner.try_borrow()
+                    && matches!(
+                        guard.last_snapshot.phase,
+                        SurfacePhase::Expanded | SurfacePhase::Peeking
+                    )
                 {
+                    if event.r#type() == NSEventType::KeyDown {
+                        if should_emit_escape(guard.last_snapshot.phase, event.keyCode()) {
+                            let _ = events.try_send(NotchIslandEvent::Escape);
+                        }
+                        return event_ptr.as_ptr();
+                    }
                     let panel_win: &NSWindow = &guard.panel;
                     let event_win = event.window(mtm);
                     let is_our_panel = event_win
@@ -117,27 +162,35 @@ impl HostInner {
                 }
                 event_ptr.as_ptr()
             });
-            // SAFETY: The block always returns `event_ptr.as_ptr()`, which is the valid incoming NSEvent,
-            // and never swallows clicks inside Herdr.
-            self.local_monitor =
-                unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
+            // SAFETY: The block always returns the valid incoming event pointer unchanged,
+            // observing Escape and outside clicks without swallowing key input from focused views.
+            self.local_monitor = unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    mouse_mask | NSEventMask::KeyDown,
+                    &block,
+                )
+            };
         }
     }
 
-    fn remove_outside_click_monitors(&mut self) {
-        if let Some(monitor) = self.global_monitor.take() {
-            // SAFETY: `monitor` was returned by `addGlobalMonitorForEventsMatchingMask:handler:`.
-            unsafe { NSEvent::removeMonitor(&monitor) };
-        }
-        if let Some(monitor) = self.local_monitor.take() {
-            // SAFETY: `monitor` was returned by `addLocalMonitorForEventsMatchingMask:handler:`.
+    fn remove_dismiss_monitors(&mut self) {
+        for monitor in [
+            self.global_mouse_monitor.take(),
+            self.global_key_monitor.take(),
+            self.local_monitor.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // SAFETY: AppKit returned these tokens when the monitors were installed. Each is removed once.
             unsafe { NSEvent::removeMonitor(&monitor) };
         }
     }
 
     fn hide(&mut self) {
-        self.remove_outside_click_monitors();
+        self.remove_dismiss_monitors();
         self.view.update_compact(None, None, 0);
+        self.panel.setAcceptsMouseMovedEvents(false);
         self.panel.setIgnoresMouseEvents(true);
         self.panel.orderOut(None);
     }
@@ -149,7 +202,6 @@ impl HostInner {
         let phase = self.last_snapshot.phase;
         let top_status = self.last_snapshot.top_status;
         let active_parent_count = self.last_snapshot.active_parent_count;
-        let peek = self.last_snapshot.peek.clone();
         if phase == SurfacePhase::Hidden || active_parent_count == 0 {
             self.hide();
             return;
@@ -160,43 +212,53 @@ impl HostInner {
             return;
         };
 
-        if phase == SurfacePhase::Peeking
-            && let Some(peek) = peek
-        {
-            let peek_layout = compute_peek_layout(screen);
-            let panel_rect = to_ns_rect(peek_layout.island.panel_frame);
-            let local_rect = NSRect::new(NSPoint::new(0.0, 0.0), panel_rect.size);
-            let has_shadow = matches!(peek_layout.island.style, DisplayStyle::FloatingPill { .. });
-
-            self.view
-                .update_peek(peek_layout, top_status, active_parent_count, peek);
-            self.panel.setFrame_display(panel_rect, true);
-            self.view.setFrame(local_rect);
-            self.panel.setHasShadow(has_shadow);
-            if has_shadow {
-                self.panel.invalidateShadow();
+        let (layout, effective_phase) = match phase {
+            SurfacePhase::Expanded => {
+                let groups = self.last_snapshot.groups.clone();
+                let expanded = compute_expanded_layout(screen, &groups);
+                let layout = expanded.island;
+                self.view
+                    .update_expanded(expanded, top_status, active_parent_count, groups);
+                (layout, SurfacePhase::Expanded)
             }
-            self.panel.setIgnoresMouseEvents(false);
-            self.panel.orderFrontRegardless();
-            self.install_outside_click_monitors(mtm);
-            return;
+            SurfacePhase::Peeking if let Some(peek) = self.last_snapshot.peek.clone() => {
+                let peek_layout = compute_peek_layout(screen);
+                self.view
+                    .update_peek(peek_layout, top_status, active_parent_count, peek);
+                (peek_layout.island, SurfacePhase::Peeking)
+            }
+            _ => {
+                let layout = compute_compact_layout(screen);
+                self.view
+                    .update_compact(Some(layout), top_status, active_parent_count);
+                (layout, SurfacePhase::Compact)
+            }
+        };
+        self.present(layout);
+        let (install_dismiss, install_escape) = dismiss_monitor_scopes(effective_phase);
+        if install_dismiss {
+            self.install_dismiss_monitors(mtm, install_escape);
+        } else {
+            self.remove_dismiss_monitors();
         }
+    }
 
-        self.remove_outside_click_monitors();
-        let layout = compute_compact_layout(screen);
+    fn present(&self, layout: IslandLayout) {
         let panel_rect = to_ns_rect(layout.panel_frame);
         let local_rect = NSRect::new(NSPoint::new(0.0, 0.0), panel_rect.size);
         let has_shadow = matches!(layout.style, DisplayStyle::FloatingPill { .. });
 
-        self.view
-            .update_compact(Some(layout), top_status, active_parent_count);
-        self.panel.setFrame_display(panel_rect, true);
+        self.panel.setFrame_display(panel_rect, false);
         self.view.setFrame(local_rect);
+        if self.panel.isVisible() {
+            self.view.refresh_hover();
+        }
         self.panel.setHasShadow(has_shadow);
         if has_shadow {
             self.panel.invalidateShadow();
         }
         self.panel.setIgnoresMouseEvents(false);
+        self.panel.setAcceptsMouseMovedEvents(true);
         self.panel.orderFrontRegardless();
     }
 
@@ -233,7 +295,8 @@ impl MacNotchIslandHost {
             view,
             events,
             self_weak: Weak::new(),
-            global_monitor: None,
+            global_mouse_monitor: None,
+            global_key_monitor: None,
             local_monitor: None,
             last_snapshot: NotchIslandSnapshot::default(),
             shutdown_done: false,
@@ -353,4 +416,50 @@ fn query_screens(mtm: MainThreadMarker) -> Vec<ScreenMetrics> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_emit_escape_only_when_expanded_and_escape_key() {
+        assert!(should_emit_escape(SurfacePhase::Expanded, ESCAPE_KEY_CODE));
+
+        for phase in [
+            SurfacePhase::Hidden,
+            SurfacePhase::Compact,
+            SurfacePhase::Peeking,
+        ] {
+            assert!(
+                !should_emit_escape(phase, ESCAPE_KEY_CODE),
+                "Escape must not emit during {phase:?}"
+            );
+        }
+
+        for phase in [
+            SurfacePhase::Hidden,
+            SurfacePhase::Compact,
+            SurfacePhase::Peeking,
+            SurfacePhase::Expanded,
+        ] {
+            for key_code in [0_u16, 36, 49] {
+                assert!(
+                    !should_emit_escape(phase, key_code),
+                    "non-Escape key {key_code} must not emit during {phase:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dismiss_monitor_scopes_match_surface_phase() {
+        assert_eq!(dismiss_monitor_scopes(SurfacePhase::Hidden), (false, false));
+        assert_eq!(
+            dismiss_monitor_scopes(SurfacePhase::Compact),
+            (false, false)
+        );
+        assert_eq!(dismiss_monitor_scopes(SurfacePhase::Peeking), (true, false));
+        assert_eq!(dismiss_monitor_scopes(SurfacePhase::Expanded), (true, true));
+    }
 }

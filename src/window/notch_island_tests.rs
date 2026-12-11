@@ -1,3 +1,7 @@
+use crate::notch_island::geometry::{
+    ExpandedHit, ExpandedLayout, ExpandedRowKind, Rect, ScreenMetrics, compute_expanded_layout,
+    hit_test_expanded,
+};
 use crate::notch_island::{
     AgentStatus, GroupStatus, HOVER_ENTER_DELAY, HOVER_LEAVE_DELAY, NotchIslandEvent,
     PEEK_DURATION, SurfacePhase, fake::FakeNotchIslandHost,
@@ -406,6 +410,13 @@ fn notch_island_hover_window(cx: &mut gpui::TestAppContext) {
     host.emit(NotchIslandEvent::ClickWings);
     cx.run_until_parked();
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Expanded);
+    host.emit(NotchIslandEvent::ClickWings);
+    cx.run_until_parked();
+    assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
+
+    host.emit(NotchIslandEvent::ClickWings);
+    cx.run_until_parked();
+    assert_eq!(host.latest().unwrap().phase, SurfacePhase::Expanded);
     host.emit(NotchIslandEvent::ClickOutside);
     cx.run_until_parked();
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
@@ -416,6 +427,144 @@ fn notch_island_hover_window(cx: &mut gpui::TestAppContext) {
     host.emit(NotchIslandEvent::Escape);
     cx.run_until_parked();
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
+}
+
+fn expanded_layout(snapshot: &crate::notch_island::NotchIslandSnapshot) -> ExpandedLayout {
+    assert_eq!(snapshot.phase, SurfacePhase::Expanded);
+    compute_expanded_layout(
+        &ScreenMetrics {
+            frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+            safe_area_top: 0.0,
+            aux_top_left: Rect::new(0.0, 0.0, 0.0, 0.0),
+            aux_top_right: Rect::new(0.0, 0.0, 0.0, 0.0),
+            is_main: true,
+        },
+        &snapshot.groups,
+    )
+}
+
+#[test]
+fn notch_island_expanded_rows_route_to_the_parent_and_each_visible_child() {
+    run_notch_island_test("notch_island_expanded_rows_window", &[], true);
+}
+
+#[gpui::test]
+fn notch_island_expanded_rows_window(cx: &mut gpui::TestAppContext) {
+    if !running_alone("notch_island_expanded_rows_window") {
+        return;
+    }
+    let (view, cx, host) = notch_island_window_with_layout(
+        cx,
+        true,
+        serde_json::json!({
+            "id": "root",
+            "type": "row",
+            "children": [
+                { "id": "context", "type": "block", "content": { "tab": "active" } },
+                { "id": "agent", "type": "block", "content": { "agent": "focused" } }
+            ]
+        }),
+    );
+    view.update_in(cx, |this, window, cx| {
+        reset_island_workspace(this, false);
+        push_live(
+            this,
+            &[
+                live_spec("parent-1", "working", 0, "claude-code", "Claude", None, 0),
+                live_spec(
+                    "child-blocked",
+                    "blocked",
+                    0,
+                    "pi",
+                    "Pi",
+                    Some("parent-1"),
+                    0,
+                ),
+                live_spec(
+                    "child-done",
+                    "done",
+                    1,
+                    "codex",
+                    "Codex",
+                    Some("parent-1"),
+                    0,
+                ),
+                live_spec("worker-a", "working", 0, "codex", "A", Some("parent-1"), 0),
+                live_spec("worker-b", "working", 0, "codex", "B", Some("parent-1"), 0),
+                live_spec("worker-c", "working", 0, "codex", "C", Some("parent-1"), 0),
+            ],
+            window,
+            cx,
+        );
+    });
+
+    for (target, expected_status, icon_key) in [
+        ("parent-1", "working", "claude"),
+        ("child-blocked", "blocked", "pi"),
+        ("child-done", "idle", "codex"),
+    ] {
+        cx.deactivate_window();
+        assert!(!cx.update(|window, _| window.is_window_active()));
+        view.update_in(cx, |this, _, _| this.model.focus_pane("p2"));
+        host.emit(NotchIslandEvent::ClickWings);
+        cx.run_until_parked();
+        let snapshot = host.latest().unwrap();
+        let group = &snapshot.groups[0];
+        let layout = expanded_layout(&snapshot);
+        assert_eq!(group.children.len(), 5);
+        assert_eq!(layout.rows.len(), 5);
+        assert_eq!(
+            layout.rows[4].kind,
+            ExpandedRowKind::ChildOverflow {
+                group_index: 0,
+                hidden_count: 2
+            }
+        );
+        let entry = std::iter::once(&group.parent)
+            .chain(&group.children)
+            .find(|entry| entry.address == target)
+            .unwrap();
+        let spec = crate::programs::agent_icon_spec(entry.app.as_deref());
+        assert_eq!(spec.key, icon_key);
+        assert!(!crate::programs::icon_bytes(&spec.icon).unwrap().is_empty());
+
+        let row = layout
+            .rows
+            .iter()
+            .find(|row| row.address.as_deref() == Some(target))
+            .unwrap();
+        assert_eq!(row.dismiss_rect.is_some(), target == "child-done");
+        let ExpandedHit::FocusRow { address, .. } =
+            hit_test_expanded(&layout, row.rect.x + 8.0, row.rect.y + 8.0)
+        else {
+            panic!("expected a focusable row for {target}");
+        };
+        host.emit(NotchIslandEvent::FocusAgent { address });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        view.update_in(cx, |this, _, _| {
+            assert_eq!(this.agent.as_deref(), Some(target));
+            assert_eq!(this.model.active_tab().unwrap().id, "t1");
+            assert_eq!(this.model.status(target), Some(expected_status));
+        });
+        assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
+    }
+    let snapshot = host.latest().unwrap();
+    let group = &snapshot.groups[0];
+    assert_eq!(group.parent.status, AgentStatus::Working);
+    assert!(
+        group
+            .children
+            .iter()
+            .any(|child| child.status == AgentStatus::Blocked)
+    );
+    assert_eq!(group.children.len(), 4);
+    assert!(
+        group
+            .children
+            .iter()
+            .all(|child| child.address != "child-done")
+    );
 }
 
 #[test]
@@ -497,18 +646,38 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
     );
 
     // DismissDone on working/blocked is a no-op; DismissDone on child-done removes only child-done.
+    host.emit(NotchIslandEvent::ClickWings);
+    cx.run_until_parked();
+    let layout = expanded_layout(&host.latest().unwrap());
+    let dismiss = layout
+        .rows
+        .iter()
+        .find(|row| row.address.as_deref() == Some("child-done"))
+        .unwrap()
+        .dismiss_rect
+        .unwrap();
+    let ExpandedHit::DismissDone { address, .. } =
+        hit_test_expanded(&layout, dismiss.x + 1.0, dismiss.y + 1.0)
+    else {
+        panic!("expected a dismiss control for child-done");
+    };
     host.emit(NotchIslandEvent::DismissDone {
         address: "parent-1".into(),
     });
     host.emit(NotchIslandEvent::DismissDone {
         address: "child-blocked".into(),
     });
-    host.emit(NotchIslandEvent::DismissDone {
-        address: "child-done".into(),
-    });
+    host.emit(NotchIslandEvent::DismissDone { address });
     cx.run_until_parked();
     let snap = host.latest().unwrap();
+    assert_eq!(snap.phase, SurfacePhase::Expanded);
     assert_eq!(snap.active_parent_count, 2);
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.model.status("parent-1"), Some("working"));
+        assert_eq!(this.model.status("child-blocked"), Some("blocked"));
+        assert_eq!(this.model.status("child-done"), Some("idle"));
+        assert_eq!(this.model.status("parent-2"), Some("done"));
+    });
     assert!(
         !snap.groups[0]
             .children
@@ -545,6 +714,24 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
             this,
             &[
                 live_spec("parent-1", "working", 0, "claude-code", "Claude", None, 0),
+                live_spec(
+                    "child-blocked",
+                    "blocked",
+                    0,
+                    "pi",
+                    "Pi",
+                    Some("parent-1"),
+                    0,
+                ),
+                live_spec(
+                    "child-done",
+                    "done",
+                    3,
+                    "codex",
+                    "Done",
+                    Some("parent-1"),
+                    2,
+                ),
                 live_spec("parent-2", "done", 2, "codex", "Codex", None, 1),
             ],
             window,
@@ -552,12 +739,28 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
         );
         assert_eq!(host.latest().unwrap().active_parent_count, 2);
     });
+    host.emit(NotchIslandEvent::ClickWings);
+    cx.run_until_parked();
+    let layout = expanded_layout(&host.latest().unwrap());
+    let mark_seen = layout.header_action_rect.unwrap();
+    assert_eq!(
+        hit_test_expanded(&layout, mark_seen.x + 1.0, mark_seen.y + 1.0),
+        ExpandedHit::MarkAllDoneSeen,
+    );
     host.emit(NotchIslandEvent::MarkAllDoneSeen);
     cx.run_until_parked();
     let snap = host.latest().unwrap();
+    assert_eq!(snap.phase, SurfacePhase::Expanded);
     assert_eq!(snap.active_parent_count, 1);
     assert_eq!(snap.groups[0].parent.address, "parent-1");
     assert_eq!(snap.groups[0].parent.status, AgentStatus::Working);
+    assert_eq!(snap.groups[0].children.len(), 1);
+    assert_eq!(snap.groups[0].children[0].status, AgentStatus::Blocked);
+    assert!(expanded_layout(&snap).header_action_rect.is_none());
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.model.status("child-done"), Some("idle"));
+        assert_eq!(this.model.status("parent-2"), Some("idle"));
+    });
 
     // When parent-1 finishes while unseen and is dismissed, island transitions to Hidden.
     view.update_in(cx, |this, window, cx| {
@@ -576,6 +779,7 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
             cx,
         );
     });
+    assert_eq!(host.latest().unwrap().phase, SurfacePhase::Expanded);
     host.emit(NotchIslandEvent::MarkAllDoneSeen);
     cx.run_until_parked();
     let snap = host.latest().unwrap();
