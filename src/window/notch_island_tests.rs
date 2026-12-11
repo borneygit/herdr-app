@@ -223,7 +223,7 @@ fn notch_island_grouping_window(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
-fn notch_island_peeks_only_on_background_blocked_and_expires() {
+fn notch_island_peeks_on_background_blocked_and_unseen_done_and_clears_on_focus() {
     run_notch_island_test("notch_island_peek_window", &[], true);
 }
 
@@ -233,6 +233,8 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
         return;
     }
     let (view, cx, host) = notch_island_window(cx, true);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     view.update_in(cx, |this, window, cx| {
         reset_island_workspace(this, true);
         push_live(
@@ -273,9 +275,16 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
             cx,
         );
         assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
+    });
 
-        // Background done & working never auto-peek.
-        this.window_active = false;
+    // Deactivating window updates window_active immediately via observe_window_activation.
+    cx.deactivate_window();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+
+    view.update_in(cx, |this, window, cx| {
+        assert!(!this.window_active);
+
+        // Background already-seen done (turn=1, seen=1 -> idle) neither appears in groups nor peeks.
         push_live(
             this,
             &[
@@ -288,14 +297,16 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
                     None,
                     0,
                 ),
-                live_spec("parent-2", "done", 1, "codex", "Codex", None, 0),
+                live_spec("parent-2", "done", 1, "codex", "Codex", None, 1),
             ],
             window,
             cx,
         );
-        assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
+        let snap = host.latest().unwrap();
+        assert_eq!(snap.phase, SurfacePhase::Compact);
+        assert!(!snap.groups.iter().any(|g| g.parent.address == "parent-2"));
 
-        // Background transition of a sub-agent to blocked triggers Peeking with parent attribution.
+        // Reset parent-2 back to working, then finish in background unseen (turn=2, seen=1) -> Peeking Done.
         push_live(
             this,
             &[
@@ -308,7 +319,49 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
                     None,
                     0,
                 ),
-                live_spec("parent-2", "done", 1, "codex", "Codex", None, 0),
+                live_spec("parent-2", "working", 1, "codex", "Codex", None, 1),
+            ],
+            window,
+            cx,
+        );
+        push_live(
+            this,
+            &[
+                live_spec(
+                    "parent-1",
+                    "blocked",
+                    0,
+                    "claude-code",
+                    "Claude Lead",
+                    None,
+                    0,
+                ),
+                live_spec("parent-2", "done", 2, "codex", "Codex", None, 1),
+            ],
+            window,
+            cx,
+        );
+        let snap = host.latest().unwrap();
+        assert_eq!(snap.phase, SurfacePhase::Peeking);
+        let peek = snap.peek.unwrap();
+        assert_eq!(peek.address, "parent-2");
+        assert_eq!(peek.status, crate::notch_island::GroupStatus::Done);
+        assert_eq!(peek.parent_name, None);
+
+        // Background transition of a sub-agent to blocked preempts Done peek with parent attribution.
+        push_live(
+            this,
+            &[
+                live_spec(
+                    "parent-1",
+                    "blocked",
+                    0,
+                    "claude-code",
+                    "Claude Lead",
+                    None,
+                    0,
+                ),
+                live_spec("parent-2", "done", 2, "codex", "Codex", None, 1),
                 live_spec("child-1", "blocked", 0, "pi", "Sub Pi", Some("parent-1"), 0),
             ],
             window,
@@ -318,6 +371,7 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
         assert_eq!(snap.phase, SurfacePhase::Peeking);
         let peek = snap.peek.unwrap();
         assert_eq!(peek.address, "child-1");
+        assert_eq!(peek.status, crate::notch_island::GroupStatus::Blocked);
         assert_eq!(peek.parent_address.as_deref(), Some("parent-1"));
         assert_eq!(peek.parent_name.as_deref(), Some("Claude Lead"));
     });
@@ -334,6 +388,22 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
     assert_eq!(snap.phase, SurfacePhase::Compact);
     assert_eq!(snap.peek, None);
     assert!(PEEK_DURATION == std::time::Duration::from_millis(3500));
+
+    // Selecting tab t2 (showing only unseen Done parent-2) and activating the window immediately
+    // marks parent-2 seen (idle) via observe_window_activation and removes it from Notch Island.
+    view.update_in(cx, |this, window, cx| {
+        this.model.focus_pane("p2");
+        this.sync(window, cx);
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.is_window_active()));
+    view.update_in(cx, |this, _, _| {
+        assert!(this.window_active);
+        assert_eq!(this.model.status("parent-2"), Some("idle"));
+    });
+    let snap = host.latest().unwrap();
+    assert!(!snap.groups.iter().any(|g| g.parent.address == "parent-2"));
 }
 
 #[test]
@@ -720,8 +790,10 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
     assert_eq!(snap.active_parent_count, 1);
     assert_eq!(snap.groups[0].parent.address, "parent-1");
 
-    // Once the spawned core.call fails against hc::offline, written_seen rolls back cleanly.
+    // Once the spawned core.call fails against hc::offline, written_seen rolls back cleanly;
+    // when the user is no longer looking at parent-2, the next poll restores its "done" status.
     cx.run_until_parked();
+    cx.deactivate_window();
     view.update_in(cx, |this, window, cx| {
         assert!(!this.written_seen.contains_key("parent-2"));
         this.tend_terminals(true, window, cx);

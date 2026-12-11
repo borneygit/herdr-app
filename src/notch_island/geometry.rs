@@ -568,8 +568,12 @@ fn expanded_panel_height(screen: &ScreenMetrics, header_height: f64, lower_heigh
     (header_height + lower_height).min((screen.frame.height - 80.0).max(header_height + 64.0))
 }
 
-pub(crate) fn peek_header_label(_peek: &crate::notch_island::PeekItem) -> &'static str {
-    "Blocked"
+pub(crate) fn peek_header_label(peek: &crate::notch_island::PeekItem) -> &'static str {
+    match peek.status {
+        GroupStatus::Blocked => "Blocked",
+        GroupStatus::Done => "Done",
+        GroupStatus::Working => "Working",
+    }
 }
 
 pub(crate) fn format_peek_subtitle(peek: &crate::notch_island::PeekItem) -> String {
@@ -580,6 +584,10 @@ pub(crate) fn format_peek_subtitle(peek: &crate::notch_island::PeekItem) -> Stri
         (false, true) => space.to_owned(),
         (true, false) => tab.to_owned(),
         (true, true) => String::new(),
+    };
+    let status_note = match peek.status {
+        GroupStatus::Done => "Finished",
+        GroupStatus::Blocked | GroupStatus::Working => "Needs attention",
     };
     if let Some(parent) = peek
         .parent_name
@@ -593,9 +601,9 @@ pub(crate) fn format_peek_subtitle(peek: &crate::notch_island::PeekItem) -> Stri
             format!("Under {parent} · {place}")
         }
     } else if place.is_empty() {
-        "Needs attention".to_owned()
+        status_note.to_owned()
     } else {
-        format!("{place} · Needs attention")
+        format!("{place} · {status_note}")
     }
 }
 
@@ -1071,13 +1079,15 @@ mod tests {
         assert_eq!(clamped_notched.right_wing_rect.width, 20.0);
     }
 
-    fn peek_fixture(
+    fn peek_fixture_with_status(
+        status: GroupStatus,
         space_name: &str,
         tab_name: &str,
         parent_name: Option<&str>,
     ) -> crate::notch_island::PeekItem {
         crate::notch_island::PeekItem {
             address: "agent-1".to_owned(),
+            status,
             app: Some("claude-code".to_owned()),
             name: "Claude Lead".to_owned(),
             space_name: space_name.to_owned(),
@@ -1085,6 +1095,14 @@ mod tests {
             parent_address: parent_name.map(|_| "parent-0".to_owned()),
             parent_name: parent_name.map(str::to_owned),
         }
+    }
+
+    fn peek_fixture(
+        space_name: &str,
+        tab_name: &str,
+        parent_name: Option<&str>,
+    ) -> crate::notch_island::PeekItem {
+        peek_fixture_with_status(GroupStatus::Blocked, space_name, tab_name, parent_name)
     }
 
     #[test]
@@ -1228,6 +1246,19 @@ mod tests {
             format_peek_subtitle(&peek_fixture("", "", None)),
             "Needs attention"
         );
+        assert_eq!(
+            format_peek_subtitle(&peek_fixture_with_status(
+                GroupStatus::Done,
+                "Herdr",
+                "core",
+                None
+            )),
+            "Herdr / core · Finished"
+        );
+        assert_eq!(
+            format_peek_subtitle(&peek_fixture_with_status(GroupStatus::Done, "", "", None)),
+            "Finished"
+        );
     }
 
     #[test]
@@ -1265,6 +1296,14 @@ mod tests {
         ] {
             let label = peek_header_label(&peek);
             assert_eq!(label, "Blocked");
+            assert!(label.len() <= 8, "label {label:?} exceeds 14\" wing budget");
+        }
+        for peek in [
+            peek_fixture_with_status(GroupStatus::Done, "Herdr", "core", None),
+            peek_fixture_with_status(GroupStatus::Done, "Herdr", "core", Some("Claude Lead")),
+        ] {
+            let label = peek_header_label(&peek);
+            assert_eq!(label, "Done");
             assert!(label.len() <= 8, "label {label:?} exceeds 14\" wing budget");
         }
     }

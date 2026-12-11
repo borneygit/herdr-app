@@ -7,6 +7,7 @@ mod host;
 pub(crate) mod icons;
 #[cfg(target_os = "macos")]
 mod macos;
+pub(crate) mod motion;
 mod state;
 #[cfg(test)]
 mod state_tests;

@@ -213,12 +213,12 @@ fn group(parent: AgentEntry, children: Vec<AgentEntry>) -> ParentGroup {
 }
 
 #[test]
-fn engine_peeks_only_on_background_blocked_and_expires_at_3500ms() {
+fn engine_peeks_on_background_blocked_and_unseen_done_and_expires() {
     let t0 = Instant::now();
     let mut engine = NotchIslandEngine::default();
     assert_eq!(engine.snapshot().phase, SurfacePhase::Hidden);
 
-    // Pre-startup blocked item (allow_peek = false) stays Compact.
+    // Pre-startup blocked and done items (allow_peek = false) stay Compact.
     let blocked_parent = group(
         entry(
             "p1",
@@ -230,26 +230,84 @@ fn engine_peeks_only_on_background_blocked_and_expires_at_3500ms() {
         ),
         vec![],
     );
-    engine.sync(vec![blocked_parent.clone()], true, false, false, t0);
+    let startup_done = group(
+        entry("p0", None, Some("pi"), "Startup Pi", AgentStatus::Done, 1),
+        vec![],
+    );
+    engine.sync(
+        vec![blocked_parent.clone(), startup_done.clone()],
+        true,
+        false,
+        false,
+        t0,
+    );
     assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
     assert_eq!(engine.snapshot().peek, None);
 
-    // Foreground blocked transition stays Compact; background working/done stay Compact.
+    // Foreground blocked/done stay Compact; background working stays Compact.
     let p_working = group(
         entry("p2", None, Some("codex"), "Codex", AgentStatus::Working, 2),
         vec![],
     );
-    engine.sync(vec![p_working], true, false, true, t0);
+    engine.sync(vec![p_working.clone()], true, false, true, t0);
     assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
 
     let p_fg_blocked = group(
         entry("p2", None, Some("codex"), "Codex", AgentStatus::Blocked, 3),
         vec![],
     );
-    engine.sync(vec![p_fg_blocked.clone()], true, true, true, t0);
+    let p_fg_done = group(
+        entry("p5", None, Some("pi"), "Foreground Pi", AgentStatus::Done, 3),
+        vec![],
+    );
+    engine.sync(
+        vec![p_fg_blocked.clone(), p_fg_done],
+        true,
+        true,
+        true,
+        t0,
+    );
     assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
 
-    // Background newly blocked child triggers Peeking with parent attribution and 3.5s timer.
+    // Background newly unseen Done triggers Peeking with Done status and expires after 3.5s.
+    let p_bg_done = group(
+        entry("p2", None, Some("codex"), "Codex", AgentStatus::Done, 4),
+        vec![],
+    );
+    engine.sync(vec![p_bg_done.clone()], true, false, true, t0);
+    let snap = engine.snapshot();
+    assert_eq!(snap.phase, SurfacePhase::Peeking);
+    let done_peek = snap.peek.expect("done peek item");
+    assert_eq!(done_peek.address, "p2");
+    assert_eq!(done_peek.status, GroupStatus::Done);
+    assert_eq!(engine.next_deadline(), Some(t0 + PEEK_DURATION));
+
+    // At 3499ms still Peeking; at 3500ms collapses to Compact.
+    engine.tick(t0 + Duration::from_millis(3499));
+    assert_eq!(engine.snapshot().phase, SurfacePhase::Peeking);
+    engine.tick(t0 + PEEK_DURATION);
+    assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
+    assert_eq!(engine.snapshot().peek, None);
+
+    // Reading/marking Done as seen during an active Done peek collapses immediately (Hidden when empty).
+    let p_done_again = group(
+        entry("p6", None, Some("codex"), "Codex 6", AgentStatus::Done, 5),
+        vec![],
+    );
+    engine.sync(vec![p_done_again], true, false, true, t0);
+    assert_eq!(engine.snapshot().phase, SurfacePhase::Peeking);
+    engine.sync(vec![], true, false, true, t0 + Duration::from_millis(200));
+    assert_eq!(engine.snapshot().phase, SurfacePhase::Hidden);
+    assert_eq!(engine.snapshot().peek, None);
+
+    // Blocked preempts an active Done peek immediately; Done does not preempt an active Blocked peek.
+    let p_done_3 = group(
+        entry("p7", None, Some("codex"), "Codex 7", AgentStatus::Done, 6),
+        vec![],
+    );
+    engine.sync(vec![p_done_3.clone()], true, false, true, t0);
+    assert_eq!(engine.snapshot().peek.as_ref().unwrap().status, GroupStatus::Done);
+
     let p_child_blocked = group(
         entry(
             "p3",
@@ -257,7 +315,7 @@ fn engine_peeks_only_on_background_blocked_and_expires_at_3500ms() {
             Some("claude-code"),
             "Lead Claude",
             AgentStatus::Working,
-            4,
+            7,
         ),
         vec![entry(
             "c1",
@@ -265,34 +323,63 @@ fn engine_peeks_only_on_background_blocked_and_expires_at_3500ms() {
             Some("pi"),
             "Worker Pi",
             AgentStatus::Blocked,
-            5,
+            8,
         )],
     );
     engine.sync(
-        vec![p_fg_blocked, p_child_blocked.clone()],
+        vec![p_done_3.clone(), p_child_blocked.clone()],
         true,
         false,
         true,
-        t0,
+        t0 + Duration::from_millis(100),
     );
     let snap = engine.snapshot();
     assert_eq!(snap.phase, SurfacePhase::Peeking);
-    let peek = snap.peek.expect("peek item");
+    let peek = snap.peek.expect("blocked peek item");
     assert_eq!(peek.address, "c1");
+    assert_eq!(peek.status, GroupStatus::Blocked);
     assert_eq!(peek.parent_address.as_deref(), Some("p3"));
     assert_eq!(peek.parent_name.as_deref(), Some("Lead Claude"));
-    assert_eq!(engine.next_deadline(), Some(t0 + PEEK_DURATION));
 
-    // At 3499ms still Peeking; at 3500ms collapses to Compact.
-    engine.tick(t0 + Duration::from_millis(3499));
-    assert_eq!(engine.snapshot().phase, SurfacePhase::Peeking);
-    engine.tick(t0 + PEEK_DURATION);
-    let snap = engine.snapshot();
-    assert_eq!(snap.phase, SurfacePhase::Compact);
-    assert_eq!(snap.peek, None);
-    assert_eq!(engine.next_deadline(), None);
+    // New Done arriving while already Peeking Blocked does NOT preempt the Blocked peek.
+    let p_done_4 = group(
+        entry("p8", None, Some("codex"), "Codex 8", AgentStatus::Done, 9),
+        vec![],
+    );
+    engine.sync(
+        vec![p_done_3, p_child_blocked.clone(), p_done_4],
+        true,
+        false,
+        true,
+        t0 + Duration::from_millis(200),
+    );
+    let peek = engine.snapshot().peek.expect("still peeking blocked");
+    assert_eq!(peek.address, "c1");
+    assert_eq!(peek.status, GroupStatus::Blocked);
 
-    // Background newly blocked parent peeks, and collapses early if resolved or app becomes active.
+    // Same-tick simultaneous Blocked + Done selects Blocked over Done even with lower seq.
+    engine.tick(t0 + Duration::from_millis(100) + PEEK_DURATION);
+    assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
+    let sim_blocked = group(
+        entry("sb", None, Some("claude-code"), "Claude SB", AgentStatus::Blocked, 10),
+        vec![],
+    );
+    let sim_done = group(
+        entry("sd", None, Some("codex"), "Codex SD", AgentStatus::Done, 99),
+        vec![],
+    );
+    engine.sync(
+        vec![sim_blocked, sim_done],
+        true,
+        false,
+        true,
+        t0 + Duration::from_secs(10),
+    );
+    let sim_peek = engine.snapshot().peek.expect("simultaneous peek");
+    assert_eq!(sim_peek.address, "sb");
+    assert_eq!(sim_peek.status, GroupStatus::Blocked);
+
+    // Background newly blocked parent peeks, and collapses early if resolved.
     let p4_blocked = group(
         entry(
             "p4",
@@ -300,7 +387,7 @@ fn engine_peeks_only_on_background_blocked_and_expires_at_3500ms() {
             Some("codex"),
             "Codex 4",
             AgentStatus::Blocked,
-            6,
+            100,
         ),
         vec![],
     );
@@ -309,7 +396,7 @@ fn engine_peeks_only_on_background_blocked_and_expires_at_3500ms() {
         true,
         false,
         true,
-        t0,
+        t0 + Duration::from_secs(15),
     );
     assert_eq!(engine.snapshot().phase, SurfacePhase::Peeking);
     assert_eq!(engine.snapshot().peek.as_ref().unwrap().address, "p4");
@@ -320,7 +407,7 @@ fn engine_peeks_only_on_background_blocked_and_expires_at_3500ms() {
         true,
         false,
         true,
-        t0 + Duration::from_millis(500),
+        t0 + Duration::from_secs(16),
     );
     assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
     assert_eq!(engine.snapshot().peek, None);
@@ -413,7 +500,7 @@ fn engine_setting_toggle_and_done_addresses_avoid_stale_peeks() {
         vec![],
     );
 
-    // Disabled while agent becomes blocked -> Hidden, prev_blocked still recorded.
+    // Disabled while agent becomes blocked -> Hidden, prev_peekable still recorded.
     engine.sync(
         vec![blocked.clone(), done_parent.clone()],
         false,

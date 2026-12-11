@@ -1,15 +1,18 @@
 //! macOS AppKit NSPanel host, dismissal monitors, and window activation for Notch Island.
 
 mod icons;
+mod pacer;
 mod panel;
 mod view;
 
+use self::pacer::FramePacer;
 use self::panel::NotchIslandPanel;
 use self::view::NotchIslandView;
 use crate::notch_island::geometry::{
     DisplayStyle, IslandLayout, Rect, ScreenMetrics, compute_compact_layout,
     compute_expanded_layout, compute_peek_layout, select_screen,
 };
+use crate::notch_island::motion::IslandMotion;
 use crate::notch_island::{NotchIslandEvent, NotchIslandHost, NotchIslandSnapshot, SurfacePhase};
 use block2::RcBlock;
 use objc2::{
@@ -19,13 +22,14 @@ use objc2::{
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions,
     NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventType,
-    NSRunningApplication, NSScreen, NSView, NSWindow,
+    NSRunningApplication, NSScreen, NSView, NSWindow, NSWorkspace,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 const ESCAPE_KEY_CODE: u16 = 53;
 
@@ -79,6 +83,10 @@ struct HostInner {
     global_key_monitor: Option<Retained<AnyObject>>,
     local_monitor: Option<Retained<AnyObject>>,
     last_snapshot: NotchIslandSnapshot,
+    motion: IslandMotion,
+    pacer: FramePacer,
+    last_tick: Option<Instant>,
+    last_screen_frame: Option<Rect>,
     shutdown_done: bool,
 }
 
@@ -189,12 +197,98 @@ impl HostInner {
         }
     }
 
-    fn hide(&mut self) {
+    fn finish_hide(&mut self) {
+        self.pacer.stop();
+        self.last_tick = None;
+        self.motion.reset();
         self.remove_dismiss_monitors();
-        self.view.update_compact(None, None, 0);
+        self.view.clear_fading_out();
+        self.view.set_presentation(None);
+        self.view.update_compact(None, None, 0, false);
         self.panel.setAcceptsMouseMovedEvents(false);
         self.panel.setIgnoresMouseEvents(true);
         self.panel.orderOut(None);
+    }
+
+    fn begin_hide(&mut self, mtm: MainThreadMarker) {
+        if self.shutdown_done || !self.panel.isVisible() || reduce_motion_enabled() {
+            self.finish_hide();
+            return;
+        }
+        self.remove_dismiss_monitors();
+        self.panel.setAcceptsMouseMovedEvents(false);
+        self.panel.setIgnoresMouseEvents(true);
+        if !self.motion.start_hide(false) {
+            self.finish_hide();
+            return;
+        }
+        // Keep previous rendered wings/content in `fading_out` while shrinking back into the notch.
+        self.view.update_compact(None, None, 0, true);
+        let pres = self.motion.presentation();
+        self.resize_canvas(pres.canvas_frame, false);
+        self.view.set_presentation(Some(pres));
+        self.ensure_pacer_running(mtm);
+    }
+
+    fn ensure_pacer_running(&mut self, mtm: MainThreadMarker) {
+        if self.pacer.is_running() {
+            return;
+        }
+        self.last_tick = Some(Instant::now());
+        let weak = self.self_weak.clone();
+        self.pacer.start(&self.view, mtm, move || {
+            if let Some(inner) = weak.upgrade()
+                && let Ok(mut host) = inner.try_borrow_mut()
+            {
+                host.on_animation_tick();
+            }
+        });
+    }
+
+    fn on_animation_tick(&mut self) {
+        if self.shutdown_done {
+            self.pacer.stop();
+            return;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .replace(now)
+            .map_or(1.0 / 120.0, |prev| now.saturating_duration_since(prev).as_secs_f64());
+
+        let was_hiding = self.motion.is_hiding();
+        let still_animating = self.motion.step(dt);
+        if !still_animating {
+            self.pacer.stop();
+            self.last_tick = None;
+            if was_hiding {
+                self.finish_hide();
+                return;
+            }
+            let pres = self.motion.presentation();
+            let has_shadow = matches!(pres.island.style, DisplayStyle::FloatingPill { .. });
+            self.resize_canvas(pres.canvas_frame, has_shadow);
+            self.view.clear_fading_out();
+            self.view.set_presentation(None);
+            if self.panel.isVisible() {
+                self.view.refresh_hover();
+            }
+            return;
+        }
+
+        let pres = self.motion.presentation();
+        self.view.set_presentation(Some(pres));
+    }
+
+    fn resize_canvas(&self, rect: Rect, has_shadow: bool) {
+        let panel_rect = to_ns_rect(rect);
+        let local_rect = NSRect::new(NSPoint::new(0.0, 0.0), panel_rect.size);
+        self.panel.setFrame_display(panel_rect, false);
+        self.view.setFrame(local_rect);
+        self.panel.setHasShadow(has_shadow);
+        if has_shadow {
+            self.panel.invalidateShadow();
+        }
     }
 
     fn apply_current(&mut self, mtm: MainThreadMarker) {
@@ -205,14 +299,18 @@ impl HostInner {
         let top_status = self.last_snapshot.top_status;
         let active_parent_count = self.last_snapshot.active_parent_count;
         if phase == SurfacePhase::Hidden || active_parent_count == 0 {
-            self.hide();
+            self.begin_hide(mtm);
             return;
         }
         let screens = query_screens(mtm);
         let Some(screen) = select_screen(&screens) else {
-            self.hide();
+            self.finish_hide();
             return;
         };
+        let screen_changed = self
+            .last_screen_frame
+            .is_some_and(|prev| prev != screen.frame);
+        self.last_screen_frame = Some(screen.frame);
 
         let (layout, effective_phase) = match phase {
             SurfacePhase::Expanded => {
@@ -226,17 +324,23 @@ impl HostInner {
             SurfacePhase::Peeking if let Some(peek) = self.last_snapshot.peek.clone() => {
                 let peek_layout = compute_peek_layout(screen);
                 self.view
-                    .update_peek(peek_layout, top_status, active_parent_count, peek);
+                    .update_peek(peek_layout, active_parent_count, peek);
                 (peek_layout.island, SurfacePhase::Peeking)
             }
             _ => {
                 let layout = compute_compact_layout(screen);
                 self.view
-                    .update_compact(Some(layout), top_status, active_parent_count);
+                    .update_compact(Some(layout), top_status, active_parent_count, true);
                 (layout, SurfacePhase::Compact)
             }
         };
-        self.present(layout);
+        self.motion.transition_to(
+            layout,
+            effective_phase,
+            screen_changed,
+            reduce_motion_enabled(),
+        );
+        self.present(layout, mtm);
         let (install_dismiss, install_escape) = dismiss_monitor_scopes(effective_phase);
         if install_dismiss {
             self.install_dismiss_monitors(mtm, install_escape);
@@ -245,19 +349,22 @@ impl HostInner {
         }
     }
 
-    fn present(&self, layout: IslandLayout) {
-        let panel_rect = to_ns_rect(layout.panel_frame);
-        let local_rect = NSRect::new(NSPoint::new(0.0, 0.0), panel_rect.size);
+    fn present(&mut self, layout: IslandLayout, mtm: MainThreadMarker) {
         let has_shadow = matches!(layout.style, DisplayStyle::FloatingPill { .. });
-
-        self.panel.setFrame_display(panel_rect, false);
-        self.view.setFrame(local_rect);
-        if self.panel.isVisible() {
-            self.view.refresh_hover();
-        }
-        self.panel.setHasShadow(has_shadow);
-        if has_shadow {
-            self.panel.invalidateShadow();
+        if self.motion.is_animating() {
+            let pres = self.motion.presentation();
+            self.resize_canvas(pres.canvas_frame, has_shadow);
+            self.view.set_presentation(Some(pres));
+            self.ensure_pacer_running(mtm);
+        } else {
+            self.pacer.stop();
+            self.last_tick = None;
+            self.resize_canvas(layout.panel_frame, has_shadow);
+            self.view.clear_fading_out();
+            self.view.set_presentation(None);
+            if self.panel.isVisible() {
+                self.view.refresh_hover();
+            }
         }
         self.panel.setIgnoresMouseEvents(false);
         self.panel.setAcceptsMouseMovedEvents(true);
@@ -269,7 +376,7 @@ impl HostInner {
             return;
         }
         self.shutdown_done = true;
-        self.hide();
+        self.finish_hide();
         self.panel.setContentView(None);
         self.panel.close();
     }
@@ -301,6 +408,10 @@ impl MacNotchIslandHost {
             global_key_monitor: None,
             local_monitor: None,
             last_snapshot: NotchIslandSnapshot::default(),
+            motion: IslandMotion::default(),
+            pacer: FramePacer::default(),
+            last_tick: None,
+            last_screen_frame: None,
             shutdown_done: false,
         }));
         inner.borrow_mut().self_weak = Rc::downgrade(&inner);
@@ -382,6 +493,13 @@ pub(crate) fn raise_main_window(window: &gpui::Window) {
         }
         ns_window.makeKeyAndOrderFront(None);
     }
+}
+
+fn reduce_motion_enabled() -> bool {
+    let workspace = NSWorkspace::sharedWorkspace();
+    // SAFETY: `-[NSWorkspace accessibilityDisplayShouldReduceMotion]` is a safe boolean getter
+    // exposed via NSAccessibility category on macOS.
+    unsafe { msg_send![&*workspace, accessibilityDisplayShouldReduceMotion] }
 }
 
 fn to_rect(rect: NSRect) -> Rect {

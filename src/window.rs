@@ -785,10 +785,11 @@ impl AppWindow {
             }
             this.reconcile_browser_frame(window);
         }));
-        w._activation = Some(cx.observe_window_activation(window, |this, window, _cx| {
+        w._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.cancel_key_capture();
             }
+            this.sync_window_activation(window, cx);
         }));
         let capture_window = window.window_handle();
         let capture_view = cx.weak_entity();
@@ -5205,27 +5206,32 @@ impl AppWindow {
         for id in expired {
             self.close_overlay(&id, window, cx);
         }
-        let active = window.is_window_active();
-        if active != self.window_active {
-            self.window_active = active;
-            if active {
-                self.sync(window, cx);
-            } else {
-                self.looked.clear();
-                self.cancel_key_capture();
-                self.sync_notch_island(cx);
-            }
-            // Tell mods now: render publishes window() too, but a mod it refreshes
-            // waits for another frame, which an idle window that just lost focus
-            // may not draw for a long time.
-            if mods::publish_window(self.window_json(window)) {
-                self.refresh_snapshot_mods(cx);
-            }
-        }
+        self.sync_window_activation(window, cx);
         let dark = is_dark(window.appearance());
         if dark != self.system_dark {
             self.system_dark = dark;
             self.apply_look(window, cx);
+        }
+    }
+
+    fn sync_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        if active == self.window_active {
+            return;
+        }
+        self.window_active = active;
+        if active {
+            self.sync(window, cx);
+        } else {
+            self.looked.clear();
+            self.cancel_key_capture();
+            self.sync_notch_island(cx);
+        }
+        // Tell mods now: render publishes window() too, but a mod it refreshes
+        // waits for another frame, which an idle window that just lost focus
+        // may not draw for a long time.
+        if mods::publish_window(self.window_json(window)) {
+            self.refresh_snapshot_mods(cx);
         }
     }
 

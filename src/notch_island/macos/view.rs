@@ -8,6 +8,7 @@ use crate::notch_island::geometry::{
     format_peek_subtitle, hit_test_compact, hit_test_expanded, hit_test_peek, peek_header_label,
     status_label,
 };
+use crate::notch_island::motion::{LowerContentMode, PresentationFrame};
 use crate::notch_island::{AgentEntry, GroupStatus, NotchIslandEvent, ParentGroup, PeekItem};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -15,8 +16,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSCompositingOperation, NSEvent, NSFont, NSFontAttributeName,
-    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
-    NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSResponder,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
+    NSImage, NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSResponder,
     NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing, NSTextAlignment,
     NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
@@ -45,7 +46,6 @@ const PEEK_CHEVRON_FONT_SIZE: f64 = 15.0;
 
 struct PeekingState {
     layout: PeekLayout,
-    top_status: Option<GroupStatus>,
     active_parent_count: usize,
     peek: PeekItem,
 }
@@ -152,6 +152,8 @@ impl HoverState {
 
 pub(super) struct NotchIslandViewIvars {
     state: RefCell<RenderState>,
+    fading_out: RefCell<Option<RenderState>>,
+    presentation: RefCell<Option<PresentationFrame>>,
     ram_icon: Option<Retained<NSImage>>,
     events: async_channel::Sender<NotchIslandEvent>,
     icon_cache: RefCell<MacIconCache>,
@@ -215,7 +217,7 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let point = self.to_target_point(self.convertPoint_fromView(event.locationInWindow(), None));
             let event = self.ivars().state.borrow().click_event(point, &self.ivars().hover.borrow());
             if let Some(event) = event {
                 let _ = self.ivars().events.try_send(event);
@@ -225,41 +227,183 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             let state = self.ivars().state.borrow();
-            match &*state {
-                RenderState::Hidden => {}
-                RenderState::Compact {
-                    layout,
-                    top_status,
-                    active_parent_count,
-                } => {
-                    if *active_parent_count == 0 {
-                        return;
+            let fading_out = self.ivars().fading_out.borrow();
+            let pres = self.ivars().presentation.borrow().clone();
+            let hover = self.ivars().hover.borrow();
+            let mut cache = self.ivars().icon_cache.borrow_mut();
+            let ram_icon = self.ivars().ram_icon.as_deref();
+
+            let (anim_island, anim_origin_x, content_dx, wings_alpha, lower_alpha, lower_slide_y, lower_mode) =
+                match &pres {
+                    Some(p) => (
+                        Some(p.island),
+                        p.origin_x,
+                        p.content_dx,
+                        p.wings_alpha,
+                        p.lower_alpha,
+                        p.lower_slide_y,
+                        p.lower_mode,
+                    ),
+                    None => {
+                        let has_lower = matches!(
+                            &*state,
+                            RenderState::Peeking(_) | RenderState::Expanded(_)
+                        );
+                        (
+                            None,
+                            0.0,
+                            0.0,
+                            1.0,
+                            if has_lower { 1.0 } else { 0.0 },
+                            0.0,
+                            if has_lower {
+                                LowerContentMode::Visible
+                            } else {
+                                LowerContentMode::Hidden
+                            },
+                        )
                     }
-                    draw_background(layout);
-                    draw_left_wing(layout, *top_status, self.ivars().ram_icon.as_deref(), None);
-                    draw_right_wing(layout, *active_parent_count);
-                }
-                RenderState::Peeking(peeking) => {
-                    if peeking.active_parent_count == 0 {
-                        return;
+                };
+
+            let bg_island = anim_island.as_ref().or_else(|| state.island());
+            let Some(bg_island) = bg_island else {
+                return;
+            };
+            let bg_origin_x = if anim_island.is_some() { anim_origin_x } else { 0.0 };
+
+            let clip_path = draw_background(bg_island, bg_origin_x);
+            with_clipped_path(&clip_path, || {
+                match &*state {
+                    RenderState::Hidden => {
+                        // During hide-into-notch animation, draw fading wings from `fading_out`.
+                        match &*fading_out {
+                            Some(RenderState::Compact {
+                                top_status,
+                                active_parent_count,
+                                ..
+                            }) => {
+                                with_cg_alpha(wings_alpha, || {
+                                    draw_left_wing(bg_island, *top_status, ram_icon, None);
+                                    draw_right_wing(bg_island, *active_parent_count);
+                                });
+                            }
+                            Some(RenderState::Peeking(peeking)) => {
+                                with_cg_alpha(wings_alpha, || {
+                                    draw_left_wing(
+                                        bg_island,
+                                        Some(peeking.peek.status),
+                                        ram_icon,
+                                        None,
+                                    );
+                                    draw_right_wing(bg_island, peeking.active_parent_count);
+                                });
+                            }
+                            Some(RenderState::Expanded(expanded)) => {
+                                with_cg_alpha(wings_alpha, || {
+                                    draw_left_wing(bg_island, expanded.top_status, ram_icon, None);
+                                    draw_right_wing(bg_island, expanded.active_parent_count);
+                                });
+                            }
+                            _ => {}
+                        }
                     }
-                    draw_background(&peeking.layout.island);
-                    draw_left_wing(
-                        &peeking.layout.island,
-                        peeking.top_status.or(Some(GroupStatus::Blocked)),
-                        self.ivars().ram_icon.as_deref(),
-                        Some(peek_header_label(&peeking.peek)),
-                    );
-                    draw_right_wing(&peeking.layout.island, peeking.active_parent_count);
-                    draw_peek_divider(&peeking.layout);
-                    let mut cache = self.ivars().icon_cache.borrow_mut();
-                    draw_peek_row(&peeking.layout, &peeking.peek, &mut cache);
+                    RenderState::Compact {
+                        top_status,
+                        active_parent_count,
+                        ..
+                    } => {
+                        if *active_parent_count == 0 {
+                            return;
+                        }
+                        with_cg_alpha(wings_alpha, || {
+                            draw_left_wing(bg_island, *top_status, ram_icon, None);
+                            draw_right_wing(bg_island, *active_parent_count);
+                        });
+                    }
+                    RenderState::Peeking(peeking) => {
+                        if peeking.active_parent_count == 0 {
+                            return;
+                        }
+                        with_cg_alpha(wings_alpha, || {
+                            draw_left_wing(
+                                bg_island,
+                                Some(peeking.peek.status),
+                                ram_icon,
+                                None,
+                            );
+                            draw_right_wing(bg_island, peeking.active_parent_count);
+                        });
+                        if lower_alpha > 0.01 {
+                            with_transparency_layer(lower_alpha, content_dx, lower_slide_y, || {
+                                draw_left_wing(
+                                    &local_island(&peeking.layout.island),
+                                    Some(peeking.peek.status),
+                                    None,
+                                    Some(peek_header_label(&peeking.peek)),
+                                );
+                                draw_peek_divider(&peeking.layout);
+                                draw_peek_row(&peeking.layout, &peeking.peek, &mut cache);
+                            });
+                        }
+                    }
+                    RenderState::Expanded(expanded) => {
+                        let local_exp_island = local_island(&expanded.layout.island);
+                        with_cg_alpha(wings_alpha, || {
+                            draw_left_wing(bg_island, expanded.top_status, ram_icon, None);
+                            if lower_alpha < 0.99 {
+                                with_cg_alpha(1.0 - lower_alpha, || {
+                                    draw_right_wing(bg_island, expanded.active_parent_count);
+                                });
+                            }
+                        });
+                        if lower_alpha > 0.01 {
+                            with_transparency_layer(lower_alpha, content_dx, lower_slide_y, || {
+                                draw_left_wing(
+                                    &local_exp_island,
+                                    expanded.top_status,
+                                    None,
+                                    Some(&format_expanded_left_header(
+                                        expanded.active_parent_count,
+                                    )),
+                                );
+                                draw_expanded_right_header(expanded, hover.hovered_mark_seen);
+                                draw_expanded_lower(expanded, &hover, &mut cache);
+                            });
+                        }
+                    }
                 }
-                RenderState::Expanded(expanded) => draw_expanded(
-                    expanded, &self.ivars().hover.borrow(), self.ivars().ram_icon.as_deref(),
-                    &mut self.ivars().icon_cache.borrow_mut(),
-                ),
-            }
+
+                // Rapid fade-out of the previous lower body during collapse.
+                if matches!(lower_mode, LowerContentMode::FadingOut)
+                    && lower_alpha > 0.01
+                    && !matches!(&*state, RenderState::Peeking(_) | RenderState::Expanded(_))
+                {
+                    match &*fading_out {
+                        Some(RenderState::Peeking(peeking)) => {
+                            with_transparency_layer(
+                                lower_alpha,
+                                content_dx,
+                                lower_slide_y,
+                                || {
+                                    draw_peek_divider(&peeking.layout);
+                                    draw_peek_row(&peeking.layout, &peeking.peek, &mut cache);
+                                },
+                            );
+                        }
+                        Some(RenderState::Expanded(expanded)) => {
+                            with_transparency_layer(
+                                lower_alpha,
+                                content_dx,
+                                lower_slide_y,
+                                || {
+                                    draw_expanded_lower(expanded, &HoverState::default(), &mut cache);
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
         }
     }
 );
@@ -273,6 +417,8 @@ impl NotchIslandView {
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NotchIslandViewIvars {
             state: RefCell::new(RenderState::Hidden),
+            fading_out: RefCell::new(None),
+            presentation: RefCell::new(None),
             ram_icon: load_ram_icon(),
             events,
             icon_cache: RefCell::new(MacIconCache::new(svg_renderer)),
@@ -283,15 +429,31 @@ impl NotchIslandView {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
+    pub(super) fn set_presentation(&self, frame: Option<PresentationFrame>) {
+        let clear_fade = frame
+            .as_ref()
+            .is_none_or(|f| !matches!(f.lower_mode, LowerContentMode::FadingOut) && !f.wings_alpha.lt(&1.0));
+        if clear_fade && matches!(&*self.ivars().state.borrow(), RenderState::Compact { .. }) {
+            self.ivars().fading_out.replace(None);
+        }
+        self.ivars().presentation.replace(frame);
+        self.setNeedsDisplay(true);
+    }
+
+    pub(super) fn clear_fading_out(&self) {
+        self.ivars().fading_out.replace(None);
+    }
+
     pub(super) fn update_compact(
         &self,
         layout: Option<IslandLayout>,
         top_status: Option<GroupStatus>,
         active_parent_count: usize,
+        preserve_fading: bool,
     ) {
         {
             let mut state = self.ivars().state.borrow_mut();
-            *state = match layout {
+            let next = match layout {
                 Some(layout) if active_parent_count > 0 => RenderState::Compact {
                     layout,
                     top_status,
@@ -299,6 +461,12 @@ impl NotchIslandView {
                 },
                 _ => RenderState::Hidden,
             };
+            let prev = std::mem::replace(&mut *state, next);
+            if preserve_fading && !matches!(prev, RenderState::Hidden) {
+                self.ivars().fading_out.replace(Some(prev));
+            } else if !preserve_fading {
+                self.ivars().fading_out.replace(None);
+            }
         }
         if layout.is_none() || active_parent_count == 0 {
             self.ivars().hover.replace(HoverState::default());
@@ -309,7 +477,6 @@ impl NotchIslandView {
     pub(super) fn update_peek(
         &self,
         layout: PeekLayout,
-        top_status: Option<GroupStatus>,
         active_parent_count: usize,
         peek: PeekItem,
     ) {
@@ -318,7 +485,6 @@ impl NotchIslandView {
             *state = if active_parent_count > 0 {
                 RenderState::Peeking(Box::new(PeekingState {
                     layout,
-                    top_status,
                     active_parent_count,
                     peek,
                 }))
@@ -326,6 +492,7 @@ impl NotchIslandView {
                 RenderState::Hidden
             };
         }
+        self.ivars().fading_out.replace(None);
         self.setNeedsDisplay(true);
     }
 
@@ -344,13 +511,22 @@ impl NotchIslandView {
                 active_parent_count,
                 groups,
             })));
+        self.ivars().fading_out.replace(None);
         self.setNeedsDisplay(true);
+    }
+
+    fn to_target_point(&self, point: NSPoint) -> NSPoint {
+        if let Some(pres) = &*self.ivars().presentation.borrow() {
+            NSPoint::new(point.x - pres.content_dx, point.y)
+        } else {
+            point
+        }
     }
 
     fn current_local_pointer(&self) -> Option<NSPoint> {
         let window = self.window()?;
         let point = window.convertPointFromScreen(NSEvent::mouseLocation());
-        Some(self.convertPoint_fromView(point, None))
+        Some(self.to_target_point(self.convertPoint_fromView(point, None)))
     }
 
     pub(super) fn refresh_hover(&self) {
@@ -396,7 +572,14 @@ fn status_color(status: GroupStatus) -> Retained<NSColor> {
     }
 }
 
-fn draw_background(layout: &IslandLayout) {
+fn local_island(layout: &IslandLayout) -> IslandLayout {
+    let mut out = *layout;
+    out.panel_frame.x = 0.0;
+    out.panel_frame.y = 0.0;
+    out
+}
+
+fn draw_background(layout: &IslandLayout, origin_x: f64) -> Retained<NSBezierPath> {
     let w = layout.panel_frame.width;
     let h = layout.panel_frame.height;
     match layout.style {
@@ -413,39 +596,40 @@ fn draw_background(layout: &IslandLayout) {
             let rk = r * BEZIER_KAPPA;
 
             let path = NSBezierPath::bezierPath();
-            path.moveToPoint(NSPoint::new(0.0, 0.0));
-            path.lineToPoint(NSPoint::new(w, 0.0));
+            path.moveToPoint(NSPoint::new(origin_x, 0.0));
+            path.lineToPoint(NSPoint::new(origin_x + w, 0.0));
             path.curveToPoint_controlPoint1_controlPoint2(
-                NSPoint::new(w - s, s),
-                NSPoint::new(w - sk, 0.0),
-                NSPoint::new(w - s, s - sk),
+                NSPoint::new(origin_x + w - s, s),
+                NSPoint::new(origin_x + w - sk, 0.0),
+                NSPoint::new(origin_x + w - s, s - sk),
             );
-            path.lineToPoint(NSPoint::new(w - s, h - r));
+            path.lineToPoint(NSPoint::new(origin_x + w - s, h - r));
             path.curveToPoint_controlPoint1_controlPoint2(
-                NSPoint::new(w - s - r, h),
-                NSPoint::new(w - s, h - r + rk),
-                NSPoint::new(w - s - r + rk, h),
+                NSPoint::new(origin_x + w - s - r, h),
+                NSPoint::new(origin_x + w - s, h - r + rk),
+                NSPoint::new(origin_x + w - s - r + rk, h),
             );
-            path.lineToPoint(NSPoint::new(s + r, h));
+            path.lineToPoint(NSPoint::new(origin_x + s + r, h));
             path.curveToPoint_controlPoint1_controlPoint2(
-                NSPoint::new(s, h - r),
-                NSPoint::new(s + r - rk, h),
-                NSPoint::new(s, h - r + rk),
+                NSPoint::new(origin_x + s, h - r),
+                NSPoint::new(origin_x + s + r - rk, h),
+                NSPoint::new(origin_x + s, h - r + rk),
             );
-            path.lineToPoint(NSPoint::new(s, s));
+            path.lineToPoint(NSPoint::new(origin_x + s, s));
             path.curveToPoint_controlPoint1_controlPoint2(
-                NSPoint::new(0.0, 0.0),
-                NSPoint::new(s, s - sk),
-                NSPoint::new(sk, 0.0),
+                NSPoint::new(origin_x, 0.0),
+                NSPoint::new(origin_x + s, s - sk),
+                NSPoint::new(origin_x + sk, 0.0),
             );
             path.closePath();
 
             NSColor::blackColor().setFill();
             path.fill();
+            path
         }
         DisplayStyle::FloatingPill { corner_radius } => {
             let rect = NSRect::new(
-                NSPoint::new(0.5, 0.5),
+                NSPoint::new(origin_x + 0.5, 0.5),
                 NSSize::new((w - 1.0).max(0.0), (h - 1.0).max(0.0)),
             );
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -460,7 +644,97 @@ fn draw_background(layout: &IslandLayout) {
             let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.14);
             border.setStroke();
             path.stroke();
+            path
         }
+    }
+}
+
+fn with_clipped_path(path: &NSBezierPath, draw: impl FnOnce()) {
+    let Some(ctx) = NSGraphicsContext::currentContext() else {
+        draw();
+        return;
+    };
+    ctx.saveGraphicsState();
+    path.addClip();
+    draw();
+    ctx.restoreGraphicsState();
+}
+
+unsafe extern "C" {
+    fn CGContextSaveGState(c: *mut std::ffi::c_void);
+    fn CGContextRestoreGState(c: *mut std::ffi::c_void);
+    fn CGContextSetAlpha(c: *mut std::ffi::c_void, alpha: f64);
+    fn CGContextBeginTransparencyLayer(c: *mut std::ffi::c_void, auxiliary_info: *const std::ffi::c_void);
+    fn CGContextEndTransparencyLayer(c: *mut std::ffi::c_void);
+    fn CGContextTranslateCTM(c: *mut std::ffi::c_void, tx: f64, ty: f64);
+}
+
+fn current_cg_context() -> Option<*mut std::ffi::c_void> {
+    let ctx = NSGraphicsContext::currentContext()?;
+    // SAFETY: `-[NSGraphicsContext CGContext]` returns a valid `CGContextRef` while inside `drawRect:`.
+    let cg: *mut std::ffi::c_void = unsafe { msg_send![&*ctx, CGContext] };
+    (!cg.is_null()).then_some(cg)
+}
+
+fn with_cg_alpha(alpha: f64, draw: impl FnOnce()) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha >= 0.999 {
+        draw();
+        return;
+    }
+    if alpha <= 0.005 {
+        return;
+    }
+    let Some(cg) = current_cg_context() else {
+        draw();
+        return;
+    };
+    // SAFETY: `cg` is the live CoreGraphics context of the current AppKit `drawRect:`; save/restore
+    // and transparency layer calls are strictly balanced around `draw()`.
+    unsafe {
+        CGContextSaveGState(cg);
+        CGContextSetAlpha(cg, alpha);
+        CGContextBeginTransparencyLayer(cg, std::ptr::null());
+    }
+    draw();
+    // SAFETY: Matches `CGContextBeginTransparencyLayer` and `CGContextSaveGState` above.
+    unsafe {
+        CGContextEndTransparencyLayer(cg);
+        CGContextRestoreGState(cg);
+    }
+}
+
+fn with_transparency_layer(alpha: f64, tx: f64, ty: f64, draw: impl FnOnce()) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        return;
+    }
+    if alpha >= 0.999 && tx.abs() < 0.01 && ty.abs() < 0.01 {
+        draw();
+        return;
+    }
+    let Some(cg) = current_cg_context() else {
+        draw();
+        return;
+    };
+    let use_layer = alpha < 0.999;
+    // SAFETY: `cg` is the live CoreGraphics context of the current AppKit `drawRect:`; save/restore
+    // and optional transparency layer are strictly balanced around `draw()`.
+    unsafe {
+        CGContextSaveGState(cg);
+        CGContextTranslateCTM(cg, tx, ty);
+        if use_layer {
+            CGContextSetAlpha(cg, alpha);
+            CGContextBeginTransparencyLayer(cg, std::ptr::null());
+        }
+    }
+    draw();
+    // SAFETY: Matches the matching begin/save calls above.
+    unsafe {
+        if use_layer {
+            CGContextEndTransparencyLayer(cg);
+        }
+        CGContextRestoreGState(cg);
     }
 }
 
@@ -671,7 +945,7 @@ fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconC
         tile_x,
         tile_y,
         peek.app.as_deref(),
-        &status_color(GroupStatus::Blocked),
+        &status_color(peek.status),
         PARENT_TILE,
         icon_cache,
     );
@@ -734,21 +1008,12 @@ fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconC
     }
 }
 
-fn draw_expanded(
+fn draw_expanded_lower(
     expanded: &ExpandedState,
     hover: &HoverState,
-    ram_icon: Option<&NSImage>,
     icon_cache: &mut MacIconCache,
 ) {
     let layout = &expanded.layout;
-    draw_background(&layout.island);
-    draw_left_wing(
-        &layout.island,
-        expanded.top_status,
-        ram_icon,
-        Some(&format_expanded_left_header(expanded.active_parent_count)),
-    );
-    draw_expanded_right_header(expanded, hover.hovered_mark_seen);
     draw_divider(layout.lower_rect);
     let branches = NSBezierPath::bezierPath();
     for branch in &layout.branch_guides {

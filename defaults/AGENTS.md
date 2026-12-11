@@ -1041,8 +1041,8 @@ What's about the user, never a look:
 - `notch_island` defaults to `true`: on macOS, it enables the **Notch Island**
   top-edge live activity surface around the display notch, or a centered
   floating pill on notchless screens. It tracks active workspace parent agents
-  and live sub-agents, peeking automatically only on background `blocked`
-  events. Hover the wings for 120 ms or click them to open the drawer. It
+  and live sub-agents, peeking automatically on background `blocked` and
+  unseen `done` events. Hover the wings for 120 ms or click them to open the drawer. It
   closes after the pointer leaves for 300 ms, on an outside click, or on `Esc`.
   The drawer shows up to three live sub-agents under each parent, with a
   count for the rest. Click a row to focus its terminal. The hover `×` and
