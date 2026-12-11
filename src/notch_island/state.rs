@@ -85,6 +85,7 @@ pub(crate) struct ParentGroup {
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub(crate) struct PeekItem {
     pub address: String,
+    pub status: GroupStatus,
     pub app: Option<String>,
     pub name: String,
     pub space_name: String,
@@ -302,9 +303,10 @@ pub(crate) fn collect_parent_groups(
     groups
 }
 
-fn peek_item(entry: &AgentEntry, parent_name: Option<&str>) -> PeekItem {
+fn peek_item(entry: &AgentEntry, status: GroupStatus, parent_name: Option<&str>) -> PeekItem {
     PeekItem {
         address: entry.address.clone(),
+        status,
         app: entry.app.clone(),
         name: entry.name.clone(),
         space_name: entry.space_name.clone(),
@@ -314,21 +316,55 @@ fn peek_item(entry: &AgentEntry, parent_name: Option<&str>) -> PeekItem {
     }
 }
 
-fn blocked_items(groups: &[ParentGroup]) -> HashMap<String, (u64, PeekItem)> {
+fn peekable_items(groups: &[ParentGroup]) -> HashMap<String, (GroupStatus, u64, PeekItem)> {
     let mut out = HashMap::new();
     for group in groups {
-        if group.parent.status == AgentStatus::Blocked {
-            out.insert(
-                group.parent.address.clone(),
-                (group.parent.seq, peek_item(&group.parent, None)),
-            );
+        match group.parent.status {
+            AgentStatus::Blocked => {
+                out.insert(
+                    group.parent.address.clone(),
+                    (
+                        GroupStatus::Blocked,
+                        group.parent.seq,
+                        peek_item(&group.parent, GroupStatus::Blocked, None),
+                    ),
+                );
+            }
+            AgentStatus::Done => {
+                out.insert(
+                    group.parent.address.clone(),
+                    (
+                        GroupStatus::Done,
+                        group.parent.seq,
+                        peek_item(&group.parent, GroupStatus::Done, None),
+                    ),
+                );
+            }
+            AgentStatus::Working | AgentStatus::Idle => {}
         }
         for child in &group.children {
-            if child.status == AgentStatus::Blocked {
-                out.insert(
-                    child.address.clone(),
-                    (child.seq, peek_item(child, Some(&group.parent.name))),
-                );
+            match child.status {
+                AgentStatus::Blocked => {
+                    out.insert(
+                        child.address.clone(),
+                        (
+                            GroupStatus::Blocked,
+                            child.seq,
+                            peek_item(child, GroupStatus::Blocked, Some(&group.parent.name)),
+                        ),
+                    );
+                }
+                AgentStatus::Done => {
+                    out.insert(
+                        child.address.clone(),
+                        (
+                            GroupStatus::Done,
+                            child.seq,
+                            peek_item(child, GroupStatus::Done, Some(&group.parent.name)),
+                        ),
+                    );
+                }
+                AgentStatus::Working | AgentStatus::Idle => {}
             }
         }
     }
@@ -343,7 +379,7 @@ pub(crate) struct NotchIslandEngine {
     phase: SurfacePhase,
     groups: Vec<ParentGroup>,
     peek: Option<PeekItem>,
-    prev_blocked: HashSet<String>,
+    prev_peekable: HashMap<String, GroupStatus>,
     pointer_inside: bool,
     hovered: bool,
     hover_enter_at: Option<Instant>,
@@ -374,16 +410,19 @@ impl NotchIslandEngine {
         allow_peek: bool,
         now: Instant,
     ) {
-        let blocked = blocked_items(&groups);
-        let newly_blocked = blocked
+        let peekable = peekable_items(&groups);
+        let newly_peekable = peekable
             .iter()
-            .filter(|(addr, _)| !self.prev_blocked.contains(*addr))
-            .max_by(|(addr_a, (seq_a, _)), (addr_b, (seq_b, _))| {
-                (*seq_a, addr_a.as_str()).cmp(&(*seq_b, addr_b.as_str()))
+            .filter(|(addr, (status, _, _))| self.prev_peekable.get(*addr) != Some(status))
+            .max_by(|(addr_a, (st_a, seq_a, _)), (addr_b, (st_b, seq_b, _))| {
+                (*st_a, *seq_a, addr_a.as_str()).cmp(&(*st_b, *seq_b, addr_b.as_str()))
             })
-            .map(|(_, (_, item))| item.clone());
+            .map(|(_, (_, _, item))| item.clone());
 
-        self.prev_blocked = blocked.keys().cloned().collect();
+        self.prev_peekable = peekable
+            .iter()
+            .map(|(addr, (status, _, _))| (addr.clone(), *status))
+            .collect();
         self.groups = groups;
         self.enabled = enabled;
         self.app_active = app_active;
@@ -400,17 +439,27 @@ impl NotchIslandEngine {
         }
         if !self.app_active
             && allow_peek
-            && let Some(item) = newly_blocked
+            && let Some(item) = newly_peekable
         {
-            self.phase = SurfacePhase::Peeking;
-            self.peek = Some(item);
-            self.peek_expires_at = Some(now + PEEK_DURATION);
-            return;
+            let can_preempt = self.phase != SurfacePhase::Peeking
+                || self.peek.as_ref().is_none_or(|cur| {
+                    let cur_still_valid = peekable
+                        .get(&cur.address)
+                        .is_some_and(|(st, _, _)| *st == cur.status);
+                    !cur_still_valid || item.status >= cur.status
+                });
+            if can_preempt {
+                self.phase = SurfacePhase::Peeking;
+                self.peek = Some(item);
+                self.peek_expires_at = Some(now + PEEK_DURATION);
+                return;
+            }
         }
         if self.phase == SurfacePhase::Peeking
             && !self.app_active
             && let Some(cur) = self.peek.as_ref()
-            && let Some((_, refreshed)) = blocked.get(&cur.address)
+            && let Some((st, _, refreshed)) = peekable.get(&cur.address)
+            && *st == cur.status
         {
             self.peek = Some(refreshed.clone());
             return;
