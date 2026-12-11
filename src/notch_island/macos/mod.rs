@@ -53,8 +53,10 @@ define_class!(
     impl ScreenObserver {
         #[unsafe(method(screenParametersChanged:))]
         fn screen_parameters_changed(&self, _notification: &NSNotification) {
-            if let Some(inner) = self.ivars().inner.upgrade() {
-                inner.borrow_mut().apply_current(self.mtm());
+            if let Some(inner) = self.ivars().inner.upgrade()
+                && let Ok(mut host) = inner.try_borrow_mut()
+            {
+                host.apply_current(self.mtm());
             }
         }
     }

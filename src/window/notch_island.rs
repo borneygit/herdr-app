@@ -44,12 +44,19 @@ impl NotchIslandSurface {
         }
     }
 
+    pub(super) fn is_noop(&self) -> bool {
+        self.host.is_noop()
+    }
+
     pub(super) fn start_events(
         &mut self,
         receiver: async_channel::Receiver<NotchIslandEvent>,
         window: &mut Window,
         cx: &mut Context<AppWindow>,
     ) {
+        if self.is_noop() {
+            return;
+        }
         self.events_task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = receiver.recv().await {
                 let mut events = vec![first];
@@ -161,6 +168,9 @@ impl Drop for NotchIslandSurface {
 
 impl AppWindow {
     pub(super) fn sync_notch_island(&mut self, cx: &mut Context<Self>) {
+        if self.notch_island.is_noop() {
+            return;
+        }
         let groups = collect_parent_groups(&self.model, &self.live, &home());
         let enabled = self.person.notch_island_enabled();
         self.notch_island.sync_and_publish(
@@ -195,29 +205,18 @@ impl AppWindow {
             let needs_turn = agent.seen_turn.is_some_and(|s| s < turn)
                 || (turn > 0 && live_agent && agent.seen_turn.is_none());
             if needs_turn {
-                changed |= self.model.set_turn(addr, turn, Some(turn));
-                self.written_seen.insert(addr.to_owned(), turn);
                 if live_agent {
-                    let core = self.core.clone();
-                    let addr = addr.to_owned();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let params = json!({
-                                "terminal": addr,
-                                "labels": { "herdr.seen": turn.to_string() },
-                            });
-                            if let Err(e) = core.call("terminal.label", params) {
-                                tracing::warn!("seen label for {addr}: {e:#}");
-                            }
-                        })
-                        .detach();
+                    changed |= self.persist_seen_turn(addr, turn, cx);
+                } else {
+                    changed |= self.model.set_turn(addr, turn, Some(turn));
+                    self.written_seen.insert(addr.to_owned(), turn);
                 }
             }
         }
         changed
     }
 
-    fn handle_notch_island_event(
+    pub(super) fn handle_notch_island_event(
         &mut self,
         event: NotchIslandEvent,
         window: &mut Window,
