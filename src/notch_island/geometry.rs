@@ -72,6 +72,13 @@ pub(crate) struct IslandLayout {
     pub style: DisplayStyle,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PeekLayout {
+    pub island: IslandLayout,
+    pub peek_row_rect: Rect,
+    pub lower_rect: Rect,
+}
+
 pub(crate) const SHOULDER_RADIUS: f64 = 10.0;
 pub(crate) const COMPACT_WING_WIDTH: f64 = 52.0;
 pub(crate) const NOTCH_BOTTOM_RADIUS: f64 = 14.0;
@@ -81,6 +88,11 @@ pub(crate) const MIN_CAMERA_WIDTH: f64 = 40.0;
 pub(crate) const PILL_WIDTH: f64 = 108.0;
 pub(crate) const PILL_HEIGHT: f64 = 30.0;
 pub(crate) const PILL_TOP_INSET: f64 = 8.0;
+pub(crate) const PEEK_BODY_WIDTH: f64 = 404.0;
+pub(crate) const PEEK_LOWER_HEIGHT: f64 = 60.0;
+pub(crate) const PEEK_BOTTOM_RADIUS: f64 = 22.0;
+pub(crate) const PEEK_ROW_HORIZONTAL_INSET: f64 = 12.0;
+pub(crate) const PEEK_ROW_HEIGHT: f64 = 48.0;
 
 pub(crate) fn select_screen(screens: &[ScreenMetrics]) -> Option<&ScreenMetrics> {
     screens
@@ -170,6 +182,129 @@ pub(crate) fn compute_compact_layout(screen: &ScreenMetrics) -> IslandLayout {
             corner_radius: panel_height * 0.5,
         },
     }
+}
+
+pub(crate) fn compute_peek_layout(screen: &ScreenMetrics) -> PeekLayout {
+    if let Some(notch) = detect_notch(screen) {
+        let compact = compute_compact_layout(screen);
+        let max_body =
+            (screen.frame.width - 2.0 * SHOULDER_RADIUS - 24.0).max(compact.body_rect.width);
+        let body_width = PEEK_BODY_WIDTH.min(max_body).max(compact.body_rect.width);
+        let panel_width = body_width + 2.0 * SHOULDER_RADIUS;
+        let panel_height = notch.height + PEEK_LOWER_HEIGHT;
+        let camera_center = (notch.camera_left + notch.camera_right) * 0.5;
+        let min_x = screen.frame.x;
+        let max_x = (screen.frame.max_x() - panel_width).max(min_x);
+        let panel_x = (camera_center - panel_width * 0.5).clamp(min_x, max_x);
+        let panel_y = screen.frame.max_y() - panel_height;
+        let camera_safe_x =
+            (notch.camera_left - panel_x).clamp(SHOULDER_RADIUS, SHOULDER_RADIUS + body_width);
+        let camera_safe_rect = Rect::new(camera_safe_x, 0.0, notch.camera_width, notch.height);
+        let left_wing_rect = Rect::new(
+            SHOULDER_RADIUS,
+            0.0,
+            (camera_safe_x - SHOULDER_RADIUS).max(0.0),
+            notch.height,
+        );
+        let right_x = camera_safe_rect.max_x();
+        let right_wing_rect = Rect::new(
+            right_x,
+            0.0,
+            (SHOULDER_RADIUS + body_width - right_x).max(0.0),
+            notch.height,
+        );
+        let body_rect = Rect::new(SHOULDER_RADIUS, 0.0, body_width, panel_height);
+        let lower_rect = Rect::new(SHOULDER_RADIUS, notch.height, body_width, PEEK_LOWER_HEIGHT);
+        let row_inset = PEEK_ROW_HORIZONTAL_INSET.min(body_width * 0.5);
+        let peek_row_rect = Rect::new(
+            lower_rect.x + row_inset,
+            lower_rect.y + (PEEK_LOWER_HEIGHT - PEEK_ROW_HEIGHT) * 0.5,
+            (body_width - 2.0 * row_inset).max(0.0),
+            PEEK_ROW_HEIGHT,
+        );
+        return PeekLayout {
+            island: IslandLayout {
+                panel_frame: Rect::new(panel_x, panel_y, panel_width, panel_height),
+                body_rect,
+                left_wing_rect,
+                right_wing_rect,
+                style: DisplayStyle::Notched {
+                    camera_safe_rect,
+                    shoulder_radius: SHOULDER_RADIUS,
+                    bottom_radius: PEEK_BOTTOM_RADIUS,
+                },
+            },
+            peek_row_rect,
+            lower_rect,
+        };
+    }
+
+    let panel_width = PEEK_BODY_WIDTH.min((screen.frame.width - 24.0).max(0.0));
+    let header_height = PILL_HEIGHT;
+    let panel_height = header_height + PEEK_LOWER_HEIGHT;
+    let panel_x = screen.frame.x + (screen.frame.width - panel_width) * 0.5;
+    let panel_y = screen.frame.max_y() - PILL_TOP_INSET - panel_height;
+    let body_rect = Rect::new(0.0, 0.0, panel_width, panel_height);
+    let left_wing_rect = Rect::new(0.0, 0.0, panel_width * 0.7, header_height);
+    let right_wing_rect = Rect::new(panel_width * 0.7, 0.0, panel_width * 0.3, header_height);
+    let lower_rect = Rect::new(0.0, header_height, panel_width, PEEK_LOWER_HEIGHT);
+    let row_inset = PEEK_ROW_HORIZONTAL_INSET.min(panel_width * 0.5);
+    let peek_row_rect = Rect::new(
+        row_inset,
+        lower_rect.y + (PEEK_LOWER_HEIGHT - PEEK_ROW_HEIGHT) * 0.5,
+        (panel_width - 2.0 * row_inset).max(0.0),
+        PEEK_ROW_HEIGHT,
+    );
+
+    PeekLayout {
+        island: IslandLayout {
+            panel_frame: Rect::new(panel_x, panel_y, panel_width, panel_height),
+            body_rect,
+            left_wing_rect,
+            right_wing_rect,
+            style: DisplayStyle::FloatingPill {
+                corner_radius: PEEK_BOTTOM_RADIUS,
+            },
+        },
+        peek_row_rect,
+        lower_rect,
+    }
+}
+
+pub(crate) fn peek_header_label(_peek: &crate::notch_island::PeekItem) -> &'static str {
+    "Blocked"
+}
+
+pub(crate) fn format_peek_subtitle(peek: &crate::notch_island::PeekItem) -> String {
+    let space = peek.space_name.trim();
+    let tab = peek.tab_name.trim();
+    let place = match (space.is_empty(), tab.is_empty()) {
+        (false, false) => format!("{space} / {tab}"),
+        (false, true) => space.to_owned(),
+        (true, false) => tab.to_owned(),
+        (true, true) => String::new(),
+    };
+    if let Some(parent) = peek
+        .parent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if place.is_empty() {
+            format!("Under {parent}")
+        } else {
+            format!("Under {parent} · {place}")
+        }
+    } else if place.is_empty() {
+        "Needs attention".to_owned()
+    } else {
+        format!("{place} · Needs attention")
+    }
+}
+
+pub(crate) fn hit_test_peek(layout: &PeekLayout, x: f64, y: f64) -> bool {
+    let r = layout.island.body_rect;
+    x >= r.x && x <= r.max_x() && y >= r.y && y <= r.max_y()
 }
 
 #[cfg(test)]
@@ -352,5 +487,203 @@ mod tests {
         assert!(clamped_notched.panel_frame.max_x() <= narrow_notched.frame.max_x());
         assert_eq!(clamped_notched.left_wing_rect.width, 20.0);
         assert_eq!(clamped_notched.right_wing_rect.width, 20.0);
+    }
+
+    fn peek_fixture(
+        space_name: &str,
+        tab_name: &str,
+        parent_name: Option<&str>,
+    ) -> crate::notch_island::PeekItem {
+        crate::notch_island::PeekItem {
+            address: "agent-1".to_owned(),
+            app: Some("claude-code".to_owned()),
+            name: "Claude Lead".to_owned(),
+            space_name: space_name.to_owned(),
+            tab_name: tab_name.to_owned(),
+            parent_address: parent_name.map(|_| "parent-0".to_owned()),
+            parent_name: parent_name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn compute_peek_layout_notched_stays_flush_and_preserves_camera_zone() {
+        for screen in [
+            mbp_14_screen(0.0, 0.0, true),
+            ScreenMetrics {
+                frame: Rect::new(-1728.0, -120.0, 1728.0, 1117.0),
+                safe_area_top: 38.0,
+                aux_top_left: Rect::new(-1728.0, 959.0, 756.0, 38.0),
+                aux_top_right: Rect::new(-756.0, 959.0, 756.0, 38.0),
+                is_main: true,
+            },
+        ] {
+            let notch = detect_notch(&screen).unwrap();
+            let peek = compute_peek_layout(&screen);
+            assert_eq!(peek.island.panel_frame.max_y(), screen.frame.max_y());
+            assert_eq!(peek.island.body_rect.width, PEEK_BODY_WIDTH);
+            assert_eq!(
+                peek.island.panel_frame.height,
+                notch.height + PEEK_LOWER_HEIGHT
+            );
+            let DisplayStyle::Notched {
+                camera_safe_rect,
+                shoulder_radius,
+                bottom_radius,
+            } = peek.island.style
+            else {
+                panic!("expected notched style");
+            };
+            assert_eq!(bottom_radius, 22.0);
+            assert_eq!(shoulder_radius, SHOULDER_RADIUS);
+            assert_eq!(camera_safe_rect.height, notch.height);
+            assert_eq!(
+                peek.island.panel_frame.x + camera_safe_rect.x,
+                notch.camera_left
+            );
+            assert_eq!(
+                peek.island.panel_frame.x + camera_safe_rect.max_x(),
+                notch.camera_right
+            );
+            assert!(peek.island.left_wing_rect.max_x() <= camera_safe_rect.x);
+            assert!(peek.island.right_wing_rect.x >= camera_safe_rect.max_x());
+            assert_eq!(peek.island.left_wing_rect.height, notch.height);
+            assert_eq!(peek.island.right_wing_rect.height, notch.height);
+            assert_eq!(
+                peek.lower_rect,
+                Rect::new(
+                    peek.island.body_rect.x,
+                    notch.height,
+                    peek.island.body_rect.width,
+                    PEEK_LOWER_HEIGHT
+                )
+            );
+            assert_eq!(
+                peek.peek_row_rect.x,
+                peek.island.body_rect.x + PEEK_ROW_HORIZONTAL_INSET
+            );
+            assert_eq!(
+                peek.peek_row_rect.max_x(),
+                peek.island.body_rect.max_x() - PEEK_ROW_HORIZONTAL_INSET
+            );
+            assert_eq!(peek.peek_row_rect.height, PEEK_ROW_HEIGHT);
+            assert!(peek.peek_row_rect.y >= peek.lower_rect.y);
+            assert!(peek.peek_row_rect.max_y() <= peek.lower_rect.max_y());
+        }
+
+        let narrow_notched = ScreenMetrics {
+            frame: Rect::new(0.0, 0.0, 240.0, 800.0),
+            safe_area_top: 32.0,
+            aux_top_left: Rect::new(0.0, 768.0, 30.0, 32.0),
+            aux_top_right: Rect::new(210.0, 768.0, 30.0, 32.0),
+            is_main: true,
+        };
+        let compact = compute_compact_layout(&narrow_notched);
+        let clamped = compute_peek_layout(&narrow_notched);
+        assert!(clamped.island.panel_frame.x >= narrow_notched.frame.x);
+        assert!(clamped.island.panel_frame.max_x() <= narrow_notched.frame.max_x());
+        assert!(clamped.island.body_rect.width >= compact.body_rect.width);
+    }
+
+    #[test]
+    fn compute_peek_layout_floating_pill_centers_and_anchors_top_inset() {
+        let ext = external_screen(1512.0, -200.0, 2560.0, 1440.0, true);
+        let peek = compute_peek_layout(&ext);
+        assert_eq!(peek.island.panel_frame.width, PEEK_BODY_WIDTH);
+        assert_eq!(
+            peek.island.panel_frame.height,
+            PILL_HEIGHT + PEEK_LOWER_HEIGHT
+        );
+        assert_eq!(peek.island.panel_frame.center_x(), ext.frame.center_x());
+        assert_eq!(
+            peek.island.panel_frame.max_y(),
+            ext.frame.max_y() - PILL_TOP_INSET
+        );
+        assert_eq!(
+            peek.island.style,
+            DisplayStyle::FloatingPill {
+                corner_radius: 22.0
+            }
+        );
+        assert_eq!(
+            peek.lower_rect,
+            Rect::new(0.0, PILL_HEIGHT, PEEK_BODY_WIDTH, PEEK_LOWER_HEIGHT)
+        );
+        assert_eq!(peek.peek_row_rect.x, PEEK_ROW_HORIZONTAL_INSET);
+        assert_eq!(
+            peek.peek_row_rect.max_x(),
+            PEEK_BODY_WIDTH - PEEK_ROW_HORIZONTAL_INSET
+        );
+        assert_eq!(peek.peek_row_rect.height, PEEK_ROW_HEIGHT);
+
+        let narrow_ext = external_screen(0.0, 0.0, 200.0, 800.0, true);
+        let clamped = compute_peek_layout(&narrow_ext);
+        assert_eq!(clamped.island.panel_frame.width, 176.0);
+    }
+
+    #[test]
+    fn format_peek_subtitle_handles_parent_subagent_and_empty_places() {
+        assert_eq!(
+            format_peek_subtitle(&peek_fixture("Herdr", "core", None)),
+            "Herdr / core · Needs attention"
+        );
+        assert_eq!(
+            format_peek_subtitle(&peek_fixture("Herdr", "core", Some("Claude Lead"))),
+            "Under Claude Lead · Herdr / core"
+        );
+        assert_eq!(
+            format_peek_subtitle(&peek_fixture("Herdr", "", Some("Claude Lead"))),
+            "Under Claude Lead · Herdr"
+        );
+        assert_eq!(
+            format_peek_subtitle(&peek_fixture("", "core", None)),
+            "core · Needs attention"
+        );
+        assert_eq!(
+            format_peek_subtitle(&peek_fixture("", "", Some("Claude Lead"))),
+            "Under Claude Lead"
+        );
+        assert_eq!(
+            format_peek_subtitle(&peek_fixture("", "", None)),
+            "Needs attention"
+        );
+    }
+
+    #[test]
+    fn hit_test_peek_matches_body_rect_and_rejects_shoulders() {
+        let peek = compute_peek_layout(&mbp_14_screen(0.0, 0.0, true));
+        assert!(hit_test_peek(&peek, peek.island.body_rect.x + 1.0, 10.0));
+        assert!(hit_test_peek(
+            &peek,
+            peek.peek_row_rect.center_x(),
+            peek.peek_row_rect.y + 10.0
+        ));
+        assert!(!hit_test_peek(&peek, 2.0, 10.0));
+        assert!(!hit_test_peek(
+            &peek,
+            peek.island.body_rect.max_x() + 2.0,
+            10.0
+        ));
+        assert!(!hit_test_peek(
+            &peek,
+            peek.island.body_rect.center_x(),
+            -1.0
+        ));
+        assert!(!hit_test_peek(
+            &peek,
+            peek.island.body_rect.center_x(),
+            peek.island.body_rect.max_y() + 1.0
+        ));
+    }
+
+    #[test]
+    fn peek_header_label_stays_concise_for_parent_and_subagent() {
+        for peek in [
+            peek_fixture("Herdr", "core", None),
+            peek_fixture("Herdr", "core", Some("Claude Lead")),
+        ] {
+            let label = peek_header_label(&peek);
+            assert_eq!(label, "Blocked");
+            assert!(label.len() <= 8, "label {label:?} exceeds 14\" wing budget");
+        }
     }
 }
