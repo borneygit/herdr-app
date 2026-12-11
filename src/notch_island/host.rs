@@ -18,6 +18,9 @@ pub(crate) enum NotchIslandEvent {
 
 /// Platform UI boundary for Notch Island; implementations run only on the UI thread.
 pub(crate) trait NotchIslandHost {
+    fn is_noop(&self) -> bool {
+        false
+    }
     fn publish(&mut self, snapshot: &NotchIslandSnapshot);
     fn shutdown(&mut self);
 }
@@ -26,6 +29,10 @@ pub(crate) trait NotchIslandHost {
 pub(crate) struct NoopNotchIslandHost;
 
 impl NotchIslandHost for NoopNotchIslandHost {
+    fn is_noop(&self) -> bool {
+        true
+    }
+
     fn publish(&mut self, _snapshot: &NotchIslandSnapshot) {}
 
     fn shutdown(&mut self) {}

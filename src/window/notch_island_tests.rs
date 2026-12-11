@@ -406,14 +406,11 @@ fn notch_island_hover_window(cx: &mut gpui::TestAppContext) {
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
     assert_eq!(HOVER_LEAVE_DELAY, std::time::Duration::from_millis(300));
 
-    // ClickWings toggles immediately; ClickOutside and Escape collapse immediately.
+    // ClickWings expands immediately (0ms) and stays Expanded when clicked while already Expanded;
+    // ClickOutside and Escape collapse immediately.
     host.emit(NotchIslandEvent::ClickWings);
     cx.run_until_parked();
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Expanded);
-    host.emit(NotchIslandEvent::ClickWings);
-    cx.run_until_parked();
-    assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
-
     host.emit(NotchIslandEvent::ClickWings);
     cx.run_until_parked();
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Expanded);
@@ -421,12 +418,22 @@ fn notch_island_hover_window(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
 
+    // ClickWings after Escape re-expands immediately, and HoverEnter -> ClickWings stays Expanded.
     host.emit(NotchIslandEvent::ClickWings);
     cx.run_until_parked();
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Expanded);
     host.emit(NotchIslandEvent::Escape);
     cx.run_until_parked();
     assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
+
+    host.emit(NotchIslandEvent::HoverEnter);
+    cx.run_until_parked();
+    cx.executor().advance_clock(HOVER_ENTER_DELAY);
+    cx.run_until_parked();
+    assert_eq!(host.latest().unwrap().phase, SurfacePhase::Expanded);
+    host.emit(NotchIslandEvent::ClickWings);
+    cx.run_until_parked();
+    assert_eq!(host.latest().unwrap().phase, SurfacePhase::Expanded);
 }
 
 fn expanded_layout(snapshot: &crate::notch_island::NotchIslandSnapshot) -> ExpandedLayout {
@@ -691,22 +698,35 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
             .any(|c| c.address == "child-blocked")
     );
 
-    // Focusing unseen done parent-2 marks it seen/idle and removes it, even on re-sync.
-    host.emit(NotchIslandEvent::FocusAgent {
-        address: "parent-2".into(),
-    });
-    cx.run_until_parked();
+    // Focusing unseen done parent-2 marks it seen/idle immediately; while terminal.label is still
+    // in-flight, another poll keeps it idle, and if the core write fails (hc::offline), rollback
+    // clears written_seen so the next poll reflects the core's old label again.
     view.update_in(cx, |this, window, cx| {
+        this.handle_notch_island_event(
+            NotchIslandEvent::FocusAgent {
+                address: "parent-2".into(),
+            },
+            window,
+            cx,
+        );
         assert_eq!(this.model.status("parent-2"), Some("idle"));
         assert_eq!(this.model.active_tab().unwrap().id, "t2");
         assert_eq!(this.dock_badge.shown, None);
-        // Simulate another poll with core still returning old label before terminal.label lands:
+        assert_eq!(this.written_seen.get("parent-2"), Some(&1));
         this.tend_terminals(true, window, cx);
         assert_eq!(this.model.status("parent-2"), Some("idle"));
     });
     let snap = host.latest().unwrap();
     assert_eq!(snap.active_parent_count, 1);
     assert_eq!(snap.groups[0].parent.address, "parent-1");
+
+    // Once the spawned core.call fails against hc::offline, written_seen rolls back cleanly.
+    cx.run_until_parked();
+    view.update_in(cx, |this, window, cx| {
+        assert!(!this.written_seen.contains_key("parent-2"));
+        this.tend_terminals(true, window, cx);
+        assert_eq!(this.model.status("parent-2"), Some("done"));
+    });
 
     // MarkAllDoneSeen dismisses remaining done entries (none affect working/blocked) and hides if empty.
     view.update_in(cx, |this, window, cx| {
@@ -1086,4 +1106,18 @@ fn notch_island_peek_click_window(cx: &mut gpui::TestAppContext) {
             .iter()
             .any(|g| { g.parent.address == "parent-2" && g.parent.status == AgentStatus::Blocked })
     );
+}
+
+#[test]
+fn notch_island_noop_host_reports_noop_while_fake_does_not() {
+    use crate::notch_island::{NoopNotchIslandHost, NotchIslandHost};
+
+    let noop = NoopNotchIslandHost;
+    assert!(noop.is_noop());
+    let surface = super::notch_island::NotchIslandSurface::with_host(Box::new(NoopNotchIslandHost));
+    assert!(surface.is_noop());
+
+    let (tx, _rx) = async_channel::unbounded();
+    let fake = FakeNotchIslandHost::new(tx);
+    assert!(!fake.is_noop());
 }

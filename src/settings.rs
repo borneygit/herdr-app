@@ -723,11 +723,6 @@ pub fn rgb(s: &str) -> Rgb {
 }
 
 impl Settings {
-    #[allow(dead_code)] // Wired by #23 (Notch Island host/state engine)
-    pub fn notch_island_enabled(&self) -> bool {
-        notch_island_enabled_with_env(self.notch_island, std::env::var_os("HERDR_APP_NO_ISLAND").as_deref())
-    }
-
     /// Problems an agent should hear about before the file is applied.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -769,7 +764,7 @@ fn notch_island_enabled_with_env(setting: bool, value: Option<&std::ffi::OsStr>)
     setting && !env_disables_notch_island(value)
 }
 
-#[allow(dead_code)] // Wired by #23 (Notch Island host/state engine)
+#[cfg(target_os = "macos")]
 pub fn notch_island_disabled_by_env() -> bool {
     env_disables_notch_island(std::env::var_os("HERDR_APP_NO_ISLAND").as_deref())
 }

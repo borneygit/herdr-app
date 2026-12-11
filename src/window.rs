@@ -2109,22 +2109,28 @@ impl AppWindow {
                 continue;
             }
             // Shown as seen now, not after the core's round trip.
-            changed |= self.model.set_turn(&addr, turn, Some(turn));
-            self.written_seen.insert(addr.clone(), turn);
-            let core = self.core.clone();
-            cx.spawn(async move |this, cx| {
-                let params = json!({ "terminal": addr, "labels": { "herdr.seen": turn.to_string() } });
-                let Err(e) = cx.background_executor().spawn(async move { core.call("terminal.label", params) }).await else { return };
-                tracing::warn!("seen label for {addr}: {e:#}");
-                let _ = this.update(cx, |this, _| {
-                    if this.written_seen.get(&addr) == Some(&turn) {
-                        this.written_seen.remove(&addr);
-                        this.looked.remove(&addr);
-                    }
-                });
-            })
-            .detach();
+            changed |= self.persist_seen_turn(&addr, turn, cx);
         }
+        changed
+    }
+
+    pub(super) fn persist_seen_turn(&mut self, addr: &str, turn: u64, cx: &mut Context<Self>) -> bool {
+        let changed = self.model.set_turn(addr, turn, Some(turn));
+        self.written_seen.insert(addr.to_owned(), turn);
+        let core = self.core.clone();
+        let addr = addr.to_owned();
+        cx.spawn(async move |this, cx| {
+            let params = json!({ "terminal": addr, "labels": { "herdr.seen": turn.to_string() } });
+            let Err(e) = cx.background_executor().spawn(async move { core.call("terminal.label", params) }).await else { return };
+            tracing::warn!("seen label for {addr}: {e:#}");
+            let _ = this.update(cx, |this, _| {
+                if this.written_seen.get(&addr) == Some(&turn) {
+                    this.written_seen.remove(&addr);
+                    this.looked.remove(&addr);
+                }
+            });
+        })
+        .detach();
         changed
     }
 
@@ -2798,6 +2804,8 @@ impl AppWindow {
         } else if listed {
             self.publish(cx);
         }
+        // Set after `sync`/`publish` so the initial listing reaches Notch Island with `allow_peek = false`
+        // and pre-existing blocked agents do not trigger startup peeks.
         self.listed_once = true;
     }
 

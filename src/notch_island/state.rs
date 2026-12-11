@@ -448,12 +448,7 @@ impl NotchIslandEngine {
             return;
         }
         self.clear_transient_timers();
-        if self.phase == SurfacePhase::Expanded {
-            self.phase = SurfacePhase::Compact;
-            self.hovered = false;
-        } else {
-            self.phase = SurfacePhase::Expanded;
-        }
+        self.phase = SurfacePhase::Expanded;
     }
 
     pub(crate) fn on_collapse_immediate(&mut self) {
