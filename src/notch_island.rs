@@ -4,6 +4,7 @@
 pub(crate) mod fake;
 pub(crate) mod geometry;
 mod host;
+pub(crate) mod icons;
 #[cfg(target_os = "macos")]
 mod macos;
 mod state;
@@ -17,15 +18,23 @@ pub(crate) use state::*;
 pub(crate) fn platform_host(
     native_window: bool,
     events: async_channel::Sender<NotchIslandEvent>,
+    svg_renderer: gpui::SvgRenderer,
 ) -> Box<dyn NotchIslandHost> {
     #[cfg(target_os = "macos")]
     if native_window
         && !crate::settings::notch_island_disabled_by_env()
         && let Some(marker) = objc2::MainThreadMarker::new()
     {
-        let _ = events;
-        return Box::new(macos::MacNotchIslandHost::new(marker));
+        return Box::new(macos::MacNotchIslandHost::new(marker, events, svg_renderer));
     }
-    let _ = (native_window, events);
+    let _ = (native_window, events, svg_renderer);
     Box::new(NoopNotchIslandHost)
+}
+
+/// Activates the application and raises/deminiaturizes the main Herdr window on macOS.
+pub(crate) fn raise_main_window(window: &gpui::Window) {
+    #[cfg(target_os = "macos")]
+    macos::raise_main_window(window);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
 }

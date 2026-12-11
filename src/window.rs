@@ -662,7 +662,7 @@ impl AppWindow {
         mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let (browser, browser_events) = browser::BrowserSurface::for_window(window);
-        let (notch_island, notch_island_events) = notch_island::NotchIslandSurface::for_window(window);
+        let (notch_island, notch_island_events) = notch_island::NotchIslandSurface::for_window(window, cx);
         let mut w = AppWindow {
             core,
             browser,

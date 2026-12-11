@@ -682,3 +682,204 @@ fn notch_island_env_override_window(cx: &mut gpui::TestAppContext) {
         assert_eq!(host.latest().unwrap().phase, SurfacePhase::Hidden);
     });
 }
+
+#[test]
+fn notch_island_peek_click_activates_window_and_outside_click_collapses() {
+    run_notch_island_test("notch_island_peek_click_window", &[], true);
+}
+
+#[gpui::test]
+fn notch_island_peek_click_window(cx: &mut gpui::TestAppContext) {
+    if !running_alone("notch_island_peek_click_window") {
+        return;
+    }
+    let (view, cx, host) = notch_island_window_with_layout(
+        cx,
+        true,
+        serde_json::json!({
+            "id": "root",
+            "type": "row",
+            "children": [
+                { "id": "context", "type": "block", "content": { "tab": "active" } },
+                { "id": "agent", "type": "block", "content": { "agent": "focused" } }
+            ]
+        }),
+    );
+
+    cx.deactivate_window();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+
+    view.update_in(cx, |this, window, cx| {
+        reset_island_workspace(this, false);
+        this.model.focus_pane("p2");
+        assert_eq!(this.model.active_tab().unwrap().id, "t2");
+        push_live(
+            this,
+            &[
+                live_spec(
+                    "parent-1",
+                    "working",
+                    0,
+                    "claude-code",
+                    "Claude Lead",
+                    None,
+                    0,
+                ),
+                live_spec("parent-2", "working", 0, "codex", "Codex", None, 0),
+            ],
+            window,
+            cx,
+        );
+        assert_eq!(host.latest().unwrap().phase, SurfacePhase::Compact);
+
+        // 1) Background parent blocked -> Peeking; clicking it activates window & focuses parent-1.
+        push_live(
+            this,
+            &[
+                live_spec(
+                    "parent-1",
+                    "blocked",
+                    0,
+                    "claude-code",
+                    "Claude Lead",
+                    None,
+                    0,
+                ),
+                live_spec("parent-2", "working", 0, "codex", "Codex", None, 0),
+            ],
+            window,
+            cx,
+        );
+        let snap = host.latest().unwrap();
+        assert_eq!(snap.phase, SurfacePhase::Peeking);
+        let peek = snap.peek.unwrap();
+        assert_eq!(peek.address, "parent-1");
+        assert_eq!(peek.parent_name, None);
+
+        crate::notch_island::raise_main_window(window);
+    });
+
+    host.emit(NotchIslandEvent::FocusAgent {
+        address: "parent-1".into(),
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.is_window_active()));
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.model.active_tab().unwrap().id, "t1");
+        assert_eq!(this.agent.as_deref(), Some("parent-1"));
+    });
+    let snap = host.latest().unwrap();
+    assert_eq!(snap.phase, SurfacePhase::Compact);
+    assert_eq!(snap.peek, None);
+    assert!(
+        snap.groups
+            .iter()
+            .any(|g| { g.parent.address == "parent-1" && g.parent.status == AgentStatus::Blocked })
+    );
+
+    // 2) Background sub-agent blocked -> Peeking with parent attribution; click focuses sub-agent.
+    cx.deactivate_window();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    view.update_in(cx, |this, window, cx| {
+        this.window_active = false;
+        this.model.focus_pane("p2");
+        push_live(
+            this,
+            &[
+                live_spec(
+                    "parent-1",
+                    "blocked",
+                    0,
+                    "claude-code",
+                    "Claude Lead",
+                    None,
+                    0,
+                ),
+                live_spec("parent-2", "working", 0, "codex", "Codex", None, 0),
+                live_spec(
+                    "child-blocked",
+                    "blocked",
+                    0,
+                    "pi",
+                    "Worker Pi",
+                    Some("parent-1"),
+                    0,
+                ),
+            ],
+            window,
+            cx,
+        );
+        let snap = host.latest().unwrap();
+        assert_eq!(snap.phase, SurfacePhase::Peeking);
+        let peek = snap.peek.unwrap();
+        assert_eq!(peek.address, "child-blocked");
+        assert_eq!(peek.parent_name.as_deref(), Some("Claude Lead"));
+    });
+
+    host.emit(NotchIslandEvent::FocusAgent {
+        address: "child-blocked".into(),
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.is_window_active()));
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.model.active_tab().unwrap().id, "t1");
+        assert_eq!(this.agent.as_deref(), Some("child-blocked"));
+    });
+    let snap = host.latest().unwrap();
+    assert_eq!(snap.phase, SurfacePhase::Compact);
+    assert_eq!(snap.peek, None);
+    assert!(snap.groups.iter().any(|g| {
+        g.parent.address == "parent-1"
+            && g.children
+                .iter()
+                .any(|c| c.address == "child-blocked" && c.status == AgentStatus::Blocked)
+    }));
+
+    // 3) ClickOutside during Peeking collapses silently while retaining blocked entry.
+    cx.deactivate_window();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    view.update_in(cx, |this, window, cx| {
+        this.window_active = false;
+        push_live(
+            this,
+            &[
+                live_spec(
+                    "parent-1",
+                    "blocked",
+                    0,
+                    "claude-code",
+                    "Claude Lead",
+                    None,
+                    0,
+                ),
+                live_spec("parent-2", "blocked", 0, "codex", "Codex", None, 0),
+                live_spec(
+                    "child-blocked",
+                    "blocked",
+                    0,
+                    "pi",
+                    "Worker Pi",
+                    Some("parent-1"),
+                    0,
+                ),
+            ],
+            window,
+            cx,
+        );
+        let snap = host.latest().unwrap();
+        assert_eq!(snap.phase, SurfacePhase::Peeking);
+        assert_eq!(snap.peek.unwrap().address, "parent-2");
+    });
+
+    host.emit(NotchIslandEvent::ClickOutside);
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    let snap = host.latest().unwrap();
+    assert_eq!(snap.phase, SurfacePhase::Compact);
+    assert_eq!(snap.peek, None);
+    assert!(
+        snap.groups
+            .iter()
+            .any(|g| { g.parent.address == "parent-2" && g.parent.status == AgentStatus::Blocked })
+    );
+}

@@ -16,7 +16,10 @@ pub(super) struct NotchIslandSurface {
 }
 
 impl NotchIslandSurface {
-    pub(super) fn for_window(window: &Window) -> (Self, async_channel::Receiver<NotchIslandEvent>) {
+    pub(super) fn for_window(
+        window: &Window,
+        cx: &App,
+    ) -> (Self, async_channel::Receiver<NotchIslandEvent>) {
         let (sender, receiver) = async_channel::unbounded::<NotchIslandEvent>();
         // Test windows lack a native window handle; skip AppKit NSPanel creation in tests.
         #[cfg(target_os = "macos")]
@@ -26,7 +29,7 @@ impl NotchIslandSurface {
             let _ = window;
             false
         };
-        let host = crate::notch_island::platform_host(native_window, sender);
+        let host = crate::notch_island::platform_host(native_window, sender, cx.svg_renderer());
         (Self::with_host(host), receiver)
     }
 
@@ -229,6 +232,7 @@ impl AppWindow {
             }
             NotchIslandEvent::FocusAgent { address } => {
                 self.notch_island.collapse_before_sync(cx);
+                crate::notch_island::raise_main_window(window);
                 cx.activate(true);
                 window.activate_window();
                 if self.is_agent_done(&address) {

@@ -203,6 +203,74 @@ pub fn of(app: Option<&str>, argv: &[String]) -> Value {
     TABLE.with(|t| resolve(&t.borrow(), app, argv))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct ProgramIconSpec {
+    pub key: String,
+    pub icon: String,
+    pub tint: bool,
+    pub tile: Option<String>,
+    pub color: Option<String>,
+}
+
+/// Resolves an agent's `app` string into icon metadata, falling back to `"agent"` (never `"shell"`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn agent_icon_spec(app: Option<&str>) -> ProgramIconSpec {
+    TABLE.with(|t| {
+        let t = t.borrow();
+        let fallback = t.programs.get("agent");
+        let resolved = app
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .and_then(|a| find(&t, a));
+        let (key, entry) = match resolved {
+            Some((key, entry)) => (key, Some(entry)),
+            None => ("agent", fallback),
+        };
+        ProgramIconSpec {
+            key: key.to_owned(),
+            icon: entry
+                .and_then(|e| e.icon.clone())
+                .or_else(|| fallback.and_then(|e| e.icon.clone()))
+                .unwrap_or_else(|| "icons/agent.svg".to_owned()),
+            tint: entry.and_then(|e| e.tint).unwrap_or(true),
+            tile: entry
+                .and_then(|e| e.tile.clone())
+                .or_else(|| fallback.and_then(|e| e.tile.clone())),
+            color: entry
+                .and_then(|e| e.color.clone())
+                .or_else(|| fallback.and_then(|e| e.color.clone())),
+        }
+    })
+}
+
+/// Loads icon bytes safely from `app_dir` (when unsealed) or built-in `DEFAULT_ICONS`, rejecting traversal.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn icon_bytes(rel_path: &str) -> Option<Vec<u8>> {
+    if rel_path.is_empty() || rel_path.contains('\\') {
+        return None;
+    }
+    let path = std::path::Path::new(rel_path);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    if !crate::workspace_source::WorkspaceSource::is_build_sealed()
+        && let Ok(bytes) = std::fs::read(crate::mods::app_dir().join(path))
+        && !bytes.is_empty()
+    {
+        return Some(bytes);
+    }
+    let file = rel_path.strip_prefix("icons/")?;
+    DEFAULT_ICONS
+        .iter()
+        .find(|(name, _)| *name == file)
+        .map(|(_, bytes)| (*bytes).to_vec())
+}
+
 /// How the app calls an agent ("Kiro finished"), from its 7501 `app`: the
 /// name `of` shows for it (the person's `programs.json` included), else the `app`.
 pub fn name(app: &str) -> String {
@@ -512,6 +580,62 @@ mod tests {
             let icon = e.icon.unwrap_or_else(|| panic!("{k} has no icon"));
             let file = icon.strip_prefix("icons/").unwrap();
             assert!(DEFAULT_ICONS.iter().any(|(n, _)| *n == file), "{k}: {icon} not shipped");
+        }
+    }
+
+    #[test]
+    fn agent_icon_spec_resolves_known_agents_and_falls_back_to_agent() {
+        for app in ["claude-code", "claude"] {
+            let spec = agent_icon_spec(Some(app));
+            assert_eq!(spec.key, "claude");
+            assert_eq!(spec.icon, "icons/claude.svg");
+            assert!(!spec.tint);
+            assert_eq!(spec.tile.as_deref(), Some("#1c1d21"));
+        }
+
+        let codex = agent_icon_spec(Some("codex"));
+        assert_eq!(codex.key, "codex");
+        assert_eq!(codex.icon, "icons/codex.svg");
+        assert!(!codex.tint);
+
+        let pi = agent_icon_spec(Some("pi"));
+        assert_eq!(pi.key, "pi");
+        assert_eq!(pi.icon, "icons/pi.svg");
+        assert!(pi.tint);
+        assert_eq!(pi.color.as_deref(), Some("#ffffff"));
+
+        for app in [Some("unknown-agent"), Some(""), Some("   "), None] {
+            let fallback = agent_icon_spec(app);
+            assert_eq!(fallback.key, "agent");
+            assert_eq!(fallback.icon, "icons/agent.svg");
+            assert!(fallback.tint);
+            assert_eq!(fallback.tile.as_deref(), Some("#1c1d21"));
+            assert_eq!(fallback.color.as_deref(), Some("#d6d8db"));
+        }
+    }
+
+    #[test]
+    fn icon_bytes_loads_shipped_icons_and_rejects_traversal() {
+        for path in [
+            "icons/claude.svg",
+            "icons/codex.svg",
+            "icons/pi.svg",
+            "icons/agent.svg",
+        ] {
+            let bytes = icon_bytes(path).unwrap_or_else(|| panic!("missing icon bytes for {path}"));
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("<svg"), "{path} did not contain <svg");
+        }
+
+        for bad in [
+            "icons/does-not-exist.svg",
+            "",
+            "../Cargo.toml",
+            "/etc/passwd",
+            "icons/../Cargo.toml",
+            r"icons\..\secret",
+        ] {
+            assert_eq!(icon_bytes(bad), None, "expected None for {bad:?}");
         }
     }
 }
