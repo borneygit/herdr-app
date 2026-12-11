@@ -4,7 +4,7 @@ use super::NotchIslandSnapshot;
 
 /// User interactions and dismissal actions emitted by a native Notch Island host.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // Constructed by macOS host in #24-#26.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub(crate) enum NotchIslandEvent {
     HoverEnter,
     HoverLeave,

@@ -1,10 +1,14 @@
-//! CoreGraphics/AppKit NSView rendering Notch Island compact wings, floating pill, and peek banner.
+//! AppKit rendering and pointer interactions for Notch Island.
 
 use super::icons::MacIconCache;
 use crate::notch_island::geometry::{
-    DisplayStyle, IslandLayout, PeekLayout, format_peek_subtitle, hit_test_peek, peek_header_label,
+    DisplayStyle, ExpandedHit, ExpandedLayout, ExpandedRowKind, ExpandedRowLayout, IslandLayout,
+    PeekLayout, Rect, expanded_header_action_label, format_child_overflow,
+    format_expanded_left_header, format_expanded_right_summary, format_parent_subtitle,
+    format_peek_subtitle, hit_test_compact, hit_test_expanded, hit_test_peek, peek_header_label,
+    status_label,
 };
-use crate::notch_island::{GroupStatus, NotchIslandEvent, PeekItem};
+use crate::notch_island::{AgentEntry, GroupStatus, NotchIslandEvent, ParentGroup, PeekItem};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained, runtime::AnyObject,
@@ -13,7 +17,8 @@ use objc2_app_kit::{
     NSBezierPath, NSColor, NSCompositingOperation, NSEvent, NSFont, NSFontAttributeName,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
     NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSResponder,
-    NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing, NSView,
+    NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing, NSTextAlignment,
+    NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{
     NSAttributedStringKey, NSData, NSDictionary, NSObject, NSPoint, NSRect, NSSize, NSString,
@@ -45,6 +50,13 @@ struct PeekingState {
     peek: PeekItem,
 }
 
+struct ExpandedState {
+    layout: ExpandedLayout,
+    top_status: Option<GroupStatus>,
+    active_parent_count: usize,
+    groups: Vec<ParentGroup>,
+}
+
 #[derive(Default)]
 enum RenderState {
     #[default]
@@ -55,6 +67,87 @@ enum RenderState {
         active_parent_count: usize,
     },
     Peeking(Box<PeekingState>),
+    Expanded(Box<ExpandedState>),
+}
+
+impl RenderState {
+    fn island(&self) -> Option<&IslandLayout> {
+        match self {
+            Self::Hidden => None,
+            Self::Compact { layout, .. } => Some(layout),
+            Self::Peeking(peeking) => Some(&peeking.layout.island),
+            Self::Expanded(expanded) => Some(&expanded.layout.island),
+        }
+    }
+
+    fn click_event(&self, point: NSPoint, hover: &HoverState) -> Option<NotchIslandEvent> {
+        match self {
+            Self::Compact { layout, .. } if hit_test_compact(layout, point.x, point.y) => {
+                Some(NotchIslandEvent::ClickWings)
+            }
+            Self::Peeking(peeking) if hit_test_peek(&peeking.layout, point.x, point.y) => {
+                Some(NotchIslandEvent::FocusAgent {
+                    address: peeking.peek.address.clone(),
+                })
+            }
+            Self::Expanded(expanded) => match hit_test_expanded(&expanded.layout, point.x, point.y)
+            {
+                ExpandedHit::Wings => Some(NotchIslandEvent::ClickWings),
+                ExpandedHit::MarkAllDoneSeen => Some(NotchIslandEvent::MarkAllDoneSeen),
+                ExpandedHit::FocusRow { address, .. } => {
+                    Some(NotchIslandEvent::FocusAgent { address })
+                }
+                ExpandedHit::DismissDone { row_index, address }
+                    if hover.hovered_row == Some(row_index)
+                        && expanded.layout.rows[row_index].dismiss_rect.is_some() =>
+                {
+                    Some(NotchIslandEvent::DismissDone { address })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HoverState {
+    pointer_in_body: bool,
+    hovered_row: Option<usize>,
+    hovered_dismiss: Option<usize>,
+    hovered_mark_seen: bool,
+}
+
+impl HoverState {
+    fn update(
+        &mut self,
+        state: &RenderState,
+        point: Option<NSPoint>,
+        allow_enter: bool,
+    ) -> Option<NotchIslandEvent> {
+        let was_inside = self.pointer_in_body;
+        *self = Self::default();
+        self.pointer_in_body = state
+            .island()
+            .zip(point)
+            .is_some_and(|(island, point)| hit_test_compact(island, point.x, point.y));
+        if let (RenderState::Expanded(expanded), Some(point)) = (state, point) {
+            match hit_test_expanded(&expanded.layout, point.x, point.y) {
+                ExpandedHit::DismissDone { row_index, .. } => {
+                    self.hovered_row = Some(row_index);
+                    self.hovered_dismiss = Some(row_index);
+                }
+                ExpandedHit::FocusRow { row_index, .. } => self.hovered_row = Some(row_index),
+                ExpandedHit::MarkAllDoneSeen => self.hovered_mark_seen = true,
+                _ => {}
+            }
+        }
+        match (was_inside, self.pointer_in_body) {
+            (false, true) if allow_enter => Some(NotchIslandEvent::HoverEnter),
+            (true, false) => Some(NotchIslandEvent::HoverLeave),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct NotchIslandViewIvars {
@@ -62,6 +155,8 @@ pub(super) struct NotchIslandViewIvars {
     ram_icon: Option<Retained<NSImage>>,
     events: async_channel::Sender<NotchIslandEvent>,
     icon_cache: RefCell<MacIconCache>,
+    hover: RefCell<HoverState>,
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
 define_class!(
@@ -81,16 +176,49 @@ define_class!(
             true
         }
 
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            // SAFETY: AppKit invokes this on its main thread, and NSView implements this selector.
+            unsafe { msg_send![super(self), updateTrackingAreas] }
+            let mut tracking_area = self.ivars().tracking_area.borrow_mut();
+            if tracking_area.is_some() {
+                return;
+            }
+            let options = NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect;
+            // SAFETY: This NSView implements the requested tracking selectors and owns the area.
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(), self.bounds(), options, Some(self), None,
+                )
+            };
+            self.addTrackingArea(&area);
+            *tracking_area = Some(area);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.update_pointer(self.current_local_pointer(), true);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, _event: &NSEvent) {
+            self.update_pointer(self.current_local_pointer(), true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.update_pointer(self.current_local_pointer(), false);
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let pt = self.convertPoint_fromView(event.locationInWindow(), None);
-            let state = self.ivars().state.borrow();
-            if let RenderState::Peeking(peeking) = &*state
-                && hit_test_peek(&peeking.layout, pt.x, pt.y)
-            {
-                let _ = self.ivars().events.try_send(NotchIslandEvent::FocusAgent {
-                    address: peeking.peek.address.clone(),
-                });
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let event = self.ivars().state.borrow().click_event(point, &self.ivars().hover.borrow());
+            if let Some(event) = event {
+                let _ = self.ivars().events.try_send(event);
             }
         }
 
@@ -127,6 +255,10 @@ define_class!(
                     let mut cache = self.ivars().icon_cache.borrow_mut();
                     draw_peek_row(&peeking.layout, &peeking.peek, &mut cache);
                 }
+                RenderState::Expanded(expanded) => draw_expanded(
+                    expanded, &self.ivars().hover.borrow(), self.ivars().ram_icon.as_deref(),
+                    &mut self.ivars().icon_cache.borrow_mut(),
+                ),
             }
         }
     }
@@ -144,6 +276,8 @@ impl NotchIslandView {
             ram_icon: load_ram_icon(),
             events,
             icon_cache: RefCell::new(MacIconCache::new(svg_renderer)),
+            hover: RefCell::new(HoverState::default()),
+            tracking_area: RefCell::new(None),
         });
         // SAFETY: MainThreadMarker guarantees main-thread AppKit view initialization.
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -165,6 +299,9 @@ impl NotchIslandView {
                 },
                 _ => RenderState::Hidden,
             };
+        }
+        if layout.is_none() || active_parent_count == 0 {
+            self.ivars().hover.replace(HoverState::default());
         }
         self.setNeedsDisplay(true);
     }
@@ -190,6 +327,50 @@ impl NotchIslandView {
             };
         }
         self.setNeedsDisplay(true);
+    }
+
+    pub(super) fn update_expanded(
+        &self,
+        layout: ExpandedLayout,
+        top_status: Option<GroupStatus>,
+        active_parent_count: usize,
+        groups: Vec<ParentGroup>,
+    ) {
+        self.ivars()
+            .state
+            .replace(RenderState::Expanded(Box::new(ExpandedState {
+                layout,
+                top_status,
+                active_parent_count,
+                groups,
+            })));
+        self.setNeedsDisplay(true);
+    }
+
+    fn current_local_pointer(&self) -> Option<NSPoint> {
+        let window = self.window()?;
+        let point = window.convertPointFromScreen(NSEvent::mouseLocation());
+        Some(self.convertPoint_fromView(point, None))
+    }
+
+    pub(super) fn refresh_hover(&self) {
+        self.update_pointer(self.current_local_pointer(), false);
+    }
+
+    fn update_pointer(&self, point: Option<NSPoint>, allow_enter: bool) {
+        let state = self.ivars().state.borrow();
+        let mut hover = self.ivars().hover.borrow_mut();
+        let previous = *hover;
+        let event = hover.update(&state, point, allow_enter);
+        let changed = *hover != previous;
+        drop(hover);
+        drop(state);
+        if changed {
+            self.setNeedsDisplay(true);
+        }
+        if let Some(event) = event {
+            let _ = self.ivars().events.try_send(event);
+        }
     }
 }
 
@@ -364,12 +545,16 @@ fn draw_right_wing(layout: &IslandLayout, active_parent_count: usize) {
 }
 
 fn draw_peek_divider(layout: &PeekLayout) {
-    let x0 = layout.lower_rect.x + 12.0;
-    let x1 = layout.lower_rect.max_x() - 12.0;
+    draw_divider(layout.lower_rect);
+}
+
+fn draw_divider(lower_rect: Rect) {
+    let x0 = lower_rect.x + 12.0;
+    let x1 = lower_rect.max_x() - 12.0;
     if x1 <= x0 {
         return;
     }
-    let y = layout.lower_rect.y + 0.25;
+    let y = lower_rect.y + 0.25;
     let divider = NSBezierPath::bezierPath();
     divider.moveToPoint(NSPoint::new(x0, y));
     divider.lineToPoint(NSPoint::new(x1, y));
@@ -378,16 +563,44 @@ fn draw_peek_divider(layout: &PeekLayout) {
     divider.stroke();
 }
 
-fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconCache) {
-    let row = layout.peek_row_rect;
-    let tile_x = row.x;
-    let tile_y = row.y + (row.height - PEEK_TILE_SIZE) * 0.5;
+#[derive(Clone, Copy)]
+struct TileStyle {
+    size: f64,
+    radius: f64,
+    icon_size: f64,
+    dot_size: f64,
+    ring_pad: f64,
+}
+
+const PARENT_TILE: TileStyle = TileStyle {
+    size: PEEK_TILE_SIZE,
+    radius: PEEK_TILE_RADIUS,
+    icon_size: PEEK_BRAND_ICON_SIZE,
+    dot_size: PEEK_CORNER_DOT_SIZE,
+    ring_pad: PEEK_CORNER_RING_PAD,
+};
+const CHILD_TILE: TileStyle = TileStyle {
+    size: 20.0,
+    radius: 5.0,
+    icon_size: 13.0,
+    dot_size: 6.5,
+    ring_pad: 1.0,
+};
+
+fn draw_agent_tile(
+    tile_x: f64,
+    tile_y: f64,
+    app: Option<&str>,
+    dot_color: &NSColor,
+    style: TileStyle,
+    icon_cache: &mut MacIconCache,
+) {
     let tile_rect = NSRect::new(
         NSPoint::new(tile_x, tile_y),
-        NSSize::new(PEEK_TILE_SIZE, PEEK_TILE_SIZE),
+        NSSize::new(style.size, style.size),
     );
 
-    let cached_icon = icon_cache.get_or_load(peek.app.as_deref(), PEEK_BRAND_ICON_SIZE);
+    let cached_icon = icon_cache.get_or_load(app, style.icon_size);
     let tile_rgb = cached_icon.map_or(
         [
             0x1c as f64 / 255.0,
@@ -398,8 +611,8 @@ fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconC
     );
     let tile_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
         tile_rect,
-        PEEK_TILE_RADIUS,
-        PEEK_TILE_RADIUS,
+        style.radius,
+        style.radius,
     );
     NSColor::colorWithSRGBRed_green_blue_alpha(tile_rgb[0], tile_rgb[1], tile_rgb[2], 1.0)
         .setFill();
@@ -411,10 +624,10 @@ fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconC
     if let Some(cached) = cached_icon {
         let icon_rect = NSRect::new(
             NSPoint::new(
-                tile_x + (PEEK_TILE_SIZE - PEEK_BRAND_ICON_SIZE) * 0.5,
-                tile_y + (PEEK_TILE_SIZE - PEEK_BRAND_ICON_SIZE) * 0.5,
+                tile_x + (style.size - style.icon_size) * 0.5,
+                tile_y + (style.size - style.icon_size) * 0.5,
             ),
-            NSSize::new(PEEK_BRAND_ICON_SIZE, PEEK_BRAND_ICON_SIZE),
+            NSSize::new(style.icon_size, style.icon_size),
         );
         // SAFETY: Called inside NSView::drawRect: on the main thread with a cached NSImage
         // owned by `icon_cache`; `respect_context_is_flipped = true` keeps upright orientation.
@@ -432,12 +645,11 @@ fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconC
         }
     }
 
-    // Bottom-right 8x8 semantic blocked dot with 1.5pt #000000 cutout ring.
-    let dot_x = tile_x + PEEK_TILE_SIZE - PEEK_CORNER_DOT_SIZE + 2.0;
-    let dot_y = tile_y + PEEK_TILE_SIZE - PEEK_CORNER_DOT_SIZE + 2.0;
-    let ring_size = PEEK_CORNER_DOT_SIZE + 2.0 * PEEK_CORNER_RING_PAD;
+    let dot_x = tile_x + style.size - style.dot_size + 2.0;
+    let dot_y = tile_y + style.size - style.dot_size + 2.0;
+    let ring_size = style.dot_size + 2.0 * style.ring_pad;
     let ring_rect = NSRect::new(
-        NSPoint::new(dot_x - PEEK_CORNER_RING_PAD, dot_y - PEEK_CORNER_RING_PAD),
+        NSPoint::new(dot_x - style.ring_pad, dot_y - style.ring_pad),
         NSSize::new(ring_size, ring_size),
     );
     NSColor::blackColor().setFill();
@@ -445,10 +657,24 @@ fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconC
 
     let dot_rect = NSRect::new(
         NSPoint::new(dot_x, dot_y),
-        NSSize::new(PEEK_CORNER_DOT_SIZE, PEEK_CORNER_DOT_SIZE),
+        NSSize::new(style.dot_size, style.dot_size),
     );
-    status_color(GroupStatus::Blocked).setFill();
+    dot_color.setFill();
     NSBezierPath::bezierPathWithOvalInRect(dot_rect).fill();
+}
+
+fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconCache) {
+    let row = layout.peek_row_rect;
+    let tile_x = row.x;
+    let tile_y = row.y + (row.height - PEEK_TILE_SIZE) * 0.5;
+    draw_agent_tile(
+        tile_x,
+        tile_y,
+        peek.app.as_deref(),
+        &status_color(GroupStatus::Blocked),
+        PARENT_TILE,
+        icon_cache,
+    );
 
     // Right chevron ›.
     let chevron_str = NSString::from_str("›");
@@ -508,6 +734,198 @@ fn draw_peek_row(layout: &PeekLayout, peek: &PeekItem, icon_cache: &mut MacIconC
     }
 }
 
+fn draw_expanded(
+    expanded: &ExpandedState,
+    hover: &HoverState,
+    ram_icon: Option<&NSImage>,
+    icon_cache: &mut MacIconCache,
+) {
+    let layout = &expanded.layout;
+    draw_background(&layout.island);
+    draw_left_wing(
+        &layout.island,
+        expanded.top_status,
+        ram_icon,
+        Some(&format_expanded_left_header(expanded.active_parent_count)),
+    );
+    draw_expanded_right_header(expanded, hover.hovered_mark_seen);
+    draw_divider(layout.lower_rect);
+    let branches = NSBezierPath::bezierPath();
+    for branch in &layout.branch_guides {
+        branches.moveToPoint(NSPoint::new(branch.x, branch.y_start));
+        branches.lineToPoint(NSPoint::new(branch.x, branch.y_end));
+    }
+    branches.setLineWidth(1.0);
+    white_with_alpha(0.16).setStroke();
+    branches.stroke();
+
+    for (index, row) in layout.rows.iter().enumerate() {
+        let (entry, subtitle) = match row.kind {
+            ExpandedRowKind::Parent { group_index } => {
+                let group = &expanded.groups[group_index];
+                (&group.parent, Some(format_parent_subtitle(group)))
+            }
+            ExpandedRowKind::Child {
+                group_index,
+                child_index,
+            } => (&expanded.groups[group_index].children[child_index], None),
+            ExpandedRowKind::ChildOverflow { hidden_count, .. } => {
+                let rect = row.rect;
+                draw_truncated_line(
+                    &format_child_overflow(hidden_count),
+                    &NSFont::systemFontOfSize(11.5),
+                    &white_with_alpha(0.54),
+                    rect.x + 8.0,
+                    rect.y,
+                    rect.width - 16.0,
+                    rect.height,
+                );
+                continue;
+            }
+        };
+        draw_expanded_agent_row(row, entry, subtitle.as_deref(), index, hover, icon_cache);
+    }
+}
+
+fn draw_expanded_right_header(expanded: &ExpandedState, hovered: bool) {
+    let layout = &expanded.layout;
+    let font = NSFont::systemFontOfSize(11.5);
+    if let Some(rect) = layout.header_action_rect {
+        fill_rounded(rect, rect.height * 0.5, if hovered { 0.20 } else { 0.10 });
+        draw_aligned_line(
+            expanded_header_action_label(),
+            &font,
+            &white_with_alpha(0.90),
+            rect,
+            NSTextAlignment::Center,
+        );
+    } else {
+        let mut rect = layout.island.right_wing_rect;
+        rect.width -= WING_RIGHT_PAD;
+        draw_aligned_line(
+            &format_expanded_right_summary(&expanded.groups),
+            &font,
+            &white_with_alpha(0.60),
+            rect,
+            NSTextAlignment::Right,
+        );
+    }
+}
+
+fn draw_expanded_agent_row(
+    row: &ExpandedRowLayout,
+    entry: &AgentEntry,
+    subtitle: Option<&str>,
+    index: usize,
+    hover: &HoverState,
+    icon_cache: &mut MacIconCache,
+) {
+    let rect = row.rect;
+    let is_parent = matches!(row.kind, ExpandedRowKind::Parent { .. });
+    let hovered = hover.hovered_row == Some(index);
+    if hovered {
+        fill_rounded(rect, if is_parent { 10.0 } else { 8.0 }, 0.09);
+    }
+    let semantic_color = entry
+        .status
+        .group_status()
+        .map_or_else(|| white_with_alpha(0.60), status_color);
+    let tile = if is_parent { PARENT_TILE } else { CHILD_TILE };
+    let tile_x = rect.x + 8.0;
+    if tile_x + tile.size <= rect.max_x() {
+        draw_agent_tile(
+            tile_x,
+            rect.y + (rect.height - tile.size) * 0.5,
+            entry.app.as_deref(),
+            &semantic_color,
+            tile,
+            icon_cache,
+        );
+    }
+    let mut status_right = rect.max_x() - 8.0;
+    if hovered && let Some(dismiss) = row.dismiss_rect {
+        fill_rounded(
+            dismiss,
+            dismiss.height * 0.5,
+            if hover.hovered_dismiss == Some(index) {
+                0.20
+            } else {
+                0.09
+            },
+        );
+        draw_aligned_line(
+            "×",
+            &NSFont::systemFontOfSize(15.0),
+            &NSColor::whiteColor(),
+            dismiss,
+            NSTextAlignment::Center,
+        );
+        status_right = dismiss.x - 6.0;
+    }
+    let title_x = tile_x + tile.size + 10.0;
+    let status_width = (status_right - title_x).clamp(0.0, 52.0);
+    let status_rect = Rect::new(
+        status_right - status_width,
+        rect.y,
+        status_width,
+        rect.height,
+    );
+    draw_aligned_line(
+        status_label(entry.status),
+        &NSFont::systemFontOfSize(11.5),
+        &semantic_color,
+        status_rect,
+        NSTextAlignment::Right,
+    );
+    let text_width = status_rect.x - 8.0 - title_x;
+    // SAFETY: `NSFontWeightSemibold` is an immutable AppKit extern constant.
+    let title_font = NSFont::systemFontOfSize_weight(if is_parent { 13.0 } else { 12.0 }, unsafe {
+        NSFontWeightSemibold
+    });
+    let (title_y, title_height) = if let Some(subtitle) = subtitle {
+        let title_y = rect.y + (rect.height - 34.0) * 0.5;
+        draw_truncated_line(
+            subtitle,
+            &NSFont::systemFontOfSize(11.5),
+            &white_with_alpha(0.62),
+            title_x,
+            title_y + 19.0,
+            text_width,
+            15.0,
+        );
+        (title_y, 17.0)
+    } else {
+        (rect.y, rect.height)
+    };
+    draw_truncated_line(
+        &entry.name,
+        &title_font,
+        &NSColor::whiteColor(),
+        title_x,
+        title_y,
+        text_width,
+        title_height,
+    );
+}
+
+fn white_with_alpha(alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha)
+}
+
+fn fill_rounded(rect: Rect, radius: f64, alpha: f64) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let radius = radius.min(rect.width * 0.5).min(rect.height * 0.5);
+    white_with_alpha(alpha).setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        super::to_ns_rect(rect),
+        radius,
+        radius,
+    )
+    .fill();
+}
+
 fn draw_truncated_line(
     text: &str,
     font: &NSFont,
@@ -517,10 +935,30 @@ fn draw_truncated_line(
     max_width: f64,
     band_height: f64,
 ) {
+    draw_aligned_line(
+        text,
+        font,
+        color,
+        Rect::new(x, y, max_width, band_height),
+        NSTextAlignment::Left,
+    );
+}
+
+fn draw_aligned_line(
+    text: &str,
+    font: &NSFont,
+    color: &NSColor,
+    band: Rect,
+    alignment: NSTextAlignment,
+) {
+    if text.is_empty() || band.width <= 0.0 || band.height <= 0.0 {
+        return;
+    }
     let single_line = text.replace(['\r', '\n'], " ");
     let label = NSString::from_str(&single_line);
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    paragraph.setAlignment(alignment);
 
     // SAFETY: `NSFontAttributeName`, `NSForegroundColorAttributeName`, and
     // `NSParagraphStyleAttributeName` are immutable AppKit constants, and the values
@@ -534,9 +972,12 @@ fn draw_truncated_line(
         let values: [&AnyObject; 3] = [font, color, &*paragraph];
         let attrs = NSDictionary::from_slices(&keys, &values);
         let line_size = label.sizeWithAttributes(Some(&attrs));
-        let line_h = line_size.height.min(band_height).max(1.0);
-        let draw_y = y + (band_height - line_h) * 0.5;
-        let rect = NSRect::new(NSPoint::new(x, draw_y), NSSize::new(max_width, line_h));
+        let line_h = line_size.height.min(band.height).max(1.0);
+        let draw_y = band.y + (band.height - line_h) * 0.5;
+        let rect = NSRect::new(
+            NSPoint::new(band.x, draw_y),
+            NSSize::new(band.width, line_h),
+        );
         label.drawWithRect_options_attributes_context(
             rect,
             NSStringDrawingOptions::UsesLineFragmentOrigin
@@ -544,5 +985,110 @@ fn draw_truncated_line(
             Some(&attrs),
             None,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notch_island::geometry::{Rect, ScreenMetrics, compute_compact_layout};
+
+    #[test]
+    fn notch_island_pointer_refresh_does_not_reenter_after_a_resize() {
+        let layout = compute_compact_layout(&ScreenMetrics {
+            frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+            safe_area_top: 32.0,
+            aux_top_left: Rect::new(0.0, 950.0, 663.0, 32.0),
+            aux_top_right: Rect::new(848.0, 950.0, 664.0, 32.0),
+            is_main: true,
+        });
+        let state = RenderState::Compact {
+            layout,
+            top_status: None,
+            active_parent_count: 1,
+        };
+        let inside = Some(NSPoint::new(layout.left_wing_rect.x + 2.0, 8.0));
+        let outside = Some(NSPoint::new(2.0, 8.0));
+        let mut hover = HoverState::default();
+        assert_eq!(
+            hover.update(&state, inside, true),
+            Some(NotchIslandEvent::HoverEnter)
+        );
+        assert_eq!(hover.update(&state, inside, false), None);
+        assert_eq!(hover.update(&state, inside, true), None);
+        assert_eq!(
+            hover.update(&state, outside, true),
+            Some(NotchIslandEvent::HoverLeave)
+        );
+        assert_eq!(hover.update(&state, outside, true), None);
+        assert_eq!(hover.update(&state, inside, false), None);
+        assert_eq!(hover.update(&state, inside, true), None);
+    }
+
+    #[test]
+    fn notch_island_drawer_clicks_only_dismiss_a_revealed_control() {
+        use crate::notch_island::geometry::compute_expanded_layout;
+        use crate::notch_island::{AgentEntry, AgentStatus, ParentGroup};
+        let screen = ScreenMetrics {
+            frame: Rect::new(0.0, 0.0, 800.0, 600.0),
+            safe_area_top: 0.0,
+            aux_top_left: Rect::new(0.0, 0.0, 0.0, 0.0),
+            aux_top_right: Rect::new(0.0, 0.0, 0.0, 0.0),
+            is_main: true,
+        };
+        let groups = vec![
+            ParentGroup::from_parts(
+                AgentEntry {
+                    address: "done-parent".into(),
+                    parent_address: None,
+                    app: Some("codex".into()),
+                    name: "Codex".into(),
+                    space_name: "Herdr".into(),
+                    tab_name: "Core".into(),
+                    status: AgentStatus::Done,
+                    seq: 1,
+                },
+                Vec::new(),
+            )
+            .unwrap(),
+        ];
+        let layout = compute_expanded_layout(&screen, &groups);
+        let point_in = |rect: Rect| NSPoint::new(rect.center_x(), rect.y + rect.height * 0.5);
+        let dismiss = point_in(layout.rows[0].dismiss_rect.unwrap());
+        let focus = point_in(layout.rows[0].rect);
+        let mark_seen = point_in(layout.header_action_rect.unwrap());
+        let wings = point_in(layout.island.left_wing_rect);
+        let state = RenderState::Expanded(Box::new(ExpandedState {
+            layout,
+            groups,
+            top_status: Some(GroupStatus::Done),
+            active_parent_count: 1,
+        }));
+        let mut hover = HoverState::default();
+        assert_eq!(
+            state.click_event(wings, &hover),
+            Some(NotchIslandEvent::ClickWings)
+        );
+        assert_eq!(
+            state.click_event(mark_seen, &hover),
+            Some(NotchIslandEvent::MarkAllDoneSeen)
+        );
+        assert_eq!(state.click_event(dismiss, &hover), None);
+        assert_eq!(
+            state.click_event(focus, &hover),
+            Some(NotchIslandEvent::FocusAgent {
+                address: "done-parent".into()
+            })
+        );
+        hover.update(&state, Some(dismiss), true);
+        assert_eq!(hover.hovered_dismiss, Some(0));
+        assert_eq!(
+            state.click_event(dismiss, &hover),
+            Some(NotchIslandEvent::DismissDone {
+                address: "done-parent".into()
+            })
+        );
+        hover.update(&RenderState::Hidden, None, false);
+        assert_eq!(hover, HoverState::default());
     }
 }

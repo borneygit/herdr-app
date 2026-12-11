@@ -1042,7 +1042,12 @@ What's about the user, never a look:
   top-edge live activity surface around the display notch, or a centered
   floating pill on notchless screens. It tracks active workspace parent agents
   and live sub-agents, peeking automatically only on background `blocked`
-  events. Settings > Alerts > `Notch island` changes it live. A nonempty
+  events. Hover the wings for 120 ms or click them to open the drawer. It
+  closes after the pointer leaves for 300 ms, on an outside click, or on `Esc`.
+  The drawer shows up to three live sub-agents under each parent, with a
+  count for the rest. Click a row to focus its terminal. The hover `×` and
+  header `Mark seen` clear unseen `done` items while keeping active work and
+  blocked items visible. Settings > Alerts > `Notch island` changes it live. A nonempty
   `HERDR_APP_NO_ISLAND` overrides it unless the value is `0` or `false`.
   Other platforms ignore it.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
