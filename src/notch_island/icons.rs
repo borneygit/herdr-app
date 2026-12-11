@@ -89,6 +89,7 @@ pub(crate) fn rasterize_agent_icon_rgba(
             }
         }
     } else {
+        // `gpui::SvgRenderer::render_parsed` outputs un-premultiplied (straight) BGRA via `swap_rgba_pa_to_bgra`.
         for px in bgra.as_chunks::<4>().0 {
             rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
@@ -156,6 +157,15 @@ mod tests {
                     && (75..=100).contains(&px[2])
             }),
             "expected Claude brand orange #D97757 pixels"
+        );
+        assert!(
+            claude
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| (10..=200).contains(&px[3]) && px[0] > px[3]),
+            "expected un-premultiplied (straight) RGBA edge pixels for Claude brand icon"
         );
 
         for fallback_app in [None, Some("unknown-agent")] {

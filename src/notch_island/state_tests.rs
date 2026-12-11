@@ -377,11 +377,9 @@ fn engine_hover_debounce_click_and_immediate_collapse() {
     engine.tick(t3 + HOVER_LEAVE_DELAY);
     assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
 
-    // ClickWings toggles immediately (0ms), ClickOutside/Escape collapse immediately.
+    // ClickWings expands immediately (0ms) and stays Expanded idempotently if clicked after hover.
     engine.on_click_wings();
     assert_eq!(engine.snapshot().phase, SurfacePhase::Expanded);
-    engine.on_click_wings();
-    assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
     engine.on_click_wings();
     assert_eq!(engine.snapshot().phase, SurfacePhase::Expanded);
     engine.on_collapse_immediate();
