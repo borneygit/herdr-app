@@ -1,6 +1,7 @@
 //! Pure Notch Island aggregation, state machine, and deterministic timer scheduling.
 
 use crate::model::Model;
+use crate::notch_island::title::{self, ParentTitleInput};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -68,6 +69,8 @@ pub(crate) struct AgentEntry {
     pub name: String,
     pub space_name: String,
     pub tab_name: String,
+    pub tab_named: bool,
+    pub many_in_space: bool,
     pub status: AgentStatus,
     pub seq: u64,
 }
@@ -90,6 +93,8 @@ pub(crate) struct PeekItem {
     pub name: String,
     pub space_name: String,
     pub tab_name: String,
+    pub tab_named: bool,
+    pub many_in_space: bool,
     pub parent_address: Option<String>,
     pub parent_name: Option<String>,
 }
@@ -145,39 +150,53 @@ impl ParentGroup {
     }
 }
 
-fn display_name(addr: &str, app: Option<&str>, live: &HashMap<String, Value>) -> String {
-    live.get(addr)
-        .and_then(|r| r.get("name"))
-        .and_then(Value::as_str)
+fn live_osc_title<'a>(
+    addr: &str,
+    live: &'a HashMap<String, Value>,
+    live_titles: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    live_titles
+        .get(addr)
+        .map(String::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| app.map(crate::programs::name))
-        .unwrap_or_else(|| "An agent".into())
+        .or_else(|| {
+            live.get(addr)
+                .and_then(|r| r.get("title"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
 }
 
-fn build_agent_entry(
-    model: &Model,
-    live: &HashMap<String, Value>,
+fn live_report_msg<'a>(
     addr: &str,
-    parent_address: Option<String>,
+    live: &'a HashMap<String, Value>,
+    cached_report_msgs: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    live.get(addr)
+        .and_then(|r| {
+            r.pointer("/report/msg")
+                .or_else(|| r.pointer("/status/msg"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cached_report_msgs
+                .get(addr)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+struct ManagedPaneSpec<'a> {
+    addr: &'a str,
+    pane_title: Option<&'a str>,
     space_name: String,
-    tab_name: String,
+    tab_id: &'a str,
+    tab_raw_name: &'a str,
+    tab_index: String,
     status: AgentStatus,
-) -> AgentEntry {
-    let agent = model.agents.get(addr);
-    let app = agent.and_then(|a| a.app.clone());
-    let name = display_name(addr, app.as_deref(), live);
-    let seq = agent.map_or(0, |a| a.seq);
-    AgentEntry {
-        address: addr.to_owned(),
-        parent_address,
-        app,
-        name,
-        space_name,
-        tab_name,
-        status,
-        seq,
-    }
 }
 
 fn highest_managed_ancestor<'a>(
@@ -212,16 +231,18 @@ fn highest_managed_ancestor<'a>(
 pub(crate) fn collect_parent_groups(
     model: &Model,
     live: &HashMap<String, Value>,
+    live_titles: &HashMap<String, String>,
+    cached_report_msgs: &HashMap<String, String>,
     home: &str,
 ) -> Vec<ParentGroup> {
     let mut seen_panes = HashSet::new();
-    let mut managed_entries = Vec::new();
+    let mut managed_specs = Vec::new();
     let mut managed_addrs = HashSet::new();
 
     for space in &model.spaces {
         let space_name = model.space_name(space, home);
-        for tab in &space.tabs {
-            let tab_name = Model::tab_name(space, tab);
+        for (tab_idx, tab) in space.tabs.iter().enumerate() {
+            let tab_index = (tab_idx + 1).to_string();
             for pane in tab.root.panes() {
                 let Some(addr) = pane.terminal() else {
                     continue;
@@ -233,25 +254,77 @@ pub(crate) fn collect_parent_groups(
                     continue;
                 };
                 managed_addrs.insert(addr.to_owned());
-                managed_entries.push(build_agent_entry(
-                    model,
-                    live,
+                managed_specs.push(ManagedPaneSpec {
                     addr,
-                    None,
-                    space_name.clone(),
-                    tab_name.clone(),
+                    pane_title: pane.title.as_deref(),
+                    space_name: space_name.clone(),
+                    tab_id: tab.id.as_str(),
+                    tab_raw_name: tab.name.as_str(),
+                    tab_index: tab_index.clone(),
                     status,
-                ));
+                });
             }
         }
     }
 
+    let top_specs: Vec<ManagedPaneSpec<'_>> = managed_specs
+        .into_iter()
+        .filter(|spec| highest_managed_ancestor(spec.addr, live, &managed_addrs).is_none())
+        .collect();
+    let mut tab_agent_counts: HashMap<&str, usize> = HashMap::new();
+    for spec in &top_specs {
+        *tab_agent_counts.entry(spec.tab_id).or_insert(0) += 1;
+    }
+
     let mut top_parents: HashMap<String, (AgentEntry, Vec<AgentEntry>)> = HashMap::new();
-    for entry in managed_entries {
-        if highest_managed_ancestor(&entry.address, live, &managed_addrs).is_none() {
-            let addr = entry.address.clone();
-            top_parents.insert(addr, (entry, Vec::new()));
-        }
+    for spec in top_specs {
+        let agent = model.agents.get(spec.addr);
+        let app = agent.and_then(|a| a.app.clone());
+        let seq = agent.map_or(0, |a| a.seq);
+        let many_in_tab = tab_agent_counts.get(spec.tab_id).copied().unwrap_or(0) > 1;
+        let tab_explicit = (!spec.tab_raw_name.trim().is_empty()
+            && !title::is_agent_identity(spec.tab_raw_name, app.as_deref()))
+        .then_some(spec.tab_raw_name.trim());
+        let tab_named = tab_explicit.is_some();
+        let tab_name = tab_explicit
+            .map(str::to_owned)
+            .unwrap_or_else(|| spec.tab_index.clone());
+        let report_msg = live_report_msg(spec.addr, live, cached_report_msgs);
+        let raw_osc_title = live_osc_title(spec.addr, live, live_titles);
+        let live_name = live
+            .get(spec.addr)
+            .and_then(|r| r.get("name"))
+            .and_then(Value::as_str);
+        let name = title::resolve_parent_title(ParentTitleInput {
+            addr: spec.addr,
+            app: app.as_deref(),
+            pane_title: spec.pane_title,
+            tab_explicit_name: tab_explicit,
+            tab_fallback_index: &spec.tab_index,
+            many_in_tab,
+            report_msg,
+            raw_osc_title,
+            live_name,
+            space_name: &spec.space_name,
+        });
+        top_parents.insert(
+            spec.addr.to_owned(),
+            (
+                AgentEntry {
+                    address: spec.addr.to_owned(),
+                    parent_address: None,
+                    app,
+                    name,
+                    space_name: spec.space_name,
+                    tab_name,
+                    tab_named,
+                    many_in_space: false,
+                    status: spec.status,
+                    seq,
+                },
+                Vec::new(),
+            ),
+        );
     }
 
     for addr in live.keys() {
@@ -270,23 +343,59 @@ pub(crate) fn collect_parent_groups(
         let Some((root_entry, children)) = top_parents.get_mut(&root_addr) else {
             continue;
         };
-        let space_name = root_entry.space_name.clone();
-        let tab_name = root_entry.tab_name.clone();
-        children.push(build_agent_entry(
-            model,
-            live,
+        let agent = model.agents.get(addr);
+        let app = agent.and_then(|a| a.app.clone());
+        let seq = agent.map_or(0, |a| a.seq);
+        let rec = live.get(addr);
+        let report_msg = live_report_msg(addr, live, cached_report_msgs);
+        let raw_osc_title = live_osc_title(addr, live, live_titles);
+        let live_name = rec.and_then(|r| r.get("name")).and_then(Value::as_str);
+        let live_template = rec.and_then(|r| r.get("template")).and_then(Value::as_str);
+        let name = title::resolve_child_title(
             addr,
-            Some(root_addr),
-            space_name,
-            tab_name,
+            app.as_deref(),
+            live_name,
+            report_msg,
+            raw_osc_title,
+            live_template,
+        );
+        children.push(AgentEntry {
+            address: addr.to_owned(),
+            parent_address: Some(root_addr),
+            app,
+            name,
+            space_name: root_entry.space_name.clone(),
+            tab_name: root_entry.tab_name.clone(),
+            tab_named: root_entry.tab_named,
+            many_in_space: false,
             status,
-        ));
+            seq,
+        });
     }
 
     let mut groups: Vec<ParentGroup> = top_parents
         .into_values()
         .filter_map(|(parent, children)| ParentGroup::from_parts(parent, children))
         .collect();
+
+    let mut space_counts: HashMap<String, usize> = HashMap::new();
+    for group in &groups {
+        let key = group.parent.space_name.trim().to_owned();
+        if !key.is_empty() {
+            *space_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    for group in &mut groups {
+        let many_in_space = space_counts
+            .get(group.parent.space_name.trim())
+            .copied()
+            .unwrap_or(0)
+            > 1;
+        group.parent.many_in_space = many_in_space;
+        for child in &mut group.children {
+            child.many_in_space = many_in_space;
+        }
+    }
 
     groups.sort_by(|a, b| {
         (
@@ -311,6 +420,8 @@ fn peek_item(entry: &AgentEntry, status: GroupStatus, parent_name: Option<&str>)
         name: entry.name.clone(),
         space_name: entry.space_name.clone(),
         tab_name: entry.tab_name.clone(),
+        tab_named: entry.tab_named,
+        many_in_space: entry.many_in_space,
         parent_address: entry.parent_address.clone(),
         parent_name: parent_name.map(str::to_owned),
     }
