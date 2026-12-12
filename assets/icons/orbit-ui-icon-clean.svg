@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Orbit</title>
+  <desc id="desc">Orbit's minimalist graphite-gray panda icon on a pure white squircle tile.</desc>
+  <defs>
+    <linearGradient id="g-tile" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#FBFCFE" />
+    </linearGradient>
+    <linearGradient id="g-line" x1="512" y1="256" x2="512" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#475569" />
+      <stop offset="55%" stop-color="#334155" />
+      <stop offset="100%" stop-color="#1E293B" />
+    </linearGradient>
+  </defs>
+
+  <!-- Pure-white macOS squircle tile -->
+  <rect x="64" y="64" width="896" height="896" rx="198" fill="url(#g-tile)" />
+  <rect x="65" y="65" width="894" height="894" rx="197" fill="none" stroke="#E4E8F0" stroke-width="2" />
+  <rect x="68" y="68" width="888" height="888" rx="194" fill="none" stroke="#FFFFFF" stroke-opacity="0.8" stroke-width="2" />
+
+  <!-- Round Graphite ears -->
+  <circle cx="324" cy="344" r="84" fill="url(#g-line)" />
+  <circle cx="700" cy="344" r="84" fill="url(#g-line)" />
+
+  <!-- Chubby bun-shaped white face with crisp Graphite outline -->
+  <path d="
+    M 512 336
+    C 664 336, 776 432, 776 562
+    C 776 686, 668 766, 512 766
+    C 356 766, 248 686, 248 562
+    C 248 432, 360 336, 512 336 Z"
+    fill="#FFFFFF" stroke="url(#g-line)" stroke-width="30" stroke-linejoin="round" />
+
+
+
+  <!-- Horizontal Graphite eye patches (wider than tall) -->
+  <ellipse cx="398.0" cy="534.0" rx="74.0" ry="52.0" transform="rotate(-14.0 398.0 534.0)" fill="url(#g-line)" />
+  <ellipse cx="626.0" cy="534.0" rx="74.0" ry="52.0" transform="rotate(14.0 626.0 534.0)" fill="url(#g-line)" />
+
+  <!-- Soft horizontal glossy pupils with dual catchlights -->
+  <ellipse cx="398.0" cy="533.0" rx="30" ry="26" fill="#0F172A" opacity="0.55" />
+  <circle cx="388.0" cy="523.0" r="13.5" fill="#FFFFFF" />
+  <circle cx="410.0" cy="545.0" r="6.0" fill="#FFFFFF" opacity="0.92" />
+
+  <ellipse cx="626.0" cy="533.0" rx="30" ry="26" fill="#0F172A" opacity="0.55" />
+  <circle cx="616.0" cy="523.0" r="13.5" fill="#FFFFFF" />
+  <circle cx="638.0" cy="545.0" r="6.0" fill="#FFFFFF" opacity="0.92" />
+
+  <!-- Cute rounded nose pill & gentle :3 panda smile -->
+  <rect x="485" y="602" width="54" height="34" rx="17" fill="url(#g-line)" />
+  <path d="M 512 634 L 512 658" fill="none" stroke="url(#g-line)" stroke-width="14" stroke-linecap="round" />
+  <path d="M 466 660 Q 489 688 512 658 Q 535 688 558 660" fill="none" stroke="url(#g-line)" stroke-width="15" stroke-linecap="round" stroke-linejoin="round" />
+</svg>
