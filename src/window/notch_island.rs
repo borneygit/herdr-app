@@ -10,6 +10,7 @@ pub(super) struct NotchIslandSurface {
     engine: NotchIslandEngine,
     host: Box<dyn NotchIslandHost>,
     last_published: Option<NotchIslandSnapshot>,
+    report_msgs: HashMap<String, String>,
     events_task: Option<Task<()>>,
     timer_task: Option<Task<()>>,
     shutdown_done: bool,
@@ -38,6 +39,7 @@ impl NotchIslandSurface {
             engine: NotchIslandEngine::default(),
             host,
             last_published: None,
+            report_msgs: HashMap::new(),
             events_task: None,
             timer_task: None,
             shutdown_done: false,
@@ -171,7 +173,37 @@ impl AppWindow {
         if self.notch_island.is_noop() {
             return;
         }
-        let groups = collect_parent_groups(&self.model, &self.live, &home());
+        self.notch_island
+            .report_msgs
+            .retain(|addr, _| self.live.contains_key(addr));
+        for (addr, rec) in &self.live {
+            if let Some(msg) = rec
+                .pointer("/report/msg")
+                .or_else(|| rec.pointer("/status/msg"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.notch_island
+                    .report_msgs
+                    .insert(addr.clone(), msg.to_owned());
+            }
+        }
+        let live_titles: HashMap<String, String> = self
+            .terms
+            .values()
+            .filter_map(|slot| {
+                let title = slot.view.read(cx).title.clone();
+                (!title.is_empty()).then(|| (slot.address.clone(), title))
+            })
+            .collect();
+        let groups = collect_parent_groups(
+            &self.model,
+            &self.live,
+            &live_titles,
+            &self.notch_island.report_msgs,
+            &home(),
+        );
         let enabled = self.person.notch_island_enabled();
         self.notch_island.sync_and_publish(
             groups,

@@ -165,12 +165,20 @@ fn groups_managed_parents_and_live_subagents_and_excludes_shells_and_orphans() {
     live.insert("cycle-a".into(), json!({ "parent": "cycle-b" }));
     live.insert("cycle-b".into(), json!({ "parent": "cycle-a" }));
 
-    let groups = collect_parent_groups(&model, &live, "/Users/test");
+    let groups = collect_parent_groups(
+        &model,
+        &live,
+        &HashMap::new(),
+        &HashMap::new(),
+        "/Users/test",
+    );
     assert_eq!(groups.len(), 2);
 
     // Priority order: Blocked (parent-idle via grandchild) > Done (parent-done).
     assert_eq!(groups[0].parent.address, "parent-idle");
-    assert_eq!(groups[0].parent.name, "Main Claude");
+    assert_eq!(groups[0].parent.name, "core");
+    assert!(groups[0].parent.tab_named);
+    assert!(groups[0].parent.many_in_space);
     assert_eq!(groups[0].group_status, GroupStatus::Blocked);
     assert_eq!(groups[0].children.len(), 2);
     assert_eq!(groups[0].children[0].address, "grandchild-blocked");
@@ -178,12 +186,16 @@ fn groups_managed_parents_and_live_subagents_and_excludes_shells_and_orphans() {
         groups[0].children[0].parent_address.as_deref(),
         Some("parent-idle")
     );
+    assert_eq!(groups[0].children[0].name, "Sub Reviewer");
     assert_eq!(groups[0].children[0].space_name, "Herdr");
     assert_eq!(groups[0].children[0].tab_name, "core");
+    assert!(groups[0].children[0].many_in_space);
     assert_eq!(groups[0].children[1].address, "child-working");
 
     assert_eq!(groups[1].parent.address, "parent-done");
-    assert_eq!(groups[1].parent.name, "Codex");
+    assert_eq!(groups[1].parent.name, "ui");
+    assert!(groups[1].parent.tab_named);
+    assert!(groups[1].parent.many_in_space);
     assert_eq!(groups[1].group_status, GroupStatus::Done);
     assert!(groups[1].children.is_empty());
 }
@@ -203,6 +215,8 @@ fn entry(
         name: name.to_owned(),
         space_name: "Herdr".to_owned(),
         tab_name: "core".to_owned(),
+        tab_named: true,
+        many_in_space: false,
         status,
         seq,
     }
@@ -257,16 +271,17 @@ fn engine_peeks_on_background_blocked_and_unseen_done_and_expires() {
         vec![],
     );
     let p_fg_done = group(
-        entry("p5", None, Some("pi"), "Foreground Pi", AgentStatus::Done, 3),
+        entry(
+            "p5",
+            None,
+            Some("pi"),
+            "Foreground Pi",
+            AgentStatus::Done,
+            3,
+        ),
         vec![],
     );
-    engine.sync(
-        vec![p_fg_blocked.clone(), p_fg_done],
-        true,
-        true,
-        true,
-        t0,
-    );
+    engine.sync(vec![p_fg_blocked.clone(), p_fg_done], true, true, true, t0);
     assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
 
     // Background newly unseen Done triggers Peeking with Done status and expires after 3.5s.
@@ -306,7 +321,10 @@ fn engine_peeks_on_background_blocked_and_unseen_done_and_expires() {
         vec![],
     );
     engine.sync(vec![p_done_3.clone()], true, false, true, t0);
-    assert_eq!(engine.snapshot().peek.as_ref().unwrap().status, GroupStatus::Done);
+    assert_eq!(
+        engine.snapshot().peek.as_ref().unwrap().status,
+        GroupStatus::Done
+    );
 
     let p_child_blocked = group(
         entry(
@@ -361,7 +379,14 @@ fn engine_peeks_on_background_blocked_and_unseen_done_and_expires() {
     engine.tick(t0 + Duration::from_millis(100) + PEEK_DURATION);
     assert_eq!(engine.snapshot().phase, SurfacePhase::Compact);
     let sim_blocked = group(
-        entry("sb", None, Some("claude-code"), "Claude SB", AgentStatus::Blocked, 10),
+        entry(
+            "sb",
+            None,
+            Some("claude-code"),
+            "Claude SB",
+            AgentStatus::Blocked,
+            10,
+        ),
         vec![],
     );
     let sim_done = group(
@@ -557,4 +582,273 @@ fn engine_hover_during_peek_pauses_expiry_and_expands() {
     engine.tick(hover_at + HOVER_ENTER_DELAY);
     assert_eq!(engine.snapshot().phase, SurfacePhase::Expanded);
     assert_eq!(engine.snapshot().peek, None);
+}
+
+#[test]
+fn collect_parent_groups_resolves_task_titles_never_agent_names_and_tracks_multiplicity() {
+    use crate::layout::{Axis, Node};
+    let mut model = Model::default();
+    let mut live: HashMap<String, Value> = HashMap::new();
+    let mut live_titles: HashMap<String, String> = HashMap::new();
+
+    // Unnamed tab in space "aimcp" with live VT OSC title taking precedence over live["title"].
+    add_pane(
+        &mut model,
+        "s-aimcp",
+        "aimcp",
+        "tab-aimcp",
+        "",
+        "p-aimcp",
+        "a1",
+    );
+    set_agent(&mut model, "a1", Some("working"), Some("agy"), true, 1);
+    live.insert("a1".into(), json!({ "title": "Stale live title" }));
+    live_titles.insert(
+        "a1".into(),
+        "\u{280B} Antigravity - Fix island titles".into(),
+    );
+
+    // Unnamed tab in space "herdr-mods" with non-telling OSC title -> falls back to space_name, never "Antigravity".
+    add_pane(
+        &mut model,
+        "s-mods",
+        "herdr-mods",
+        "tab-mods",
+        "",
+        "p-mods",
+        "a2",
+    );
+    set_agent(
+        &mut model,
+        "a2",
+        Some("working"),
+        Some("antigravity"),
+        true,
+        2,
+    );
+    live.insert(
+        "a2".into(),
+        json!({ "name": "Antigravity", "title": "~/src/herdr-mods" }),
+    );
+
+    // Multi-agent shared named tab in space "herdr-app": each agent uses its own OSC title.
+    let multi_tab = Tab {
+        id: "tab-multi".into(),
+        name: "Shared Tab".into(),
+        root: Node::container(
+            "tab-multi",
+            Axis::Row,
+            vec![
+                crate::model::pane("pm1", "m1"),
+                crate::model::pane("pm2", "m2"),
+            ],
+        ),
+        focused: Some("pm1".into()),
+        before: Vec::new(),
+        zoomed: None,
+        settled: None,
+        rest: Default::default(),
+    };
+    model.add_space("s-app", "herdr-app", "/herdr-app", multi_tab);
+    set_agent(
+        &mut model,
+        "m1",
+        Some("working"),
+        Some("claude-code"),
+        true,
+        3,
+    );
+    set_agent(&mut model, "m2", Some("done"), Some("codex"), false, 4);
+    live_titles.insert("m1".into(), "\u{2733} Alpha task".into());
+    live_titles.insert("m2".into(), "Beta task".into());
+
+    // Sub-agents under m1: one with OSC title (live.name is agent identity), one with template only, one completely unnamed.
+    set_agent(&mut model, "c-osc", Some("blocked"), Some("codex"), true, 5);
+    set_agent(&mut model, "c-tpl", Some("working"), Some("pi"), true, 6);
+    set_agent(&mut model, "c-none", Some("working"), Some("agy"), true, 7);
+    live.insert("c-osc".into(), json!({ "parent": "m1", "name": "Codex" }));
+    live_titles.insert("c-osc".into(), "Codex: Check diff".into());
+    live.insert(
+        "c-tpl".into(),
+        json!({ "parent": "m1", "template": "reviewer" }),
+    );
+    live.insert(
+        "c-none".into(),
+        json!({ "parent": "m1", "name": "Antigravity", "title": "Antigravity" }),
+    );
+
+    let groups = collect_parent_groups(&model, &live, &live_titles, &HashMap::new(), "/Users/test");
+    let by_addr: HashMap<&str, &ParentGroup> = groups
+        .iter()
+        .map(|g| (g.parent.address.as_str(), g))
+        .collect();
+
+    let g_aimcp = by_addr["a1"];
+    assert_eq!(g_aimcp.parent.name, "Fix island titles");
+    assert!(!g_aimcp.parent.tab_named);
+    assert_eq!(g_aimcp.parent.tab_name, "1");
+    assert!(!g_aimcp.parent.many_in_space);
+
+    let g_mods = by_addr["a2"];
+    assert_eq!(g_mods.parent.name, "herdr-mods");
+    assert!(!g_mods.parent.tab_named);
+    assert!(!g_mods.parent.many_in_space);
+
+    let g_m1 = by_addr["m1"];
+    assert_eq!(g_m1.parent.name, "Alpha task");
+    assert!(g_m1.parent.tab_named);
+    assert!(g_m1.parent.many_in_space);
+    let children: HashMap<&str, &AgentEntry> = g_m1
+        .children
+        .iter()
+        .map(|c| (c.address.as_str(), c))
+        .collect();
+    assert_eq!(children["c-osc"].name, "Check diff");
+    assert_eq!(children["c-tpl"].name, "reviewer");
+    assert_eq!(children["c-none"].name, "Sub-agent");
+    assert!(children["c-osc"].many_in_space);
+
+    let g_m2 = by_addr["m2"];
+    assert_eq!(g_m2.parent.name, "Beta task");
+    assert!(g_m2.parent.many_in_space);
+
+    // Verify PeekItem preserves task title, parent task title, and place metadata.
+    let mut engine = NotchIslandEngine::default();
+    engine.sync(groups, true, false, true, Instant::now());
+    let peek = engine.snapshot().peek.expect("blocked child peek");
+    assert_eq!(peek.address, "c-osc");
+    assert_eq!(peek.name, "Check diff");
+    assert_eq!(peek.parent_name.as_deref(), Some("Alpha task"));
+    assert!(peek.tab_named);
+    assert!(peek.many_in_space);
+}
+
+#[test]
+fn collect_parent_groups_prefers_report_msg_survives_done_and_ignores_adopted_kids_for_many_in_tab()
+{
+    use crate::layout::{Axis, Node};
+    let mut model = Model::default();
+    let mut live: HashMap<String, Value> = HashMap::new();
+    let mut live_titles: HashMap<String, String> = HashMap::new();
+    let mut cached_msgs: HashMap<String, String> = HashMap::new();
+
+    // Parent Antigravity on explicit named tab "Named" WITH adopted codex child in the same tab.
+    // Because the child has a managed ancestor, the tab has only 1 top-level agent (`many_in_tab == false`),
+    // so explicit tab name stays preferred unless unnamed.
+    let named_tab = Tab {
+        id: "tab-aimcp".into(),
+        name: "".into(),
+        root: Node::container(
+            "tab-aimcp",
+            Axis::Row,
+            vec![
+                crate::model::pane("p-parent", "t3rn"),
+                crate::model::pane("adopt:p:t3v6", "t3v6"),
+            ],
+        ),
+        focused: Some("p-parent".into()),
+        before: Vec::new(),
+        zoomed: None,
+        settled: None,
+        rest: Default::default(),
+    };
+    model.add_space("s-aimcp", "aimcp", "/aimcp", named_tab);
+    set_agent(
+        &mut model,
+        "t3rn",
+        Some("working"),
+        Some("antigravity"),
+        true,
+        1,
+    );
+    set_agent(&mut model, "t3v6", Some("done"), Some("codex"), false, 2);
+    live.insert(
+        "t3rn".into(),
+        json!({ "title": "agy", "report": { "app": "antigravity", "msg": "Client BYOK Model Spec", "state": "working" } }),
+    );
+    live.insert(
+        "t3v6".into(),
+        json!({ "parent": "t3rn", "title": "Add per-request models for Ticket 01 | aimcp-byok-01" }),
+    );
+    live_titles.insert("t3rn".into(), "agy".into());
+
+    // Parent Antigravity whose latest done report omitted `msg`, falling back to cached_msgs.
+    add_pane(
+        &mut model,
+        "s-app",
+        "herdr-app",
+        "tab-app",
+        "",
+        "p-app",
+        "t3rq",
+    );
+    set_agent(
+        &mut model,
+        "t3rq",
+        Some("done"),
+        Some("antigravity"),
+        false,
+        3,
+    );
+    live.insert(
+        "t3rq".into(),
+        json!({ "title": "agy", "report": { "app": "antigravity", "state": "done" } }),
+    );
+    cached_msgs.insert("t3rq".into(), "灵动岛任务标题显示设置".into());
+
+    // Parent with explicit tab name and an adopted child in the same tab:
+    // many_in_tab must be false (1 top-level agent), so explicit tab name wins over report.msg.
+    let explicit_with_adopted = Tab {
+        id: "tab-explicit".into(),
+        name: "My Custom Tab".into(),
+        root: Node::container(
+            "tab-explicit",
+            Axis::Row,
+            vec![
+                crate::model::pane("p-exp", "t-exp"),
+                crate::model::pane("adopt:p:c-exp", "c-exp"),
+            ],
+        ),
+        focused: Some("p-exp".into()),
+        before: Vec::new(),
+        zoomed: None,
+        settled: None,
+        rest: Default::default(),
+    };
+    model.add_space("s-exp", "exp-space", "/exp", explicit_with_adopted);
+    set_agent(
+        &mut model,
+        "t-exp",
+        Some("working"),
+        Some("antigravity"),
+        true,
+        4,
+    );
+    set_agent(&mut model, "c-exp", Some("working"), Some("codex"), true, 5);
+    live.insert(
+        "t-exp".into(),
+        json!({ "title": "agy", "report": { "app": "antigravity", "msg": "Should not override tab", "state": "working" } }),
+    );
+    live.insert(
+        "c-exp".into(),
+        json!({ "parent": "t-exp", "report": { "app": "codex", "msg": "Child report task" } }),
+    );
+
+    let groups = collect_parent_groups(&model, &live, &live_titles, &cached_msgs, "/Users/test");
+    let by_addr: HashMap<&str, &ParentGroup> = groups
+        .iter()
+        .map(|g| (g.parent.address.as_str(), g))
+        .collect();
+
+    assert_eq!(by_addr["t3rn"].parent.name, "Client BYOK Model Spec");
+    assert_eq!(by_addr["t3rn"].children.len(), 1);
+    assert_eq!(
+        by_addr["t3rn"].children[0].name,
+        "Add per-request models for Ticket 01 | aimcp-byok-01"
+    );
+
+    assert_eq!(by_addr["t3rq"].parent.name, "灵动岛任务标题显示设置");
+
+    assert_eq!(by_addr["t-exp"].parent.name, "My Custom Tab");
+    assert_eq!(by_addr["t-exp"].children[0].name, "Child report task");
 }

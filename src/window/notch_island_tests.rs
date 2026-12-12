@@ -373,7 +373,7 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
         assert_eq!(peek.address, "child-1");
         assert_eq!(peek.status, crate::notch_island::GroupStatus::Blocked);
         assert_eq!(peek.parent_address.as_deref(), Some("parent-1"));
-        assert_eq!(peek.parent_name.as_deref(), Some("Claude Lead"));
+        assert_eq!(peek.parent_name.as_deref(), Some("core"));
     });
 
     cx.executor()
@@ -1109,7 +1109,7 @@ fn notch_island_peek_click_window(cx: &mut gpui::TestAppContext) {
         assert_eq!(snap.phase, SurfacePhase::Peeking);
         let peek = snap.peek.unwrap();
         assert_eq!(peek.address, "child-blocked");
-        assert_eq!(peek.parent_name.as_deref(), Some("Claude Lead"));
+        assert_eq!(peek.parent_name.as_deref(), Some("core"));
     });
 
     host.emit(NotchIslandEvent::FocusAgent {

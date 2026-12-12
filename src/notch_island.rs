@@ -11,6 +11,7 @@ pub(crate) mod motion;
 mod state;
 #[cfg(test)]
 mod state_tests;
+pub(crate) mod title;
 
 pub(crate) use host::*;
 pub(crate) use state::*;

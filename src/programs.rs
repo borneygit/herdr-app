@@ -277,6 +277,40 @@ pub fn name(app: &str) -> String {
     TABLE.with(|t| find(&t.borrow(), app).map(|(key, e)| e.name.clone().unwrap_or_else(|| key.to_owned()))).unwrap_or_else(|| app.to_owned())
 }
 
+/// Known identity strings (raw app id, display name, canonical key, aliases, run binary)
+/// for filtering out an agent's own name from task titles.
+pub(crate) fn identity_terms(app: &str) -> Vec<String> {
+    let trimmed = app.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |value: &str| {
+        let value = value.trim();
+        if !value.is_empty() && seen.insert(value.to_lowercase()) {
+            terms.push(value.to_owned());
+        }
+    };
+    push(trimmed);
+    TABLE.with(|t| {
+        let t = t.borrow();
+        if let Some((key, entry)) = find(&t, trimmed) {
+            if let Some(display) = entry.name.as_deref() {
+                push(display);
+            }
+            push(key);
+            for alias in &entry.also {
+                push(alias);
+            }
+            if let Some(bin) = entry.run.first() {
+                push(bin);
+            }
+        }
+    });
+    terms
+}
+
 /// An agent's 7501 `app` as a name Herdr ships (`claude` for `claude-code`),
 /// else `other` (`unknown` when it gave none): never the person's own words.
 pub fn agent_name(app: Option<&str>) -> String {
@@ -637,5 +671,23 @@ mod tests {
         ] {
             assert_eq!(icon_bytes(bad), None, "expected None for {bad:?}");
         }
+    }
+
+    #[test]
+    fn identity_terms_collects_canonical_name_aliases_and_run_binary() {
+        let agy = identity_terms("agy");
+        assert!(agy.iter().any(|t| t.eq_ignore_ascii_case("Antigravity")));
+        assert!(agy.iter().any(|t| t == "agy"));
+
+        let antigravity = identity_terms("antigravity");
+        assert!(antigravity.iter().any(|t| t.eq_ignore_ascii_case("Antigravity")));
+        assert!(antigravity.iter().any(|t| t == "agy"));
+
+        let claude = identity_terms("claude-code");
+        assert!(claude.iter().any(|t| t == "Claude Code"));
+        assert!(claude.iter().any(|t| t == "claude"));
+        assert!(claude.iter().any(|t| t == "claude-code"));
+
+        assert!(identity_terms("   ").is_empty());
     }
 }
