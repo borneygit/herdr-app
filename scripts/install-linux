@@ -10,7 +10,7 @@ cargo build --release --locked
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 mkdir -p "$HOME/.local/bin" "$data/applications" "$data/icons/hicolor/scalable/apps"
 ln -sfn "$PWD/target/release/herdr-app" "$HOME/.local/bin/herdr-app"
-cp assets/icons/herdr-ui-icon-clean.svg "$data/icons/hicolor/scalable/apps/herdr-app.svg"
+cp assets/icons/orbit-ui-icon-clean.svg "$data/icons/hicolor/scalable/apps/herdr-app.svg"
 cat > "$data/applications/herdr-app.desktop" <<EOF
 [Desktop Entry]
 Type=Application

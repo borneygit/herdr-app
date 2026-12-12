@@ -26,7 +26,7 @@ use objc2_foundation::{
 };
 use std::cell::RefCell;
 
-const HERDR_RAM_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/herdr-ui-icon-clean.png");
+const HERDR_RAM_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/orbit-ui-icon-clean.png");
 const BEZIER_KAPPA: f64 = 0.552_284_749_8;
 const WING_ICON_SIZE: f64 = 18.0;
 const WING_LEFT_PAD: f64 = 12.0;

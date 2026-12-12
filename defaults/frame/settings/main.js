@@ -1980,8 +1980,8 @@ export default class Settings extends View {
         }, cx))),
         this.row(t, "Check for updates", result, check),
       ])))
-      .child(this.group(t, "Herdr", [
-        this.row(t, `Herdr ${a.version}`, [app[0], staged].filter(Boolean).join(" "), h_flex().max_w_full().flex_wrap().gap(8)
+      .child(this.group(t, "Orbit", [
+        this.row(t, `Orbit ${a.version}`, [app[0], staged].filter(Boolean).join(" "), h_flex().max_w_full().flex_wrap().gap(8)
           .child(this.button(t, "st-whats-new", "What's new", () => { closeOverlay(props()?.overlay); run("app.whats_new"); }))
           .when(Boolean(app[1]), (el) => el.child(app[1]))
           .when(Boolean(ready), (el) => el.child(primary("st-app-update", "Restart to update", () => run("app.update"))))),

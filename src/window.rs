@@ -5058,7 +5058,7 @@ impl AppWindow {
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
-            Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
+            Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Orbit")),
             Request::SetBadge(text) => self.dock_badge.apply_mod(text),
             Request::StartKeyCapture { reply } => self.start_key_capture(reply, window),
             Request::CancelKeyCapture => self.cancel_key_capture(),
@@ -10427,7 +10427,7 @@ export default class Probe extends View {
             cx.window_title()
         };
         assert_eq!(title(json!("acorn"), cx).as_deref(), Some("acorn"));
-        assert_eq!(title(json!(null), cx).as_deref(), Some("Herdr"));
+        assert_eq!(title(json!(null), cx).as_deref(), Some("Orbit"));
     }
 
     include!("window/pane_size_tests.rs");

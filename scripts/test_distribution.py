@@ -231,7 +231,7 @@ printf 'dev PATH added' >> "$3"''')
         checkout = self.bin / "checkout"
         for path in [
             "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES", "scripts/package",
-            "assets/icons/herdr-ui-icon-clean.svg", "assets/icons/Herdr.icns",
+            "assets/icons/orbit-ui-icon-clean.svg", "assets/icons/Orbit.icns",
             "distribution/uninstall.ps1",
         ]:
             destination = checkout / path
@@ -247,7 +247,7 @@ printf 'dev PATH added' >> "$3"''')
         self.stub("cargo", "exit 0")
         for os_name, arch, target, prefix in (
             ("Linux", "x86_64", "linux-x86_64", "herdr-app"),
-            ("Darwin", "arm64", "macos-aarch64", "Herdr.app/Contents/Resources"),
+            ("Darwin", "arm64", "macos-aarch64", "Orbit.app/Contents/Resources"),
             ("MINGW64_NT", "x86_64", "windows-x86_64", "herdr-app"),
         ):
             with self.subTest(target=target):
