@@ -576,15 +576,43 @@ pub(crate) fn peek_header_label(peek: &crate::notch_island::PeekItem) -> &'stati
     }
 }
 
+fn format_place(
+    headline: &str,
+    space_name: &str,
+    tab_name: &str,
+    tab_named: bool,
+    many_in_space: bool,
+) -> String {
+    let headline = headline.trim();
+    let space = space_name.trim();
+    let tab = tab_name.trim();
+    let space_repeats = !space.is_empty() && space == headline;
+    let tab_repeats = !tab.is_empty() && tab == headline;
+    let include_tab = !tab.is_empty() && !tab_repeats && (many_in_space || tab_named);
+
+    if !space.is_empty() && !space_repeats {
+        if include_tab {
+            format!("{space} / {tab}")
+        } else {
+            space.to_owned()
+        }
+    } else if include_tab {
+        if tab_named {
+            tab.to_owned()
+        } else {
+            let label = format!("Tab {tab}");
+            if label == headline {
+                String::new()
+            } else {
+                label
+            }
+        }
+    } else {
+        String::new()
+    }
+}
+
 pub(crate) fn format_peek_subtitle(peek: &crate::notch_island::PeekItem) -> String {
-    let space = peek.space_name.trim();
-    let tab = peek.tab_name.trim();
-    let place = match (space.is_empty(), tab.is_empty()) {
-        (false, false) => format!("{space} / {tab}"),
-        (false, true) => space.to_owned(),
-        (true, false) => tab.to_owned(),
-        (true, true) => String::new(),
-    };
     let status_note = match peek.status {
         GroupStatus::Done => "Finished",
         GroupStatus::Blocked | GroupStatus::Working => "Needs attention",
@@ -595,15 +623,31 @@ pub(crate) fn format_peek_subtitle(peek: &crate::notch_island::PeekItem) -> Stri
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let place = format_place(
+            parent,
+            &peek.space_name,
+            &peek.tab_name,
+            peek.tab_named,
+            peek.many_in_space,
+        );
         if place.is_empty() {
             format!("Under {parent}")
         } else {
             format!("Under {parent} · {place}")
         }
-    } else if place.is_empty() {
-        status_note.to_owned()
     } else {
-        format!("{place} · {status_note}")
+        let place = format_place(
+            &peek.name,
+            &peek.space_name,
+            &peek.tab_name,
+            peek.tab_named,
+            peek.many_in_space,
+        );
+        if place.is_empty() {
+            status_note.to_owned()
+        } else {
+            format!("{place} · {status_note}")
+        }
     }
 }
 
@@ -665,28 +709,28 @@ pub(crate) fn group_status_label(status: GroupStatus) -> &'static str {
     })
 }
 
-pub(crate) fn format_parent_subtitle(group: &ParentGroup) -> String {
-    let mut parts: Vec<_> = [group.parent.space_name.trim(), group.parent.tab_name.trim()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect();
-    let place = parts.join(" / ");
-    let count = group.children.len();
-    if count == 0 {
-        return place;
-    }
-    let children = if count == 1 {
-        "1 sub-agent".to_owned()
-    } else {
-        format!("{count} sub-agents")
-    };
-    parts.clear();
-    parts.extend(
-        [place.as_str(), children.as_str()]
-            .into_iter()
-            .filter(|part| !part.is_empty()),
+pub(crate) fn format_parent_subtitle(group: &ParentGroup) -> Option<String> {
+    let place = format_place(
+        &group.parent.name,
+        &group.parent.space_name,
+        &group.parent.tab_name,
+        group.parent.tab_named,
+        group.parent.many_in_space,
     );
-    parts.join(" · ")
+    let count = group.children.len();
+    let children = match count {
+        0 => None,
+        1 => Some("1 sub-agent".to_owned()),
+        n => Some(format!("{n} sub-agents")),
+    };
+    let parts: Vec<&str> = [
+        (!place.is_empty()).then_some(place.as_str()),
+        children.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub(crate) fn format_child_overflow(hidden_count: usize) -> String {
@@ -791,6 +835,8 @@ mod tests {
             name: address.into(),
             space_name: "Herdr".into(),
             tab_name: "Core".into(),
+            tab_named: true,
+            many_in_space: false,
             status,
             seq: 0,
         }
@@ -1089,9 +1135,11 @@ mod tests {
             address: "agent-1".to_owned(),
             status,
             app: Some("claude-code".to_owned()),
-            name: "Claude Lead".to_owned(),
+            name: "Fix notch island".to_owned(),
             space_name: space_name.to_owned(),
             tab_name: tab_name.to_owned(),
+            tab_named: !tab_name.is_empty(),
+            many_in_space: false,
             parent_address: parent_name.map(|_| "parent-0".to_owned()),
             parent_name: parent_name.map(str::to_owned),
         }
@@ -1227,20 +1275,20 @@ mod tests {
             "Herdr / core · Needs attention"
         );
         assert_eq!(
-            format_peek_subtitle(&peek_fixture("Herdr", "core", Some("Claude Lead"))),
-            "Under Claude Lead · Herdr / core"
+            format_peek_subtitle(&peek_fixture("Herdr", "core", Some("Auth Lead"))),
+            "Under Auth Lead · Herdr / core"
         );
         assert_eq!(
-            format_peek_subtitle(&peek_fixture("Herdr", "", Some("Claude Lead"))),
-            "Under Claude Lead · Herdr"
+            format_peek_subtitle(&peek_fixture("Herdr", "", Some("Auth Lead"))),
+            "Under Auth Lead · Herdr"
         );
         assert_eq!(
             format_peek_subtitle(&peek_fixture("", "core", None)),
             "core · Needs attention"
         );
         assert_eq!(
-            format_peek_subtitle(&peek_fixture("", "", Some("Claude Lead"))),
-            "Under Claude Lead"
+            format_peek_subtitle(&peek_fixture("", "", Some("Auth Lead"))),
+            "Under Auth Lead"
         );
         assert_eq!(
             format_peek_subtitle(&peek_fixture("", "", None)),
@@ -1258,6 +1306,92 @@ mod tests {
         assert_eq!(
             format_peek_subtitle(&peek_fixture_with_status(GroupStatus::Done, "", "", None)),
             "Finished"
+        );
+
+        // Unnamed tab hides "/ 1" when only one active task is in the space.
+        let mut unnamed = peek_fixture_with_status(GroupStatus::Done, "aimcp", "1", None);
+        unnamed.tab_named = false;
+        assert_eq!(format_peek_subtitle(&unnamed), "aimcp · Finished");
+
+        // When parent fell back to space_name, avoid repeating space_name in peek subtitle.
+        let mut fell_back = peek_fixture_with_status(GroupStatus::Done, "aimcp", "1", None);
+        fell_back.name = "aimcp".to_owned();
+        fell_back.tab_named = false;
+        assert_eq!(format_peek_subtitle(&fell_back), "Finished");
+
+        // Sub-agent under a parent that fell back to space_name drops duplicate space_name.
+        let mut sub_under_space = peek_fixture("aimcp", "1", Some("aimcp"));
+        sub_under_space.tab_named = false;
+        assert_eq!(format_peek_subtitle(&sub_under_space), "Under aimcp");
+        sub_under_space.many_in_space = true;
+        sub_under_space.tab_name = "2".to_owned();
+        assert_eq!(
+            format_peek_subtitle(&sub_under_space),
+            "Under aimcp · Tab 2"
+        );
+    }
+
+    #[test]
+    fn format_parent_subtitle_deduplicates_space_and_tab_places() {
+        let mut base = entry("p1", super::super::AgentStatus::Working);
+        base.name = "Fix notch island".to_owned();
+        base.space_name = "aimcp".to_owned();
+        base.tab_name = "1".to_owned();
+        base.tab_named = false;
+        base.many_in_space = false;
+
+        // Default unnamed tab, single active task in space -> space only.
+        assert_eq!(
+            format_parent_subtitle(&ParentGroup::from_parts(base.clone(), vec![]).unwrap()),
+            Some("aimcp".to_owned())
+        );
+
+        // Multiple active tasks in the same space -> include tab index.
+        let mut multi = base.clone();
+        multi.many_in_space = true;
+        multi.tab_name = "2".to_owned();
+        assert_eq!(
+            format_parent_subtitle(&ParentGroup::from_parts(multi, vec![]).unwrap()),
+            Some("aimcp / 2".to_owned())
+        );
+
+        // Explicit tab name different from headline -> include tab name.
+        let mut custom = base.clone();
+        custom.tab_named = true;
+        custom.tab_name = "api-refactor".to_owned();
+        assert_eq!(
+            format_parent_subtitle(&ParentGroup::from_parts(custom, vec![]).unwrap()),
+            Some("aimcp / api-refactor".to_owned())
+        );
+
+        // Explicit tab name equal to headline -> hide duplicate tab name.
+        let mut same_tab = base.clone();
+        same_tab.tab_named = true;
+        same_tab.tab_name = "Fix notch island".to_owned();
+        assert_eq!(
+            format_parent_subtitle(&ParentGroup::from_parts(same_tab, vec![]).unwrap()),
+            Some("aimcp".to_owned())
+        );
+
+        // Headline fell back to space_name: 0 children -> None, with children -> only child count.
+        let mut fallback = base.clone();
+        fallback.name = "aimcp".to_owned();
+        assert_eq!(
+            format_parent_subtitle(&ParentGroup::from_parts(fallback.clone(), vec![]).unwrap()),
+            None
+        );
+        let child = entry("c1", super::super::AgentStatus::Working);
+        assert_eq!(
+            format_parent_subtitle(
+                &ParentGroup::from_parts(fallback.clone(), vec![child.clone()]).unwrap()
+            ),
+            Some("1 sub-agent".to_owned())
+        );
+        fallback.many_in_space = true;
+        fallback.tab_name = "2".to_owned();
+        assert_eq!(
+            format_parent_subtitle(&ParentGroup::from_parts(fallback, vec![child]).unwrap()),
+            Some("Tab 2 · 1 sub-agent".to_owned())
         );
     }
 

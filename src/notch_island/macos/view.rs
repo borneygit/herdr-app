@@ -1028,7 +1028,7 @@ fn draw_expanded_lower(
         let (entry, subtitle) = match row.kind {
             ExpandedRowKind::Parent { group_index } => {
                 let group = &expanded.groups[group_index];
-                (&group.parent, Some(format_parent_subtitle(group)))
+                (&group.parent, format_parent_subtitle(group))
             }
             ExpandedRowKind::Child {
                 group_index,
@@ -1307,9 +1307,11 @@ mod tests {
                     address: "done-parent".into(),
                     parent_address: None,
                     app: Some("codex".into()),
-                    name: "Codex".into(),
+                    name: "Fix tests".into(),
                     space_name: "Herdr".into(),
                     tab_name: "Core".into(),
+                    tab_named: true,
+                    many_in_space: false,
                     status: AgentStatus::Done,
                     seq: 1,
                 },
