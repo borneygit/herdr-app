@@ -145,6 +145,12 @@ impl AppWindow {
     }
 
     pub(super) fn pane_drag_layer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let preview_radius = self.pane_style().map_or(0.0, |f| {
+            let corner_max = f.corners.as_ref().map_or(0.0, |c| {
+                c.radii.iter().copied().fold(0.0_f32, f32::max)
+            });
+            f.radius.unwrap_or(0.0).max(corner_max)
+        });
         let preview = self.pane_drag.as_ref().and_then(|d| d.target.as_ref()).and_then(|(id, edge)| {
             let mut b = *self.bounds.borrow().get(id)?;
             match edge {
@@ -155,6 +161,7 @@ impl AppWindow {
                 None => {}
             }
             Some(div().absolute().left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height)
+                .when(preview_radius > 0.0, |d| d.rounded(settings::z(preview_radius)))
                 .bg(c("accent").opacity(0.18)).border_2().border_color(c("accent")).into_any_element())
         });
         let this = cx.entity().downgrade();
