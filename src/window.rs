@@ -70,12 +70,64 @@ fn traffic_light_divider_inset(n: &Node, axis: Axis, index: usize, macos: bool, 
     }).reduce(f32::min).unwrap_or(0.0)
 }
 
-fn separator_line(row: bool, width: f32, color: Hsla, top: f32) -> Div {
-    div().bg(color)
+fn node_corner_radius(n: &Node, depth: usize) -> f32 {
+    let mut r = n.radius.unwrap_or(0.0).max(
+        n.corners.as_ref().map_or(0.0, |c| c.radii.iter().copied().fold(0.0_f32, f32::max)),
+    );
+    if let Some(Content::Context { pane: Some(p), .. }) = n.content() {
+        r = r.max(p.radius.unwrap_or(0.0)).max(
+            p.corners.as_ref().map_or(0.0, |c| c.radii.iter().copied().fold(0.0_f32, f32::max)),
+        );
+    }
+    if r > 0.0 || depth >= 2 {
+        return r;
+    }
+    match &n.kind {
+        Kind::Stack { .. } => n.active_child().map_or(0.0, |c| node_corner_radius(c, depth + 1)),
+        Kind::Row { children } | Kind::Column { children } => {
+            let mut shown = children.iter().filter(|c| !c.hidden);
+            let first = shown.next().map_or(0.0, |c| node_corner_radius(c, depth + 1));
+            let last = shown.last().map_or(first, |c| node_corner_radius(c, depth + 1));
+            first.max(last)
+        }
+        Kind::Block { .. } => 0.0,
+    }
+}
+
+fn divider_end_inset(n: &Node, gap: f32, index: usize, zoom: f32) -> f32 {
+    if gap <= 0.0 {
+        return 0.0;
+    }
+    let shown: Vec<_> = n.children().iter().filter(|c| !c.hidden).collect();
+    let r = [shown.get(index), shown.get(index + 1)]
+        .into_iter()
+        .flatten()
+        .map(|c| node_corner_radius(c, 0))
+        .fold(0.0_f32, f32::max);
+    if r > 0.0 {
+        r.clamp(crate::ui_tokens::DIVIDER_INSET_MIN, crate::ui_tokens::DIVIDER_INSET_MAX) * zoom
+    } else if n.divider.as_ref().is_some_and(|d| d.hover.is_some() || d.active.is_some()) {
+        crate::ui_tokens::DIVIDER_INSET_DEFAULT * zoom
+    } else {
+        0.0
+    }
+}
+
+fn separator_line(row: bool, width: f32, color: Hsla, top: f32, end_inset: f32) -> Div {
+    let start = top.max(end_inset);
+    div()
+        .bg(color)
+        .rounded_full()
         .when(row, |d| d.w(px(width)))
-        .when(row && top == 0.0, |d| d.h_full())
-        .when(row && top > 0.0, |d| d.absolute().top(px(top)).bottom_0())
-        .when(!row, |d| d.h(px(width)).w_full())
+        .when(row && start == 0.0 && end_inset == 0.0, |d| d.h_full())
+        .when(row && (start > 0.0 || end_inset > 0.0), |d| {
+            d.absolute().top(px(start)).bottom(px(end_inset))
+        })
+        .when(!row, |d| d.h(px(width)))
+        .when(!row && end_inset == 0.0, |d| d.w_full())
+        .when(!row && end_inset > 0.0, |d| {
+            d.absolute().left(px(end_inset)).right(px(end_inset))
+        })
 }
 
 fn c(name: &str) -> Hsla {
@@ -5929,12 +5981,13 @@ impl AppWindow {
         sep = if row { sep.w(px(width)).h_full() } else { sep.h(px(width)).w_full() };
         if let Some((w, color)) = line {
             let top = traffic_light_divider_inset(n, axis, index, cfg!(target_os = "macos"), zoom) * zoom;
+            let end_inset = divider_end_inset(n, gap, index, zoom);
             if top > 0.0
                 && let Some(Paint::Color(background)) = n.children().iter().filter(|child| !child.hidden).nth(index).and_then(|child| child.background.as_ref())
             {
                 sep = sep.bg(c(background));
             }
-            sep = sep.child(separator_line(row, w, color, top));
+            sep = sep.child(separator_line(row, w, color, top, end_inset));
         }
         if resizable {
             let container = n.id.clone();
@@ -7752,7 +7805,7 @@ mod tests {
             let observed = bounds.clone();
             context.draw(point(px(0.0), px(0.0)), size(px(1.0), px(100.0)), move |_, _| {
                 div().size_full().relative().flex().items_center().justify_center().child(
-                    super::separator_line(true, 1.0, gpui::rgb(0xffffff).into(), top).child(
+                    super::separator_line(true, 1.0, gpui::rgb(0xffffff).into(), top, 0.0).child(
                         gpui::canvas(move |bounds, _, _| observed.set(bounds), |_, _, _, _| {}).size_full()
                     )
                 )
@@ -7762,6 +7815,44 @@ mod tests {
         }
         layout.traffic_lights = None;
         assert_eq!(super::traffic_light_divider_inset(&layout, crate::layout::Axis::Row, 0, true, 1.0), 0.0);
+    }
+
+    #[gpui::test]
+    fn gap_dividers_inset_to_match_rounded_siblings(cx: &mut TestAppContext) {
+        use crate::layout::{Axis, Content, Corners, Divider, Node};
+        use std::{cell::Cell, rc::Rc};
+
+        let mut left = Node::block("left", Content::Terminal { terminal: "t1".into() });
+        left.radius = Some(10.0);
+        let mut right = Node::block("right", Content::Terminal { terminal: "t2".into() });
+        right.corners = Some(Corners { radii: [10.0, 10.0, 10.0, 10.0], outside: "canvas".into() });
+        let mut row = Node::container("row", Axis::Row, vec![left, right]);
+        row.divider = Some(Divider { width: 2.0, color: "#00000000".into(), hover: Some("accent".into()), active: Some("accent".into()) });
+
+        assert_eq!(super::divider_end_inset(&row, 0.0, 0, 1.0), 0.0);
+        assert_eq!(super::divider_end_inset(&row, 6.0, 0, 1.0), 10.0);
+        assert_eq!(super::divider_end_inset(&row, 6.0, 0, 1.5), 15.0);
+
+        let context = cx.add_empty_window();
+        for (is_row, w, h, expected_rect) in [
+            (true, 6.0, 100.0, (2.0, 10.0, 2.0, 80.0)),
+            (false, 100.0, 6.0, (10.0, 2.0, 80.0, 2.0)),
+        ] {
+            let bounds = Rc::new(Cell::new(gpui::Bounds::default()));
+            let observed = bounds.clone();
+            context.draw(point(px(0.0), px(0.0)), size(px(w), px(h)), move |_, _| {
+                div().size_full().relative().flex().items_center().justify_center().child(
+                    super::separator_line(is_row, 2.0, gpui::rgb(0x528bff).into(), 0.0, 10.0).child(
+                        gpui::canvas(move |bounds, _, _| observed.set(bounds), |_, _, _, _| {}).size_full()
+                    )
+                )
+            });
+            let got = bounds.get();
+            assert_eq!(got.origin.x, px(expected_rect.0));
+            assert_eq!(got.origin.y, px(expected_rect.1));
+            assert_eq!(got.size.width, px(expected_rect.2));
+            assert_eq!(got.size.height, px(expected_rect.3));
+        }
     }
 
     #[gpui::test]

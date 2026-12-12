@@ -224,7 +224,7 @@ export default class Settings extends View {
   }
 
   card(t, rows) {
-    return this.rows(t, rows).rounded(11).border_1().border_color(t.border).bg(t.surface);
+    return this.rows(t, rows).rounded(11).overflow_hidden().border_1().border_color(t.border).bg(t.surface);
   }
 
   group(t, title, rows, caption) {

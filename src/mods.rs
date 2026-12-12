@@ -2011,6 +2011,28 @@ pub fn apply_theme(cx: &mut App) {
             let theme = gpui_base::Theme::global_mut(cx);
             theme.appearance = if crate::settings::get().dark { gpui_base::ThemeAppearance::Dark } else { gpui_base::ThemeAppearance::Light };
             theme.tokens.colors = colors;
+            let muted = crate::settings::color("muted");
+            theme.scrollbar = gpui_base::ScrollbarTheme::new().with_styles(
+                gpui_base::ScrollbarStyles::default()
+                    .thumb(|s| {
+                        s.width(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_WIDTH))
+                            .inset(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_INSET))
+                            .radius(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_RADIUS))
+                            .bg(muted.opacity(crate::ui_tokens::SCROLLBAR_THUMB_ALPHA_REST))
+                    })
+                    .thumb_hover(|s| {
+                        s.width(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_HOVER_WIDTH))
+                            .inset(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_INSET))
+                            .radius(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_RADIUS))
+                            .bg(muted.opacity(crate::ui_tokens::SCROLLBAR_THUMB_ALPHA_ACTIVE))
+                    })
+                    .thumb_active(|s| {
+                        s.width(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_ACTIVE_WIDTH))
+                            .inset(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_INSET))
+                            .radius(gpui::px(crate::ui_tokens::SCROLLBAR_THUMB_RADIUS))
+                            .bg(muted.opacity(crate::ui_tokens::SCROLLBAR_THUMB_ALPHA_ACTIVE))
+                    }),
+            );
         }
         Err(e) => tracing::error!("theme did not map onto mod tokens: {e}"),
     }
@@ -2207,6 +2229,15 @@ mod tests {
             from_host(&validated),
             json!({"ok": false, "loadable": false, "error": "Herdr app is not ready", "entries": []})
         );
+    }
+
+    #[gpui::test]
+    fn apply_theme_installs_scrollbar_theme(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            super::apply_theme(cx);
+            let theme = gpui_base::Theme::global(cx);
+            let _ = theme.scrollbar.styles();
+        });
     }
 
     #[gpui::test]

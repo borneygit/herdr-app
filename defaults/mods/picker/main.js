@@ -176,20 +176,24 @@ export default class Picker extends View {
           .child(r.w.name);
       }
       if (r.kind === "earlier") {
-        return h_flex()
-          .id("pk-earlier")
-          .mt(6)
-          .px(10)
-          .py(6)
-          .border_t(1)
-          .border_color(t.border)
-          .text_size(12)
-          .text_color(t.dim)
-          .cursor_pointer()
-          .when(r === sel, (el) => el.bg(t.hover).text_color(t.foreground))
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => this.go(r, cx))
-          .child(`earlier: ${r.count} quiet space${r.count > 1 ? "s" : ""} ${this.showEarlier ? "▴" : "▾"}`);
+        return v_flex()
+          .w_full()
+          .child(div().mx(8).mt(4).mb(2).h(1).rounded_full().bg(t.border))
+          .child(
+            h_flex()
+              .id("pk-earlier")
+              .mx(4)
+              .px(10)
+              .py(5)
+              .rounded(7)
+              .text_size(12)
+              .text_color(t.dim)
+              .cursor_pointer()
+              .when(r === sel, (el) => el.bg(t.hover).text_color(t.foreground))
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.go(r, cx))
+              .child(`earlier: ${r.count} quiet space${r.count > 1 ? "s" : ""} ${this.showEarlier ? "▴" : "▾"}`),
+          );
       }
       const on = r === sel;
       if (r.kind === "new" || r.kind === "space") {

@@ -40,6 +40,7 @@ mod sprites;
 mod telemetry;
 mod feedback;
 mod terminal;
+mod ui_tokens;
 mod update;
 mod update_notes;
 mod vt;

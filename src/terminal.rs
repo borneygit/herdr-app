@@ -3236,11 +3236,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             && let Some((top, len)) = scrollbar_thumb(sb.total, sb.offset, sb.len, track, f32::from(cell.height))
         {
             let lane = scrollbar_lane(bounds, origin, cell.width * f32::from(g.vt.cols), px(track));
-            let w = px(4.0);
-            let x = lane.origin.x + lane.size.width - w - px(2.0);
-            let color = crate::settings::color("muted");
-            let rail = Bounds::new(point(x + w / 2.0 - px(0.5), origin.y), size(px(1.0), px(track)));
-            window.paint_quad(fill(snap_box(rail), color.opacity(0.35)));
+            let w = px(crate::ui_tokens::SCROLLBAR_THUMB_WIDTH);
+            let x = lane.origin.x + lane.size.width - w - px(crate::ui_tokens::SCROLLBAR_THUMB_INSET);
+            let color = crate::settings::color("muted").opacity(crate::ui_tokens::SCROLLBAR_THUMB_ALPHA_REST);
             let thumb = Bounds::new(point(x, origin.y + px(top)), size(w, px(len)));
             window.paint_quad(fill(snap_box(thumb), color).corner_radii(w / 2.0));
             g.thumb = Some(Bounds::new(point(lane.origin.x, thumb.origin.y), size(lane.size.width, thumb.size.height)));
