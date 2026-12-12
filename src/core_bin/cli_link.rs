@@ -3,8 +3,21 @@
 use std::io;
 use std::path::Path;
 
+fn bundle_cli_name(exe: &Path) -> Option<&'static str> {
+    if !exe.is_absolute() {
+        return None;
+    }
+    if exe.ends_with("Orbit.app/Contents/MacOS/Orbit") {
+        Some("orbit")
+    } else if exe.ends_with("Herdr.app/Contents/MacOS/Herdr") {
+        Some("herdr-app")
+    } else {
+        None
+    }
+}
+
 fn herdr_bundle(exe: &Path) -> bool {
-    exe.is_absolute() && exe.ends_with("Herdr.app/Contents/MacOS/Herdr")
+    bundle_cli_name(exe).is_some()
 }
 
 fn installed_bundle(exe: &Path) -> bool {
@@ -14,10 +27,10 @@ fn installed_bundle(exe: &Path) -> bool {
 }
 
 pub(super) fn ensure(home: &Path, exe: &Path) -> io::Result<()> {
-    if !installed_bundle(exe) {
+    let Some(cli_name) = bundle_cli_name(exe).filter(|_| installed_bundle(exe)) else {
         return Ok(());
-    }
-    let link = home.join(".local/bin/herdr-app");
+    };
+    let link = home.join(".local/bin").join(cli_name);
     match std::fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target = std::fs::read_link(&link)?;
@@ -25,7 +38,7 @@ pub(super) fn ensure(home: &Path, exe: &Path) -> io::Result<()> {
                 return Ok(());
             }
             let resolved = if target.is_absolute() { target } else { link.parent().unwrap().join(target) };
-            if !herdr_bundle(&resolved) {
+            if bundle_cli_name(&resolved) != Some(cli_name) {
                 return Ok(());
             }
             std::fs::remove_file(&link)?;
@@ -96,6 +109,27 @@ mod tests {
         ] {
             ensure(&home, Path::new(skipped)).unwrap();
             assert!(link.symlink_metadata().is_err(), "{skipped}");
+        }
+
+        let orbit_exe = home.join("Applications/Orbit.app/Contents/MacOS/Orbit");
+        let orbit_link = home.join(".local/bin/orbit");
+        ensure(&home, &orbit_exe).unwrap();
+        assert_eq!(std::fs::read_link(&orbit_link).unwrap(), orbit_exe);
+        // Updating Orbit link leaves any existing herdr-app link untouched.
+        symlink(home.join("Applications/Herdr.app/Contents/MacOS/Herdr"), &link).unwrap();
+        let old_orbit = home.join("old/Orbit.app/Contents/MacOS/Orbit");
+        std::fs::remove_file(&orbit_link).unwrap();
+        symlink(&old_orbit, &orbit_link).unwrap();
+        ensure(&home, &orbit_exe).unwrap();
+        assert_eq!(std::fs::read_link(&orbit_link).unwrap(), orbit_exe);
+        assert_eq!(std::fs::read_link(&link).unwrap(), home.join("Applications/Herdr.app/Contents/MacOS/Herdr"));
+        std::fs::remove_file(&orbit_link).unwrap();
+        for skipped in [
+            "/Volumes/Orbit/Orbit.app/Contents/MacOS/Orbit",
+            "/work/target/debug/Orbit.app/Contents/MacOS/Orbit",
+        ] {
+            ensure(&home, Path::new(skipped)).unwrap();
+            assert!(orbit_link.symlink_metadata().is_err(), "{skipped}");
         }
         std::fs::remove_dir_all(home).unwrap();
     }
