@@ -103,7 +103,7 @@ export const ui = {
   },
 
   card(t, rows) {
-    return this.rows(t, rows).rounded(8).border_1().border_color(t.subtleBorder).bg(t.card);
+    return this.rows(t, rows).rounded(8).overflow_hidden().border_1().border_color(t.subtleBorder).bg(t.card);
   },
 
   group(t, title, rows, caption, hint) {
