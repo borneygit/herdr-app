@@ -794,7 +794,7 @@ fn materialize_node(
     let motion_identity = motion_element_id(id, behavior.key.clone(), &component);
     apply_motion(motion_identity, &motions, &mut refinement, window, cx);
     let svg_animation = if matches!(component, Component::Svg(_)) {
-        svg_animation(&mut behavior, &mut refinement)
+        svg_animation(&mut behavior, &mut refinement, window.is_visible(), window.is_window_active())
     } else {
         None
     };
@@ -3246,10 +3246,31 @@ struct Loop {
     easing: String,
 }
 
+const ACTIVE_SPIN_STEP_MS: f64 = 100.0;
+const INACTIVE_SPIN_STEP_MS: f64 = 250.0;
+const INACTIVE_LOOP_STEP_MS: f64 = 100.0;
+const MIN_GRID_WAKE_MS: f64 = 16.0;
+
 /// Shared phase for loops that sample their values during materialization.
 fn loop_clock_ms() -> f64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+fn spin_step_ms(window_visible: bool, window_active: bool) -> Option<f64> {
+    if !window_visible {
+        None
+    } else if window_active {
+        Some(ACTIVE_SPIN_STEP_MS)
+    } else {
+        Some(INACTIVE_SPIN_STEP_MS)
+    }
+}
+
+fn aligned_step_delay(now_ms: f64, step_ms: f64) -> Duration {
+    let rem = step_ms - (now_ms % step_ms);
+    let ms = if rem < MIN_GRID_WAKE_MS { rem + step_ms } else { rem };
+    Duration::from_secs_f64(ms / 1000.0)
 }
 
 thread_local! {
@@ -3260,6 +3281,8 @@ thread_local! {
 fn svg_animation(
     behavior: &mut Behavior,
     refinement: &mut StyleRefinement,
+    visible: bool,
+    active: bool,
 ) -> Option<gpui::TimedTransformation> {
     use gpui::{Easing, TimedTransformation, Transformation};
 
@@ -3267,13 +3290,15 @@ fn svg_animation(
         return None;
     }
     if let Some(period) = behavior.spin.and_then(checked_milliseconds) {
+        let step = spin_step_ms(visible, active)?;
         let rotation = TimedTransformation::rotation(period, Transformation::default());
-        return Some(rotation.with_max_fps(10.0));
+        return Some(rotation.with_max_fps((1000.0 / step) as f32));
     }
 
     // The scene can fade the sprite. Decorations on the SVG still need the
     // ordinary element opacity so they fade with it.
-    if refinement.background.is_some()
+    if !visible
+        || refinement.background.is_some()
         || refinement.border_color.is_some()
         || refinement.box_shadow.is_some()
     {
@@ -3299,7 +3324,7 @@ fn svg_animation(
         .to(Transformation::alpha(fade.to))
         .with_alpha_easing(easing)
         .alternate()
-        .with_max_fps(30.0);
+        .with_max_fps(if active { 30.0 } else { (1000.0 / INACTIVE_LOOP_STEP_MS) as f32 });
     refinement.opacity = None;
     behavior.loops.remove(index);
     Some(animation)
@@ -3353,6 +3378,11 @@ fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, win
         next = next.min((step + 1.0) * ms - now);
         ((step as usize) % list.len(), list.as_slice())
     });
+    let loop_step = if window.is_window_active() {
+        1000.0 / 30.0
+    } else {
+        aligned_step_delay(now, INACTIVE_LOOP_STEP_MS).as_secs_f64() * 1000.0
+    };
     for l in &behavior.loops {
         let phase = (now % l.period) / l.period;
         let x = if phase < 0.5 { phase * 2.0 } else { 2.0 - phase * 2.0 } as f32;
@@ -3370,9 +3400,11 @@ fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, win
             MotionProperty::Left => refinement.inset.left = Some(gpui::px(value).into()),
             MotionProperty::Top => refinement.inset.top = Some(gpui::px(value).into()),
         }
-        next = next.min(1000.0 / 30.0);
+        next = next.min(loop_step);
     }
-    wake_view_after(Duration::from_secs_f64(next.max(1.0) / 1000.0), window, cx);
+    if window.is_visible() {
+        wake_view_after(Duration::from_secs_f64(next.max(1.0) / 1000.0), window, cx);
+    }
     text
 }
 
@@ -4227,6 +4259,39 @@ mod motion_identity_tests {
             apply_behavior(&mut behavior, "disabled", &[truthy]);
             assert!(behavior.disabled);
         }
+    }
+
+    #[test]
+    fn spin_step_throttles_when_inactive_and_stops_when_hidden() {
+        assert_eq!(spin_step_ms(false, true), None);
+        assert_eq!(spin_step_ms(false, false), None);
+        assert_eq!(spin_step_ms(true, true), Some(ACTIVE_SPIN_STEP_MS));
+        assert_eq!(spin_step_ms(true, false), Some(INACTIVE_SPIN_STEP_MS));
+    }
+
+    #[test]
+    fn aligned_step_delay_snaps_staggered_views_to_shared_grid() {
+        for now in [1002.0, 1035.0, 1070.0] {
+            let delay = aligned_step_delay(now, ACTIVE_SPIN_STEP_MS);
+            let target = now + delay.as_secs_f64() * 1000.0;
+            assert!((target - 1100.0).abs() < 1e-6, "now={now} -> target={target}");
+        }
+        let close_delay = aligned_step_delay(1095.0, ACTIVE_SPIN_STEP_MS);
+        let close_target = 1095.0 + close_delay.as_secs_f64() * 1000.0;
+        assert!((close_target - 1200.0).abs() < 1e-6, "target={close_target}");
+    }
+
+    #[test]
+    fn scene_spinners_preserve_opacity_without_tainting_siblings() {
+        let mut spinner = Behavior { spin: Some(900.0), ..Behavior::default() };
+        let mut faded = StyleRefinement { opacity: Some(0.88), ..StyleRefinement::default() };
+        let mut sibling = StyleRefinement::default();
+        assert!(svg_animation(&mut spinner, &mut faded, true, true).is_some());
+        assert_eq!(faded.opacity, Some(0.88));
+        assert!(svg_animation(&mut spinner, &mut sibling, true, false).is_some());
+        assert_eq!(sibling.opacity, None);
+        assert!(svg_animation(&mut spinner, &mut sibling, false, false).is_none());
+        assert!(svg_animation(&mut spinner, &mut sibling, true, true).is_some());
     }
 }
 

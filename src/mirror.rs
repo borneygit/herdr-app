@@ -147,14 +147,24 @@ impl Document {
     }
 }
 
+fn is_default_seen(word: Option<&str>, seen: bool) -> bool {
+    word.is_none() && seen
+}
+
 impl View {
     pub fn capture(model: &Model) -> Self {
+        let placed: std::collections::HashSet<String> = model.all_addresses().into_iter().collect();
         Self {
             active: model.active.clone(),
             recent: model.recent.clone(),
             spaces: model.spaces.iter().map(|s| (s.id.clone(), s.active.clone())).collect(),
             tabs: model.tabs().map(|t| (t.id.clone(), TabView { focused: t.focused.clone(), before: t.before.clone(), zoomed: t.zoomed.clone(), settled: t.settled })).collect(),
-            attention: model.agents.iter().map(|(a, s)| (a.clone(), Seen { word: s.word.clone(), seen: s.seen })).collect(),
+            attention: model
+                .agents
+                .iter()
+                .filter(|(a, s)| placed.contains(a.as_str()) && !is_default_seen(s.word.as_deref(), s.seen))
+                .map(|(a, s)| (a.clone(), Seen { word: s.word.clone(), seen: s.seen }))
+                .collect(),
         }
     }
 
@@ -162,6 +172,7 @@ impl View {
     /// resetting choices already made on other machines during startup.
     pub fn apply_machine(&self, model: &mut Model, machine: Option<&str>) {
         let mut merged = Self::capture(model);
+        let placed: std::collections::HashSet<String> = model.all_addresses().into_iter().collect();
         for space in model.spaces.iter().filter(|s| s.machine.as_deref() == machine) {
             if let Some(active) = self.spaces.get(&space.id) {
                 merged.spaces.insert(space.id.clone(), active.clone());
@@ -176,7 +187,10 @@ impl View {
             }
         }
         for (address, seen) in &self.attention {
-            if address.split_once('/').map(|(m, _)| m) == machine {
+            if address.split_once('/').map(|(m, _)| m) == machine
+                && placed.contains(address.as_str())
+                && !is_default_seen(seen.word.as_deref(), seen.seen)
+            {
                 merged.attention.insert(address.clone(), seen.clone());
             }
         }
@@ -186,6 +200,8 @@ impl View {
         merged.apply(model);
         for (address, seen) in &self.attention {
             if address.split_once('/').map(|(m, _)| m) == machine
+                && placed.contains(address.as_str())
+                && !is_default_seen(seen.word.as_deref(), seen.seen)
                 && let Some(agent) = model.agents.get_mut(address)
                 && agent.word == seen.word
             {
@@ -198,7 +214,13 @@ impl View {
         let unloaded = |id: &str| !loaded(id.split_once('/').map(|(m, _)| m));
         self.spaces.extend(saved.spaces.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
         self.tabs.extend(saved.tabs.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
-        self.attention.extend(saved.attention.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
+        self.attention.extend(
+            saved
+                .attention
+                .iter()
+                .filter(|(id, v)| unloaded(id) && !is_default_seen(v.word.as_deref(), v.seen))
+                .map(|(id, v)| (id.clone(), v.clone())),
+        );
     }
 
     pub fn apply(&self, model: &mut Model) {
@@ -219,7 +241,9 @@ impl View {
         model.active = self.active.clone().filter(|id| model.space(id).is_some()).or_else(|| model.spaces.first().map(|s| s.id.clone()));
         model.recent = self.recent.clone();
         for (a, s) in &self.attention {
-            model.agents.entry(a.clone()).or_insert_with(|| Agent { word: s.word.clone(), seen: s.seen, ..Default::default() });
+            if !is_default_seen(s.word.as_deref(), s.seen) {
+                model.agents.entry(a.clone()).or_insert_with(|| Agent { word: s.word.clone(), seen: s.seen, ..Default::default() });
+            }
         }
     }
 }
@@ -370,5 +394,43 @@ mod tests {
     #[test]
     fn fresh_ids_are_not_a_per_screen_counter() {
         assert_ne!(Model::default().fresh_id("p"), Model::default().fresh_id("p"));
+    }
+
+    #[test]
+    fn view_capture_and_restore_drop_dead_and_default_attention() {
+        let mut m = model();
+        m.set_word("t1", Some("working".into()), None, false);
+        m.set_word("t1", Some("done".into()), None, false);
+        m.agents.insert("t_default".into(), Agent { word: None, seen: true, ..Default::default() });
+        m.agents.insert("dead_term".into(), Agent { word: Some("working".into()), seen: true, ..Default::default() });
+
+        let captured = View::capture(&m);
+        assert!(captured.attention.contains_key("t1"));
+        assert!(!captured.attention.contains_key("t_default"));
+        assert!(!captured.attention.contains_key("dead_term"));
+
+        let mut legacy = captured.clone();
+        legacy.attention.insert("dead_term".into(), Seen { word: Some("blocked".into()), seen: false });
+        legacy.attention.insert("t_default_2".into(), Seen { word: None, seen: true });
+        let mut restored = model();
+        legacy.apply_machine(&mut restored, None);
+        assert!(restored.agents.contains_key("t1"));
+        assert!(!restored.agents["t1"].seen);
+        assert!(!restored.agents.contains_key("dead_term"));
+        assert!(!restored.agents.contains_key("t_default_2"));
+    }
+
+    #[test]
+    fn preserve_unloaded_keeps_meaningful_attention_and_drops_default_noise() {
+        let mut current = View::default();
+        let mut saved = View::default();
+        saved.attention.insert("mac/t1".into(), Seen { word: Some("done".into()), seen: false });
+        saved.attention.insert("mac/t_noise".into(), Seen { word: None, seen: true });
+        saved.attention.insert("t_local_noise".into(), Seen { word: None, seen: true });
+
+        current.preserve_unloaded(&saved, |machine| machine.is_none());
+        assert!(current.attention.contains_key("mac/t1"));
+        assert!(!current.attention.contains_key("mac/t_noise"));
+        assert!(!current.attention.contains_key("t_local_noise"));
     }
 }

@@ -7,17 +7,29 @@ use super::{
     host_platform, policy,
 };
 use delegate::Delegate;
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    MainThreadMarker, MainThreadOnly,
+    ffi::NSInteger,
+    msg_send,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+    sel,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use serde_json::json;
 use std::{collections::BTreeMap, ffi::c_void, path::PathBuf, ptr::NonNull};
+
+// Verified against Apple WebKit / objc2-web-kit 0.3.2:
+// WKInactiveSchedulingPolicySuspend = 0, Throttle = 1, None = 2.
+const WK_INACTIVE_SCHEDULING_POLICY_SUSPEND: NSInteger = 0;
 
 pub struct MacWkWebViewHost {
     marker: MainThreadMarker,
     events: async_channel::Sender<BrowserEvent>,
     delegates: BTreeMap<String, Retained<Delegate>>,
     views: BTreeMap<String, Retained<WKWebView>>,
+    visible: BTreeMap<String, bool>,
     popups: popup::PopupRegistry,
 }
 
@@ -28,6 +40,7 @@ impl MacWkWebViewHost {
             events,
             delegates: BTreeMap::new(),
             views: BTreeMap::new(),
+            visible: BTreeMap::new(),
             popups: popup::PopupRegistry::default(),
         }
     }
@@ -45,6 +58,21 @@ impl MacWkWebViewHost {
             let configuration = WKWebViewConfiguration::new(self.marker);
             let store = WKWebsiteDataStore::defaultDataStore(self.marker);
             configuration.setWebsiteDataStore(&store);
+            // SAFETY: `preferences` is a main-thread `WKPreferences` returned by `WKWebViewConfiguration`;
+            // selector availability is checked before calling `setInactiveSchedulingPolicy:` (macOS 14+).
+            let preferences: Option<Retained<AnyObject>> = msg_send![&*configuration, preferences];
+            if let Some(preferences) = preferences {
+                let can_suspend: bool = msg_send![
+                    &*preferences,
+                    respondsToSelector: sel!(setInactiveSchedulingPolicy:)
+                ];
+                if can_suspend {
+                    let (): () = msg_send![
+                        &*preferences,
+                        setInactiveSchedulingPolicy: WK_INACTIVE_SCHEDULING_POLICY_SUSPEND
+                    ];
+                }
+            }
             WKWebView::initWithFrame_configuration(
                 WKWebView::alloc(self.marker),
                 NSRect::new(NSPoint::new(0., 0.), NSSize::new(1., 1.)),
@@ -117,15 +145,18 @@ impl BrowserHost for MacWkWebViewHost {
 
     fn create(&mut self, id: &str, generation: u64, url: &str) -> Result<(), String> {
         let view = self.install(id, generation);
+        set_media_suspended(&view, true);
         if let Err(error) = load_url(&view, &self.delegates[id], url) {
             self.teardown(id, &view);
             return Err(error);
         }
         self.views.insert(id.into(), view);
+        self.visible.insert(id.into(), false);
         Ok(())
     }
 
     fn destroy(&mut self, id: &str) -> Result<(), String> {
+        self.visible.remove(id);
         let Some(view) = self.views.remove(id) else {
             return Err(format!("unknown browser id {id:?}"));
         };
@@ -163,8 +194,12 @@ impl BrowserHost for MacWkWebViewHost {
         Ok(())
     }
 
-    fn sync_frame(&mut self, id: &str, _rect: BrowserRect, _visible: bool) -> Result<(), String> {
-        let _ = self.view(id)?;
+    fn sync_frame(&mut self, id: &str, _rect: BrowserRect, visible: bool) -> Result<(), String> {
+        let view = self.view(id)?;
+        if self.visible.get(id).copied() != Some(visible) {
+            set_media_suspended(view, !visible);
+            self.visible.insert(id.into(), visible);
+        }
         Ok(())
     }
 
@@ -206,10 +241,24 @@ impl BrowserHost for MacWkWebViewHost {
 impl Drop for MacWkWebViewHost {
     fn drop(&mut self) {
         self.popups.close_all();
+        self.visible.clear();
         let views = std::mem::take(&mut self.views);
         for (id, view) in views {
             self.teardown(&id, &view);
         }
         self.delegates.clear();
+    }
+}
+
+fn set_media_suspended(view: &WKWebView, suspended: bool) {
+    // SAFETY: `view` is a live `WKWebView` on the main thread; selector availability is checked before calling (macOS 12+).
+    unsafe {
+        let supported: bool = msg_send![
+            view,
+            respondsToSelector: sel!(setAllMediaPlaybackSuspended:completionHandler:)
+        ];
+        if supported {
+            view.setAllMediaPlaybackSuspended_completionHandler(suspended, None);
+        }
     }
 }
