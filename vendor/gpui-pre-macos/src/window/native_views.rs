@@ -249,7 +249,7 @@ impl Drop for Attachment {
     }
 }
 
-/// Adds `view` beneath the window's GPUI view, hidden until a scene shows it.
+/// Creates a container holding `view`, kept detached until a scene shows it.
 ///
 /// # Safety
 ///
@@ -262,22 +262,14 @@ pub(super) unsafe fn attach(
 ) -> Option<Box<dyn Any>> {
     // SAFETY: The caller guarantees `view` is a live `NSView`.
     let view = unsafe { Retained::retain(view.as_ptr().cast::<NSView>()) }?;
-    let gpui_view = window_state.lock().native_view.as_ptr();
-    // SAFETY: The GPUI view is live and in the window's content view, and this
-    // runs on the main thread. The window state is unlocked because AppKit calls
-    // back into the window as its view hierarchy changes.
+    // SAFETY: Both views are live on the main thread; the container stays detached
+    // from the window's content view until `apply_layout` gives it a placement so
+    // inactive WKWebViews satisfy `WKInactiveSchedulingPolicy::Suspend` (HERDR:).
     let container = unsafe {
         let container: Retained<NSView> = msg_send![container_class(), new];
         let _: () = msg_send![&*container, setClipsToBounds: true];
         container.setHidden(true);
         container.addSubview(&view);
-        let content_view: *mut AnyObject = msg_send![gpui_view, superview];
-        let _: () = msg_send![
-            content_view,
-            addSubview: &*container,
-            positioned: NSWindowOrderingMode::Below,
-            relativeTo: gpui_view
-        ];
         container
     };
     window_state.lock().native_views.views.push(AttachedView {
@@ -473,6 +465,22 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
     for (view, container, placement) in placements {
         match placement {
             Some(placement) => {
+                // HERDR: reattach the container under the GPUI view when shown.
+                // SAFETY: `container` and `gpui_view` are live on the main thread,
+                // and `content_view` is non-null while the window holds `gpui_view`.
+                unsafe {
+                    if container.superview().is_none() {
+                        let content_view: *mut AnyObject = msg_send![gpui_view, superview];
+                        if !content_view.is_null() {
+                            let _: () = msg_send![
+                                content_view,
+                                addSubview: &*container,
+                                positioned: NSWindowOrderingMode::Below,
+                                relativeTo: gpui_view
+                            ];
+                        }
+                    }
+                }
                 container.setFrame(to_rect(placement.container));
                 view.setFrame(to_rect(placement.view));
                 container.setHidden(false);
@@ -481,6 +489,9 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                 // SAFETY: The window and both views are live, and drawing runs on the main thread.
                 unsafe { give_up_first_responder(native_window, gpui_view, &view) };
                 container.setHidden(true);
+                // HERDR: detach hidden containers from the window view hierarchy so
+                // WKWebView's `WKInactiveSchedulingPolicy::Suspend` pauses hidden tabs.
+                container.removeFromSuperview();
             }
         }
     }
