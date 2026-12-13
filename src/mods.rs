@@ -648,7 +648,7 @@ pub struct Found {
     pub dir: PathBuf,
     pub hint: Hint,
     pub has_view: bool,
-    pub link_rules: Rc<[links::Rule]>,
+    pub link_rules: std::sync::Arc<[links::Rule]>,
     pub stamp: SystemTime,
     pub manifest_error: Option<String>,
 }
@@ -657,7 +657,7 @@ pub fn scan(previous: &BTreeMap<String, Found>) -> BTreeMap<String, Found> {
     scan_for(&crate::workspace_source::WorkspaceSource::current(), previous)
 }
 
-fn scan_for(source: &crate::workspace_source::WorkspaceSource, previous: &BTreeMap<String, Found>) -> BTreeMap<String, Found> {
+pub(crate) fn scan_for(source: &crate::workspace_source::WorkspaceSource, previous: &BTreeMap<String, Found>) -> BTreeMap<String, Found> {
     let root = source.active_mods_dir();
     let home = source.root();
     let mut found = scan_dir(&root, "", previous);
@@ -2476,7 +2476,7 @@ export default class Panel extends View {
             assert_eq!(check_link_mod(&dir).unwrap_err().to_string(), error);
             let found = scan_dir(&root, "", &original);
             assert_eq!(found["example"].manifest_error.as_deref(), Some(error));
-            assert!(Rc::ptr_eq(&found["example"].link_rules, &original["example"].link_rules));
+            assert!(std::sync::Arc::ptr_eq(&found["example"].link_rules, &original["example"].link_rules));
         }
 
         std::fs::write(&manifest, "{}").unwrap();

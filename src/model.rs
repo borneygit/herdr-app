@@ -656,6 +656,10 @@ impl Model {
         addresses.into_iter().filter_map(|a| self.status(a)).max_by_key(|s| priority(Some(s)))
     }
 
+    /// Drops agent records that are no longer live or placed in any tab.
+    pub fn prune_agents(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.agents.retain(|address, _| keep(address));
+    }
 
 }
 

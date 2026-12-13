@@ -520,9 +520,13 @@ struct Drag {
 #[derive(Default)]
 struct Watched {
     settings: Option<SystemTime>,
+    settings_loaded: bool,
     keys: Option<SystemTime>,
+    keys_loaded: bool,
     force_keys_reload: bool,
     programs: Option<SystemTime>,
+    layout_mtime_name: String,
+    layout_mtime: Option<SystemTime>,
 }
 
 /// A system notification click brings Herdr forward and runs its action or
@@ -701,6 +705,8 @@ pub struct AppWindow {
     system_dark: bool,
     /// The OS tells us when files change (`files.rs`); else the disk is polled.
     file_events: Option<crate::files::FileEvents>,
+    folder_scan_in_flight: bool,
+    folder_scan_gen: u64,
     polls: u64,
     /// The downloaded update the frame's pill offers, and the one closed for now.
     /// What's waiting, in words (`update_label`).
@@ -836,6 +842,8 @@ impl AppWindow {
             window_active: true,
             system_dark: is_dark(window.appearance()),
             file_events,
+            folder_scan_in_flight: false,
+            folder_scan_gen: 0,
             polls: 0,
             update_ready: None,
             update_dismissed: None,
@@ -864,6 +872,9 @@ impl AppWindow {
         // A hidden window draws no frames, so publish here rather than in render:
         // a mod's timer can see it and stop work nobody can see.
         w._visibility = Some(cx.observe_window_visibility(window, |this, _, window, cx| {
+            if window.is_visible() {
+                window.refresh();
+            }
             if mods::publish_window(this.window_json(window)) {
                 this.refresh_snapshot_mods(cx);
             }
@@ -1293,7 +1304,7 @@ impl AppWindow {
 
     fn read_config(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
         let s_time = mtime(&settings::path());
-        let settings_changed = s_time.is_none() || s_time != self.watched.settings;
+        let settings_changed = !self.watched.settings_loaded || s_time != self.watched.settings;
         if settings_changed {
             let loaded = settings::load_person();
             crate::telemetry::set_setting(settings::telemetry_setting(&loaded));
@@ -1308,10 +1319,11 @@ impl AppWindow {
                 }
                 Err(e) => self.report("settings", &e),
             }
-            self.watched.settings = s_time;
+            self.watched.settings = mtime(&settings::path());
+            self.watched.settings_loaded = true;
         }
         let k_time = mtime(&crate::keys::path());
-        if self.watched.force_keys_reload || k_time.is_none() || k_time != self.watched.keys {
+        if self.watched.force_keys_reload || !self.watched.keys_loaded || k_time != self.watched.keys {
             match crate::keys::load(cx) {
                 Ok(bindings) => {
                     crate::keys::install(bindings, cx);
@@ -1320,12 +1332,13 @@ impl AppWindow {
                 Err(e) => {
                     self.report("keys", &e);
                     // `None` means the first load, so a bad reload keeps the installed keys.
-                    if self.watched.keys.is_none() {
+                    if !self.watched.keys_loaded || self.watched.keys.is_none() {
                         crate::keys::install(vec![], cx);
                     }
                 }
             }
             self.watched.keys = mtime(&crate::keys::path());
+            self.watched.keys_loaded = true;
             self.watched.force_keys_reload = false;
         }
         let p_time = mtime(&crate::programs::path());
@@ -1506,6 +1519,19 @@ impl AppWindow {
         if other {
             self.open_kept_windows(window, cx);
         }
+    }
+
+    fn check_layout_file_if_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::workspace_source::WorkspaceSource::is_build_sealed() {
+            return;
+        }
+        let layout_mtime = mtime(&layout_path(&self.layout_name));
+        if self.watched.layout_mtime_name == self.layout_name && self.watched.layout_mtime == layout_mtime {
+            return;
+        }
+        self.watched.layout_mtime_name = self.layout_name.clone();
+        self.watched.layout_mtime = layout_mtime;
+        self.check_layout_file(window, cx);
     }
 
     fn check_layout_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2875,6 +2901,10 @@ impl AppWindow {
             changed |= self.model.set_turn(addr, turn, label.max(self.written_seen.get(addr).copied()));
         }
         self.written_seen.retain(|a, _| self.live.contains_key(a));
+        if listed {
+            let placed: HashSet<String> = self.model.all_addresses().into_iter().collect();
+            self.model.prune_agents(|addr| self.live.contains_key(addr) || placed.contains(addr));
+        }
         changed |= self.share_seen(cx);
         // Changes already made before Herdr started aren't news.
         if self.listed_once {
@@ -5106,6 +5136,7 @@ impl AppWindow {
         let _ = std::fs::remove_file(state_path(&self.layout_name));
         tracing::warn!("escape hatch: {layout} and keys.json set aside as *.reset-<time>");
         self.watched.keys = None;
+        self.watched.force_keys_reload = true;
         install_layouts();
         self.drop_layout_copies(window, cx);
         self.load_layout(DEFAULT_LAYOUT);
@@ -5320,10 +5351,14 @@ impl AppWindow {
         if self.polls.is_multiple_of(25) {
             self.observe();
         }
-        if self.file_events.is_none() || self.polls.is_multiple_of(25) {
+        if self.file_events.is_none() {
             self.reload_config(window, cx);
             self.check_layout_file(window, cx);
             self.sync_folders(window, cx);
+        } else if self.polls.is_multiple_of(150) {
+            self.reload_config(window, cx);
+            self.check_layout_file_if_changed(window, cx);
+            self.sync_folders_background(window, cx);
         }
         let now = Instant::now();
         let expired: Vec<String> = self.overlays.iter().filter(|o| o.expires.is_some_and(|e| e <= now)).map(|o| o.id.clone()).collect();
@@ -5513,7 +5548,35 @@ impl AppWindow {
         if self.runtime.is_none() {
             return;
         }
+        self.folder_scan_gen = self.folder_scan_gen.wrapping_add(1);
         let found = mods::scan(&self.folders);
+        self.apply_scanned_folders(found, window, cx);
+    }
+
+    fn sync_folders_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runtime.is_none() || self.folder_scan_in_flight {
+            return;
+        }
+        self.folder_scan_in_flight = true;
+        let scan_gen = self.folder_scan_gen;
+        let source = crate::workspace_source::WorkspaceSource::current();
+        let previous = self.folders.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { mods::scan_for(&source, &previous) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.folder_scan_in_flight = false;
+                if this.folder_scan_gen == scan_gen && this.runtime.is_some() {
+                    this.apply_scanned_folders(found, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_scanned_folders(&mut self, found: BTreeMap<String, mods::Found>, window: &mut Window, cx: &mut Context<Self>) {
         let edited: BTreeSet<String> = found.iter().filter_map(|(id, f)| {
             self.folders.get(id).filter(|old| old.stamp != f.stamp || old.has_view != f.has_view).map(|_| id.clone())
         }).collect();
@@ -12377,5 +12440,38 @@ export default class Probe extends View {
         std::fs::remove_file(path).unwrap();
         assert_eq!(source.read_text("layouts/custom.json").unwrap(), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_settings_and_keys_only_load_once_until_changed() {
+        in_own_process("missing_config_loads_once");
+    }
+
+    #[gpui::test]
+    fn missing_config_loads_once(cx: &mut gpui::TestAppContext) {
+        if !running_alone("missing_config_loads_once") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "export default () => null;", json!({"id":"test","type":"row","children":[]}));
+        let _ = std::fs::remove_file(crate::settings::path());
+        let _ = std::fs::remove_file(crate::keys::path());
+        view.update_in(cx, |this, _, cx| {
+            this.watched = Default::default();
+            assert!(!this.watched.settings_loaded);
+            assert!(!this.watched.keys_loaded);
+
+            let (settings_changed, _) = this.read_config(cx);
+            assert!(settings_changed, "initial read loads missing settings once");
+            assert!(this.watched.settings_loaded);
+            assert!(this.watched.keys_loaded);
+
+            let (settings_changed, _) = this.read_config(cx);
+            assert!(!settings_changed, "subsequent poll does not reload missing settings");
+
+            std::fs::write(crate::settings::path(), r#"{"zoom":1.25}"#).unwrap();
+            let (settings_changed, _) = this.read_config(cx);
+            assert!(settings_changed, "creating settings.json triggers reload");
+            assert_eq!(this.person.zoom, 1.25);
+        });
     }
 }
