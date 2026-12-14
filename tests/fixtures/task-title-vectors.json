@@ -1,0 +1,484 @@
+[
+  {
+    "name": "P1 task.name overrides pane, tab, explicit session, report, and OSC",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "agy",
+      "programKey": "antigravity",
+      "programName": "Antigravity",
+      "taskName": "Pinned Orchestration Task",
+      "paneTitle": "Manual Pane",
+      "tabName": "Manual Tab",
+      "tabNamed": true,
+      "manyInTab": false,
+      "herdrTitle": "Explicit Session",
+      "herdrTitleSource": "explicit",
+      "reportTitle": "Report Title",
+      "reportMsg": "Report Msg",
+      "statusState": "working",
+      "rawOscTitle": "OSC Task",
+      "liveName": "Worker",
+      "liveTemplate": "tpl"
+    },
+    "expected": "Pinned Orchestration Task"
+  },
+  {
+    "name": "P2 manual paneTitle beats tab, explicit session, reportTitle, and OSC",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "pi",
+      "programKey": "pi",
+      "programName": "Pi",
+      "paneTitle": "Auth Refactor",
+      "tabName": "Old Tab",
+      "tabNamed": true,
+      "manyInTab": false,
+      "herdrTitle": "Explicit Session",
+      "herdrTitleSource": "explicit",
+      "reportTitle": "Report Title",
+      "statusState": "working",
+      "rawOscTitle": "OSC Task"
+    },
+    "expected": "Auth Refactor"
+  },
+  {
+    "name": "P2 numeric or agent-named paneTitle is skipped in favor of explicit tabName",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "agy",
+      "programKey": "antigravity",
+      "programName": "Antigravity",
+      "paneTitle": "2",
+      "tabName": "Design Tab",
+      "tabNamed": true,
+      "manyInTab": false,
+      "herdrTitle": "Explicit Session",
+      "herdrTitleSource": "explicit",
+      "statusState": "working"
+    },
+    "expected": "Design Tab"
+  },
+  {
+    "name": "P2 single-agent tabName beats explicit session when tabNamed is true",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "claude-code",
+      "programKey": "claude",
+      "programName": "Claude Code",
+      "paneTitle": "Claude Code",
+      "tabName": "Billing Flow",
+      "tabNamed": true,
+      "manyInTab": false,
+      "herdrTitle": "Explicit Session",
+      "herdrTitleSource": "explicit",
+      "statusState": "working"
+    },
+    "expected": "Billing Flow"
+  },
+  {
+    "name": "P2 multi-agent tab skips shared tabName so per-agent P3..P7 wins",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "tabName": "Shared Tab",
+      "tabNamed": true,
+      "manyInTab": true,
+      "herdrTitle": "Per-Agent Session",
+      "herdrTitleSource": "derived",
+      "statusState": "working",
+      "rawOscTitle": "Codex - Agent One"
+    },
+    "expected": "Per-Agent Session"
+  },
+  {
+    "name": "P3 explicit herdr.title beats reportTitle, derived title, and OSC",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "claude-code",
+      "programKey": "claude",
+      "programName": "Claude Code",
+      "tabName": "1",
+      "tabNamed": false,
+      "manyInTab": false,
+      "herdrTitle": "Renamed Session",
+      "herdrTitleSource": "explicit",
+      "reportTitle": "Report Title",
+      "statusState": "working",
+      "rawOscTitle": "Claude Code | OSC Title"
+    },
+    "expected": "Renamed Session"
+  },
+  {
+    "name": "P4 reportTitle beats derived herdr.title and OSC",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "pi",
+      "programKey": "pi",
+      "programName": "Pi",
+      "herdrTitle": "First User Prompt",
+      "herdrTitleSource": "derived",
+      "reportTitle": "✦ Step 2: Run Migration",
+      "statusState": "working",
+      "rawOscTitle": "π - Old Task"
+    },
+    "expected": "Step 2: Run Migration"
+  },
+  {
+    "name": "P4 agent-identity reportTitle is ignored and falls through to P5 derived herdr.title",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "agy",
+      "programKey": "antigravity",
+      "programName": "Antigravity",
+      "herdrTitle": "Fix login timeout",
+      "herdrTitleSource": "derived",
+      "reportTitle": "Antigravity",
+      "statusState": "working",
+      "rawOscTitle": "agy"
+    },
+    "expected": "Fix login timeout"
+  },
+  {
+    "name": "P5 derived herdr.title allows slash-prefixed user prompt without path rejection",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "pi",
+      "programKey": "pi",
+      "programName": "Pi",
+      "herdrTitle": "/skill:deploy staging",
+      "herdrTitleSource": "derived",
+      "statusState": "working",
+      "rawOscTitle": "pi"
+    },
+    "expected": "/skill:deploy staging"
+  },
+  {
+    "name": "P6 OSC strips spinner, blink markers, status glyphs, and brand prefixes",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "statusState": "working",
+      "rawOscTitle": "● [ ! ] Codex | [herdr] config"
+    },
+    "expected": "[herdr] config"
+  },
+  {
+    "name": "P6 OSC strips pi symbol and OC short brand prefixes",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "opencode",
+      "programKey": "opencode",
+      "programName": "OpenCode",
+      "statusState": "working",
+      "rawOscTitle": "OC | Refactor router"
+    },
+    "expected": "Refactor router"
+  },
+  {
+    "name": "P6 OSC strips pi symbol prefix with dash separator",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "pi",
+      "programKey": "pi",
+      "programName": "Pi",
+      "statusState": "working",
+      "rawOscTitle": "π - [herdr] config - herdr-app"
+    },
+    "expected": "[herdr] config - herdr-app"
+  },
+  {
+    "name": "P6 OSC preserves hyphenated task names like pi-server and claude-code-fix",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "claude-code",
+      "programKey": "claude",
+      "programName": "Claude Code",
+      "statusState": "working",
+      "rawOscTitle": "claude-code-fix"
+    },
+    "expected": "claude-code-fix"
+  },
+  {
+    "name": "P6 OSC preserves inline pi prefix after braille spinner removal",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "pi",
+      "programKey": "pi",
+      "programName": "Pi",
+      "statusState": "working",
+      "rawOscTitle": "π\t⠹ 调整布局"
+    },
+    "expected": "π 调整布局"
+  },
+  {
+    "name": "P6 OSC preserves emojis, skin tones, keycaps, and brackets",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "claude-code",
+      "programKey": "claude",
+      "programName": "Claude Code",
+      "statusState": "working",
+      "rawOscTitle": "⏳  ❤️ #️⃣ deploy"
+    },
+    "expected": "❤️ #️⃣ deploy"
+  },
+  {
+    "name": "P6 OSC preserves leading keycap and hand-without-space",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "claude-code",
+      "programKey": "claude",
+      "programName": "Claude Code",
+      "statusState": "working",
+      "rawOscTitle": "#️⃣ triage"
+    },
+    "expected": "#️⃣ triage"
+  },
+  {
+    "name": "P6 OSC rejects paths even after brand prefix or keycap stripping",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "agy",
+      "programKey": "antigravity",
+      "programName": "Antigravity",
+      "statusState": "working",
+      "rawOscTitle": "Antigravity - ~/work/herdr-ext"
+    },
+    "expected": null
+  },
+  {
+    "name": "P6 OSC rejects standalone relative paths with emoji",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "claude-code",
+      "programKey": "claude",
+      "programName": "Claude Code",
+      "statusState": "working",
+      "rawOscTitle": "2️⃣ ./src"
+    },
+    "expected": null
+  },
+  {
+    "name": "P6 OSC rejects user@host titles",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "agy",
+      "programKey": "antigravity",
+      "programName": "Antigravity",
+      "statusState": "working",
+      "rawOscTitle": "[ ! ] dev.ops@build-box.local:2222/work"
+    },
+    "expected": null
+  },
+  {
+    "name": "P6 OSC preserves @mentions, @scope/pkg, and versioned @ tags",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "statusState": "working",
+      "rawOscTitle": "Review @alice on @scope/pkg"
+    },
+    "expected": "Review @alice on @scope/pkg"
+  },
+  {
+    "name": "P6 controlled reportMsg applies for Antigravity when working",
+    "input": {
+      "addr": "t3rq",
+      "isChild": false,
+      "app": "antigravity",
+      "programKey": "antigravity",
+      "programName": "Antigravity",
+      "reportMsg": "灵动岛任务标题显示设置",
+      "statusState": "working",
+      "rawOscTitle": "agy"
+    },
+    "expected": "灵动岛任务标题显示设置"
+  },
+  {
+    "name": "P6 controlled reportMsg is blocked for Antigravity when blocked or error",
+    "input": {
+      "addr": "t3rq",
+      "isChild": false,
+      "app": "agy",
+      "programKey": "antigravity",
+      "programName": "Antigravity",
+      "reportMsg": "Approve running rm -rf /tmp/build",
+      "statusState": "blocked",
+      "rawOscTitle": "agy"
+    },
+    "expected": null
+  },
+  {
+    "name": "P6 reportMsg is ignored for non-Antigravity agents even when working",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "claude-code",
+      "programKey": "claude",
+      "programName": "Claude Code",
+      "reportMsg": "Running cargo test",
+      "statusState": "working",
+      "rawOscTitle": "claude"
+    },
+    "expected": null
+  },
+  {
+    "name": "P7 parent falls back to liveName then liveTemplate when no telling OSC exists",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "statusState": "working",
+      "rawOscTitle": "codex",
+      "liveName": "Named Worker",
+      "liveTemplate": "reviewer"
+    },
+    "expected": "Named Worker"
+  },
+  {
+    "name": "P7 parent skips addr-identical liveName and picks liveTemplate",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "statusState": "working",
+      "rawOscTitle": "~/repo",
+      "liveName": "t1",
+      "liveTemplate": "reviewer"
+    },
+    "expected": "reviewer"
+  },
+  {
+    "name": "P8 multi-agent tab falls back to explicit tabName after P7 misses",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "agy",
+      "programKey": "antigravity",
+      "programName": "Antigravity",
+      "tabName": "Shared Tab",
+      "tabNamed": true,
+      "manyInTab": true,
+      "statusState": "working",
+      "rawOscTitle": "Antigravity",
+      "liveName": "agy"
+    },
+    "expected": "Shared Tab"
+  },
+  {
+    "name": "P8 returns null when all candidates are agent identity, numeric tab, path, or addr",
+    "input": {
+      "addr": "t1",
+      "isChild": false,
+      "app": "kimi-code",
+      "programKey": "kimi",
+      "programName": "Kimi",
+      "paneTitle": "3",
+      "tabName": "1",
+      "tabNamed": false,
+      "manyInTab": false,
+      "reportTitle": "KIMI",
+      "statusState": "working",
+      "rawOscTitle": "✳ kimicodecli",
+      "liveName": "t1",
+      "liveTemplate": "kimi-code"
+    },
+    "expected": null
+  },
+  {
+    "name": "Child P1 task.name wins over liveName",
+    "input": {
+      "addr": "c1",
+      "isChild": true,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "taskName": "Explicit Child Task",
+      "liveName": "Worker 1",
+      "herdrTitle": "Session Title",
+      "herdrTitleSource": "explicit"
+    },
+    "expected": "Explicit Child Task"
+  },
+  {
+    "name": "Child P2 liveName beats explicit session, reportTitle, and OSC",
+    "input": {
+      "addr": "c1",
+      "isChild": true,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "liveName": "Worker 1",
+      "herdrTitle": "Explicit Session",
+      "herdrTitleSource": "explicit",
+      "reportTitle": "Report Task",
+      "statusState": "working",
+      "rawOscTitle": "Codex - Run tests"
+    },
+    "expected": "Worker 1"
+  },
+  {
+    "name": "Child P3..P7 falls through when liveName is agent identity",
+    "input": {
+      "addr": "c1",
+      "isChild": true,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "liveName": "Codex",
+      "herdrTitle": "Derived Child Prompt",
+      "herdrTitleSource": "derived",
+      "statusState": "working",
+      "rawOscTitle": "Codex - Run tests",
+      "liveTemplate": "reviewer"
+    },
+    "expected": "Derived Child Prompt"
+  },
+  {
+    "name": "Child ignores paneTitle and tabName and falls back to liveTemplate then null",
+    "input": {
+      "addr": "c1",
+      "isChild": true,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "paneTitle": "Parent Pane",
+      "tabName": "Parent Tab",
+      "tabNamed": true,
+      "statusState": "working",
+      "rawOscTitle": "~/repo",
+      "liveTemplate": "reviewer"
+    },
+    "expected": "reviewer"
+  }
+]

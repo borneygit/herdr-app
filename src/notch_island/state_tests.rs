@@ -850,5 +850,6 @@ fn collect_parent_groups_prefers_report_msg_survives_done_and_ignores_adopted_ki
     assert_eq!(by_addr["t3rq"].parent.name, "灵动岛任务标题显示设置");
 
     assert_eq!(by_addr["t-exp"].parent.name, "My Custom Tab");
-    assert_eq!(by_addr["t-exp"].children[0].name, "Child report task");
+    // Non-Antigravity report.msg (codex) must not be promoted to a task title per ADR-0003.
+    assert_eq!(by_addr["t-exp"].children[0].name, "Sub-agent");
 }

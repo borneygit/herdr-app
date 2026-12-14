@@ -177,6 +177,10 @@ impl AppWindow {
             .report_msgs
             .retain(|addr, _| self.live.contains_key(addr));
         for (addr, rec) in &self.live {
+            let status_word = rec.get("status").and_then(Value::as_str);
+            if matches!(status_word, Some("blocked" | "error")) {
+                continue;
+            }
             if let Some(msg) = rec
                 .pointer("/report/msg")
                 .or_else(|| rec.pointer("/status/msg"))
