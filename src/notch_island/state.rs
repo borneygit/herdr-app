@@ -331,6 +331,8 @@ pub(crate) fn collect_parent_groups(
         let task_name = live_label(spec.addr, live, "task.name");
         let herdr_title = live_label(spec.addr, live, "herdr.title");
         let herdr_title_source = live_label(spec.addr, live, "herdr.title_source");
+        let herdr_title_agent = live_label(spec.addr, live, "herdr.title_agent");
+        let herdr_session = live_label(spec.addr, live, "herdr.session");
         let report_title = live_report_title(spec.addr, live);
         let report_msg = live_report_msg(spec.addr, live, cached_report_msgs);
         let raw_osc_title = live_osc_title(spec.addr, live, live_titles);
@@ -349,6 +351,8 @@ pub(crate) fn collect_parent_groups(
             many_in_tab,
             herdr_title,
             herdr_title_source,
+            herdr_title_agent,
+            herdr_session,
             report_title,
             report_msg,
             status_state,
@@ -400,6 +404,8 @@ pub(crate) fn collect_parent_groups(
         let task_name = live_label(addr, live, "task.name");
         let herdr_title = live_label(addr, live, "herdr.title");
         let herdr_title_source = live_label(addr, live, "herdr.title_source");
+        let herdr_title_agent = live_label(addr, live, "herdr.title_agent");
+        let herdr_session = live_label(addr, live, "herdr.session");
         let report_title = live_report_title(addr, live);
         let report_msg = live_report_msg(addr, live, cached_report_msgs);
         let raw_osc_title = live_osc_title(addr, live, live_titles);
@@ -415,6 +421,8 @@ pub(crate) fn collect_parent_groups(
             live_name,
             herdr_title,
             herdr_title_source,
+            herdr_title_agent,
+            herdr_session,
             report_title,
             report_msg,
             status_state,

@@ -480,5 +480,50 @@
       "liveTemplate": "reviewer"
     },
     "expected": "reviewer"
+  },
+  {
+    "name": "Stale herdr.title with mismatched herdr.title_agent is ignored and falls back to P6 OSC",
+    "input": {
+      "addr": "t40h",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "herdrTitle": "Old Agy Task",
+      "herdrTitleSource": "explicit",
+      "herdrTitleAgent": "antigravity",
+      "rawOscTitle": "⠏ Implement ticket #53 | herdrworks"
+    },
+    "expected": "Implement ticket #53 | herdrworks"
+  },
+  {
+    "name": "Matching herdr.title_agent is honored at P3",
+    "input": {
+      "addr": "t40h",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "herdrTitle": "Implement ticket #53",
+      "herdrTitleSource": "explicit",
+      "herdrTitleAgent": "codex",
+      "rawOscTitle": "⠏ Implement ticket #53 | herdrworks"
+    },
+    "expected": "Implement ticket #53"
+  },
+  {
+    "name": "Legacy stale herdr.title without herdr.title_agent is ignored when herdr.session path belongs to another agent",
+    "input": {
+      "addr": "t40h",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "herdrTitle": "Old Agy Task",
+      "herdrTitleSource": "explicit",
+      "herdrSession": "/Users/me/.gemini/antigravity-cli/brain/cid-1/.system_generated/logs/transcript_full.jsonl",
+      "rawOscTitle": "⠏ Implement ticket #53 | herdrworks"
+    },
+    "expected": "Implement ticket #53 | herdrworks"
   }
 ]

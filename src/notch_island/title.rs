@@ -14,6 +14,8 @@ pub(crate) struct ParentTitleInput<'a> {
     pub many_in_tab: bool,
     pub herdr_title: Option<&'a str>,
     pub herdr_title_source: Option<&'a str>,
+    pub herdr_title_agent: Option<&'a str>,
+    pub herdr_session: Option<&'a str>,
     pub report_title: Option<&'a str>,
     pub report_msg: Option<&'a str>,
     pub status_state: Option<&'a str>,
@@ -30,6 +32,8 @@ pub(crate) struct ChildTitleInput<'a> {
     pub live_name: Option<&'a str>,
     pub herdr_title: Option<&'a str>,
     pub herdr_title_source: Option<&'a str>,
+    pub herdr_title_agent: Option<&'a str>,
+    pub herdr_session: Option<&'a str>,
     pub report_title: Option<&'a str>,
     pub report_msg: Option<&'a str>,
     pub status_state: Option<&'a str>,
@@ -499,6 +503,46 @@ fn telling_osc(raw: Option<&str>, addr: &str, app: Option<&str>) -> Option<Strin
     is_telling_osc_title(raw, &cleaned, addr, app).then_some(cleaned)
 }
 
+fn infer_session_agent_from_path(session_path: &str) -> Option<&'static str> {
+    let raw = session_path.trim().replace('\\', "/").to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains("/.gemini/antigravity-cli/brain/")
+        || (raw.contains("/brain/") && raw.contains("/.system_generated/logs/"))
+    {
+        return Some("antigravity");
+    }
+    if raw.contains("/.codex/sessions/") || raw.contains("/.codex/archived_sessions/") {
+        return Some("codex");
+    }
+    if raw.contains("/.claude/projects/") {
+        return Some("claude");
+    }
+    if raw.contains("/.pi/agent/sessions/") {
+        return Some("pi");
+    }
+    if raw.contains("/.freehands/sessions/") && raw.ends_with("/log/journal.jsonl") {
+        return Some("freehands");
+    }
+    None
+}
+
+fn is_herdr_title_compatible(
+    herdr_title_agent: Option<&str>,
+    herdr_session: Option<&str>,
+    app: Option<&str>,
+) -> bool {
+    if collect_identity_terms(app).is_empty() {
+        return true;
+    }
+    let owner = herdr_title_agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| herdr_session.and_then(infer_session_agent_from_path));
+    owner.is_none_or(|agent| is_agent_identity(agent, app))
+}
+
 pub(crate) fn resolve_parent_title(input: ParentTitleInput<'_>) -> String {
     // P1: Explicit task.name label.
     if let Some(task_name) = input.task_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -513,7 +557,13 @@ pub(crate) fn resolve_parent_title(input: ParentTitleInput<'_>) -> String {
     {
         return tab;
     }
-    let herdr_title = input.herdr_title.map(str::trim).filter(|s| !s.is_empty());
+    let herdr_compatible =
+        is_herdr_title_compatible(input.herdr_title_agent, input.herdr_session, input.app);
+    let herdr_title = herdr_compatible
+        .then_some(input.herdr_title)
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let is_explicit_session = input
         .herdr_title_source
         .is_some_and(|src| src.trim() == "explicit");
@@ -575,7 +625,13 @@ pub(crate) fn resolve_child_title(input: ChildTitleInput<'_>) -> String {
     if let Some(name) = non_agent_name(input.live_name, input.addr, input.app) {
         return name;
     }
-    let herdr_title = input.herdr_title.map(str::trim).filter(|s| !s.is_empty());
+    let herdr_compatible =
+        is_herdr_title_compatible(input.herdr_title_agent, input.herdr_session, input.app);
+    let herdr_title = herdr_compatible
+        .then_some(input.herdr_title)
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let is_explicit_session = input
         .herdr_title_source
         .is_some_and(|src| src.trim() == "explicit");
@@ -639,6 +695,8 @@ mod tests {
         many_in_tab: Option<bool>,
         herdr_title: Option<String>,
         herdr_title_source: Option<String>,
+        herdr_title_agent: Option<String>,
+        herdr_session: Option<String>,
         report_title: Option<String>,
         report_msg: Option<String>,
         status_state: Option<String>,
@@ -667,6 +725,8 @@ mod tests {
                     live_name: input.live_name.as_deref(),
                     herdr_title: input.herdr_title.as_deref(),
                     herdr_title_source: input.herdr_title_source.as_deref(),
+                    herdr_title_agent: input.herdr_title_agent.as_deref(),
+                    herdr_session: input.herdr_session.as_deref(),
                     report_title: input.report_title.as_deref(),
                     report_msg: input.report_msg.as_deref(),
                     status_state: input.status_state.as_deref(),
@@ -694,6 +754,8 @@ mod tests {
                     many_in_tab: input.many_in_tab.unwrap_or(false),
                     herdr_title: input.herdr_title.as_deref(),
                     herdr_title_source: input.herdr_title_source.as_deref(),
+                    herdr_title_agent: input.herdr_title_agent.as_deref(),
+                    herdr_session: input.herdr_session.as_deref(),
                     report_title: input.report_title.as_deref(),
                     report_msg: input.report_msg.as_deref(),
                     status_state: input.status_state.as_deref(),
@@ -870,6 +932,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: Some("Explicit Session"),
                 herdr_title_source: Some("explicit"),
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: Some("Report Title"),
                 report_msg: Some("Msg title"),
                 status_state: Some("working"),
@@ -892,6 +956,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: Some("Explicit Session"),
                 herdr_title_source: Some("explicit"),
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: Some("Report Title"),
                 report_msg: Some("Msg title"),
                 status_state: Some("working"),
@@ -914,6 +980,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: Some("Explicit Session"),
                 herdr_title_source: Some("explicit"),
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: Some("Report Title"),
                 report_msg: Some("Msg title"),
                 status_state: Some("working"),
@@ -937,6 +1005,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: Some("灵动岛任务标题显示设置"),
                 status_state: Some("working"),
@@ -960,6 +1030,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: Some("Msg title"),
                 status_state: Some("working"),
@@ -981,6 +1053,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: Some("Approve tool"),
                 status_state: Some("blocked"),
@@ -1004,6 +1078,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: None,
                 status_state: Some("working"),
@@ -1027,6 +1103,8 @@ mod tests {
                 many_in_tab: true,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: None,
                 status_state: Some("working"),
@@ -1050,6 +1128,8 @@ mod tests {
                 many_in_tab: true,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: None,
                 status_state: Some("working"),
@@ -1073,6 +1153,8 @@ mod tests {
                 many_in_tab: true,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: Some("~/repo"),
                 status_state: Some("working"),
@@ -1096,6 +1178,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: None,
                 status_state: Some("working"),
@@ -1117,6 +1201,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: None,
                 status_state: None,
@@ -1138,6 +1224,8 @@ mod tests {
                 many_in_tab: false,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: None,
                 status_state: None,
@@ -1160,6 +1248,8 @@ mod tests {
                 live_name: Some("Worker 1"),
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: Some("Report task"),
                 status_state: Some("working"),
@@ -1176,6 +1266,8 @@ mod tests {
                 live_name: Some("Codex"),
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: Some("Report task"),
                 status_state: Some("working"),
@@ -1192,6 +1284,8 @@ mod tests {
                 live_name: Some("agy"),
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: Some("Report task"),
                 status_state: Some("working"),
@@ -1208,6 +1302,8 @@ mod tests {
                 live_name: None,
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: None,
                 report_msg: None,
                 status_state: Some("working"),
@@ -1224,6 +1320,8 @@ mod tests {
                 live_name: Some("Codex"),
                 herdr_title: None,
                 herdr_title_source: None,
+                herdr_title_agent: None,
+                herdr_session: None,
                 report_title: Some("codex"),
                 report_msg: Some("codex"),
                 status_state: Some("working"),
