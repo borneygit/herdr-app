@@ -1,7 +1,7 @@
 //! Pure Notch Island aggregation, state machine, and deterministic timer scheduling.
 
 use crate::model::Model;
-use crate::notch_island::title::{self, ParentTitleInput};
+use crate::notch_island::title::{self, ChildTitleInput, ParentTitleInput};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -167,6 +167,44 @@ fn live_osc_title<'a>(
         })
 }
 
+fn live_label<'a>(addr: &str, live: &'a HashMap<String, Value>, key: &str) -> Option<&'a str> {
+    live.get(addr)
+        .and_then(|r| r.get("labels"))
+        .and_then(|l| l.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn live_report_title<'a>(addr: &str, live: &'a HashMap<String, Value>) -> Option<&'a str> {
+    live.get(addr)
+        .and_then(|r| {
+            r.pointer("/report/title")
+                .or_else(|| r.pointer("/status/title"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn live_app(
+    addr: &str,
+    agent_app: Option<String>,
+    live: &HashMap<String, Value>,
+) -> Option<String> {
+    agent_app.or_else(|| {
+        let rec = live.get(addr)?;
+        rec.pointer("/report/app")
+            .or_else(|| rec.pointer("/status/app"))
+            .or_else(|| rec.pointer("/program/key"))
+            .or_else(|| rec.pointer("/program/name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 fn live_report_msg<'a>(
     addr: &str,
     live: &'a HashMap<String, Value>,
@@ -279,7 +317,7 @@ pub(crate) fn collect_parent_groups(
     let mut top_parents: HashMap<String, (AgentEntry, Vec<AgentEntry>)> = HashMap::new();
     for spec in top_specs {
         let agent = model.agents.get(spec.addr);
-        let app = agent.and_then(|a| a.app.clone());
+        let app = live_app(spec.addr, agent.and_then(|a| a.app.clone()), live);
         let seq = agent.map_or(0, |a| a.seq);
         let many_in_tab = tab_agent_counts.get(spec.tab_id).copied().unwrap_or(0) > 1;
         let tab_explicit = (!spec.tab_raw_name.trim().is_empty()
@@ -289,22 +327,34 @@ pub(crate) fn collect_parent_groups(
         let tab_name = tab_explicit
             .map(str::to_owned)
             .unwrap_or_else(|| spec.tab_index.clone());
+        let rec = live.get(spec.addr);
+        let task_name = live_label(spec.addr, live, "task.name");
+        let herdr_title = live_label(spec.addr, live, "herdr.title");
+        let herdr_title_source = live_label(spec.addr, live, "herdr.title_source");
+        let report_title = live_report_title(spec.addr, live);
         let report_msg = live_report_msg(spec.addr, live, cached_report_msgs);
         let raw_osc_title = live_osc_title(spec.addr, live, live_titles);
-        let live_name = live
-            .get(spec.addr)
-            .and_then(|r| r.get("name"))
-            .and_then(Value::as_str);
+        let live_name = rec.and_then(|r| r.get("name")).and_then(Value::as_str);
+        let live_template = rec.and_then(|r| r.get("template")).and_then(Value::as_str);
+        let status_state = model
+            .status(spec.addr)
+            .or_else(|| rec.and_then(|r| r.get("status")).and_then(Value::as_str));
         let name = title::resolve_parent_title(ParentTitleInput {
             addr: spec.addr,
             app: app.as_deref(),
+            task_name,
             pane_title: spec.pane_title,
             tab_explicit_name: tab_explicit,
             tab_fallback_index: &spec.tab_index,
             many_in_tab,
+            herdr_title,
+            herdr_title_source,
+            report_title,
             report_msg,
+            status_state,
             raw_osc_title,
             live_name,
+            live_template,
             space_name: &spec.space_name,
         });
         top_parents.insert(
@@ -344,21 +394,33 @@ pub(crate) fn collect_parent_groups(
             continue;
         };
         let agent = model.agents.get(addr);
-        let app = agent.and_then(|a| a.app.clone());
+        let app = live_app(addr, agent.and_then(|a| a.app.clone()), live);
         let seq = agent.map_or(0, |a| a.seq);
         let rec = live.get(addr);
+        let task_name = live_label(addr, live, "task.name");
+        let herdr_title = live_label(addr, live, "herdr.title");
+        let herdr_title_source = live_label(addr, live, "herdr.title_source");
+        let report_title = live_report_title(addr, live);
         let report_msg = live_report_msg(addr, live, cached_report_msgs);
         let raw_osc_title = live_osc_title(addr, live, live_titles);
         let live_name = rec.and_then(|r| r.get("name")).and_then(Value::as_str);
         let live_template = rec.and_then(|r| r.get("template")).and_then(Value::as_str);
-        let name = title::resolve_child_title(
+        let status_state = model
+            .status(addr)
+            .or_else(|| rec.and_then(|r| r.get("status")).and_then(Value::as_str));
+        let name = title::resolve_child_title(ChildTitleInput {
             addr,
-            app.as_deref(),
+            app: app.as_deref(),
+            task_name,
             live_name,
+            herdr_title,
+            herdr_title_source,
+            report_title,
             report_msg,
+            status_state,
             raw_osc_title,
             live_template,
-        );
+        });
         children.push(AgentEntry {
             address: addr.to_owned(),
             parent_address: Some(root_addr),
