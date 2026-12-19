@@ -265,6 +265,23 @@ impl Model {
         self.spaces.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|c| c.root.find(node).is_some())
     }
 
+    /// The live folder for a terminal pane (repo/worktree top, else pane cwd).
+    fn terminal_folder(&self, node: &Node) -> Option<String> {
+        node.terminal()
+            .and_then(|a| self.folder_info.get(a))
+            .map(|f| f.top.clone())
+            .filter(|f| !f.is_empty())
+            .or_else(|| self.pane_folders.get(&node.id).filter(|f| !f.is_empty()).cloned())
+    }
+
+    fn preserve_last_folder(&mut self, space_idx: usize, folder: Option<String>) {
+        if let Some(folder) = folder
+            && self.spaces[space_idx].tabs.iter().flat_map(|c| c.root.terminals()).next().is_none()
+        {
+            self.spaces[space_idx].folder = folder;
+        }
+    }
+
     /// Adds a space at the end and selects it.
     /// What a space is called: its name, else its first terminal's checkout
     /// (a worktree's own folder; outside git its folder), as Herdr names workspaces.
@@ -274,7 +291,7 @@ impl Model {
         }
         let first = p.tabs.iter().flat_map(|c| c.root.terminals()).next();
         let folder = first
-            .and_then(|n| n.terminal().and_then(|a| self.folder_info.get(a)).map(|f| f.top.clone()).or_else(|| self.pane_folders.get(&n.id).cloned()))
+            .and_then(|n| self.terminal_folder(n))
             .unwrap_or_else(|| p.folder.clone());
         folder_name(&folder, home)
     }
@@ -432,6 +449,14 @@ impl Model {
 
     /// Removes a pane. Returns `(tab_closed, space_emptied)`.
     pub fn remove_pane(&mut self, pane_id: &str) -> (bool, bool) {
+        let Some(pi) = self.spaces.iter().position(|p| p.tabs.iter().any(|c| c.root.find(pane_id).is_some())) else {
+            return (false, false);
+        };
+        let departing_folder = self.spaces[pi]
+            .tabs
+            .iter()
+            .find_map(|c| c.root.find(pane_id))
+            .and_then(|n| self.terminal_folder(n));
         let Some(c) = self.tab_of_mut(pane_id) else { return (false, false) };
         c.root.remove(pane_id);
         // One pane left is all there is to show: the zoom ends with the split.
@@ -446,24 +471,32 @@ impl Model {
                 c.before.retain(|p| here.contains(p));
                 c.focused = c.before.pop().or_else(|| here.first().cloned());
             }
+            self.preserve_last_folder(pi, departing_folder);
             return (false, false);
         }
         let id = c.id.clone();
         let (_, space_emptied) = self.remove_tab(&id);
+        self.preserve_last_folder(pi, departing_folder);
         (true, space_emptied)
     }
 
     /// Removes a tab. Returns `(terminal_addresses, space_emptied)`.
     pub fn remove_tab(&mut self, ctx: &str) -> (Vec<String>, bool) {
         let Some(pi) = self.spaces.iter().position(|p| p.tab(ctx).is_some()) else { return (vec![], false) };
+        let ci = self.spaces[pi].tabs.iter().position(|c| c.id == ctx).unwrap();
+        let departing_folder = self.spaces[pi].tabs[ci]
+            .root
+            .terminals()
+            .into_iter()
+            .find_map(|n| self.terminal_folder(n));
         let p = &mut self.spaces[pi];
-        let ci = p.tabs.iter().position(|c| c.id == ctx).unwrap();
         let removed = p.tabs.remove(ci);
         let space_emptied = p.tabs.is_empty();
         if space_emptied || p.active.as_deref() == Some(ctx) {
             // The tab that slides into the slot, or the last one.
             p.active = p.tabs.get(ci).or(p.tabs.last()).map(|c| c.id.clone());
         }
+        self.preserve_last_folder(pi, departing_folder);
         (addresses(&removed.root), space_emptied)
     }
 
@@ -915,6 +948,59 @@ mod tests {
         // Opening it again takes it off the recent list.
         m.add_space("p4", "web", "/src/web", Tab::new("c4", "x", "x4", "t4"));
         assert!(m.recent.is_empty());
+    }
+
+    #[test]
+    fn closing_the_last_terminal_preserves_its_folder_and_name() {
+        let mut m = Model::default();
+        m.add_space("p1", "", "/home/me", Tab::new("c1", "", "x1", "t1"));
+        m.pane_folders.insert("x1".into(), "/Users/me/data/sync".into());
+        assert_eq!(m.remove_pane("x1"), (true, true));
+        let p = m.space("p1").unwrap();
+        assert_eq!(p.folder, "/Users/me/data/sync");
+        assert_eq!(m.space_name(p, "/home/me"), "sync");
+
+        let mut m = Model::default();
+        m.add_space("p1", "", "/home/me", Tab::new("c1", "", "x1", "t1"));
+        m.pane_folders.insert("x1".into(), "/Users/me/data/sync".into());
+        assert_eq!(m.remove_tab("c1"), (vec!["t1".into()], true));
+        let p = m.space("p1").unwrap();
+        assert_eq!(p.folder, "/Users/me/data/sync");
+        assert_eq!(m.space_name(p, "/home/me"), "sync");
+
+        let mut m = Model::default();
+        m.add_space("p1", "", "/home/me", Tab::new("c1", "", "x1", "t1"));
+        m.pane_folders.insert("x1".into(), "/src/repo/sub".into());
+        m.folder_info.insert("t1".into(), FolderInfo { top: "/src/repo".into(), branch: Some("main".into()) });
+        assert_eq!(m.remove_pane("x1"), (true, true));
+        let p = m.space("p1").unwrap();
+        assert_eq!(p.folder, "/src/repo");
+        assert_eq!(m.space_name(p, "/home/me"), "repo");
+
+        let mut m = Model::default();
+        m.add_space("p1", "", "/home/me", Tab::new("c1", "", "x1", "t1"));
+        let viewer = Node::block("x2", Content::Mod { name: "markdown".into(), props: json!({}) });
+        assert!(m.split_with("x1", Axis::Row, viewer));
+        m.pane_folders.insert("x1".into(), "/Users/me/data/sync".into());
+        assert_eq!(m.remove_pane("x1"), (false, false));
+        let p = m.space("p1").unwrap();
+        assert_eq!(p.folder, "/Users/me/data/sync");
+        assert_eq!(m.space_name(p, "/home/me"), "sync");
+
+        let mut m = Model::default();
+        m.add_space("p1", "", "/home/me", Tab::new("c1", "", "x1", "t1"));
+        m.add_tab("p1", Tab::new("c2", "", "x2", "t2"));
+        m.pane_folders.insert("x1".into(), "/Users/me/data/sync".into());
+        assert_eq!(m.remove_pane("x1"), (true, false));
+        assert_eq!(m.space("p1").unwrap().folder, "/home/me");
+
+        let mut m = Model::default();
+        m.add_space("p1", "Custom", "/home/me", Tab::new("c1", "", "x1", "t1"));
+        m.pane_folders.insert("x1".into(), "/Users/me/data/sync".into());
+        assert_eq!(m.remove_pane("x1"), (true, true));
+        let p = m.space("p1").unwrap();
+        assert_eq!(p.folder, "/Users/me/data/sync");
+        assert_eq!(m.space_name(p, "/home/me"), "Custom");
     }
 
     #[test]

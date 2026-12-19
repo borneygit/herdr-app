@@ -3283,6 +3283,7 @@ impl AppWindow {
                 return self.sync(window, cx);
             }
             if closed && self.model.address_of(block).as_deref() == Some(t.address.as_str()) {
+                self.note_pane_folders();
                 self.model.remove_pane(block);
                 return self.sync(window, cx);
             }
@@ -3650,6 +3651,7 @@ impl AppWindow {
                 };
                 if closed {
                     self.notify_launch_failure(&addr, window, cx);
+                    self.note_pane_folders();
                     self.model.remove_pane(&pane);
                     changed = true;
                 }
@@ -3763,7 +3765,10 @@ impl AppWindow {
                 if let Some(pane) = self.model.pane_of(&address) { self.model.focus_pane(&pane); }
             }
             TerminalChange::Park => {
-                if let Some(pane) = self.model.pane_of(&address) { self.model.remove_pane(&pane); }
+                if let Some(pane) = self.model.pane_of(&address) {
+                    self.note_pane_folders();
+                    self.model.remove_pane(&pane);
+                }
             }
         }
         if !self.draining {
@@ -4152,6 +4157,7 @@ impl AppWindow {
                 if self.model.tab(&id).is_none() {
                     return self.fail(format!("no tab {id:?}"));
                 }
+                self.note_pane_folders();
                 let (addrs, _) = self.model.remove_tab(&id);
                 self.close_terminals(addrs, cx);
             }
@@ -4224,8 +4230,9 @@ impl AppWindow {
                 if c.root.find(&pane).is_some_and(|n| !n.closable()) {
                     return;
                 }
-                let addrs = if c.root.panes().len() == 1 {
-                    let id = c.id.clone();
+                let only_tab_id = (c.root.panes().len() == 1).then(|| c.id.clone());
+                self.note_pane_folders();
+                let addrs = if let Some(id) = only_tab_id {
                     self.model.remove_tab(&id).0
                 } else {
                     let addr = self.model.address_of(&pane);
@@ -10072,12 +10079,14 @@ export default class extends View {
         });
         for (space, command) in [("s-tab", "tab.close"), ("s-pane", "pane.close")] {
             view.update_in(cx, |this, window, cx| {
+                let home = super::home();
                 this.model.add_space(
                     space,
-                    "work",
-                    "/work",
+                    "",
+                    &home,
                     crate::model::Tab::new("tab", "", "pane", space),
                 );
+                this.cwds.insert(space.into(), "/Users/me/data/sync".into());
                 this.sync(window, cx);
                 assert_eq!(
                     this.run_as(command, json!({}), true, window, cx),
@@ -10088,6 +10097,8 @@ export default class extends View {
                 let active = this.model.active_space().unwrap();
                 assert!(active.tabs.is_empty());
                 assert!(active.active.is_none());
+                assert_eq!(active.folder, "/Users/me/data/sync");
+                assert_eq!(this.model.space_name(active, &home), "sync");
             });
             cx.run_until_parked();
             let kill = rpcs.try_recv().unwrap();
@@ -10102,7 +10113,7 @@ export default class extends View {
         cx.run_until_parked();
         let run = rpcs.try_recv().unwrap();
         assert_eq!(run["method"], "terminal.run");
-        assert_eq!(run["params"]["cwd"], "/work");
+        assert_eq!(run["params"]["cwd"], "/Users/me/data/sync");
         let reply = result.try_recv().unwrap();
         assert_eq!(reply["space"], "s-pane");
         assert_eq!(reply["terminal"], "reopened");
