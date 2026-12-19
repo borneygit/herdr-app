@@ -28,7 +28,7 @@ pub enum Content {
         #[serde(alias = "context")]
         tab: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pane: Option<PaneFrame>,
+        pane: Option<Box<PaneFrame>>,
     },
     /// An agent's terminal, full size (`"focused"`: the selected agent).
     Agent { agent: String },
@@ -262,7 +262,7 @@ pub enum HeaderContent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Header {
     pub content: HeaderContent,
-    /// `always` (default) or `hover`.
+    /// `always` (default), `hover`, or `focus` (`focused` is an alias).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal: Option<String>,
     /// Height in px (default 30).
@@ -281,6 +281,14 @@ impl Header {
         self.reveal.as_deref() == Some("hover")
     }
 
+    pub fn focus(&self) -> bool {
+        matches!(self.reveal.as_deref(), Some("focus" | "focused"))
+    }
+
+    pub fn overlay(&self) -> bool {
+        self.hover() || self.focus()
+    }
+
     pub fn bottom(&self) -> bool {
         self.position.as_deref() == Some("bottom")
     }
@@ -294,6 +302,8 @@ pub struct PaneFrame {
     pub header: Option<Header>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfocused_background: Option<Background>,
     /// `sm`, `md` or `lg`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow: Option<String>,
@@ -317,6 +327,8 @@ pub struct PaneFrame {
     /// Space between panes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_hud: bool,
     /// Frame a tab's only pane too (default: only when it's split).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lone: bool,
@@ -1140,6 +1152,38 @@ mod tests {
         let error = serde_json::from_value::<Node>(block).unwrap_err();
         assert!(error.to_string().contains("corners require a row, column or stack"));
         assert!(serde_json::to_value(Node::new("outer", Kind::Row { children: vec![] })).unwrap().get("corners").is_none());
+    }
+
+    #[test]
+    fn pane_frame_tint_and_split_hud_are_optional() {
+        for source in [
+            serde_json::json!({ "background": "surface" }),
+            serde_json::json!({
+                "background": "surface",
+                "unfocused_background": "#182132",
+                "split_hud": true
+            }),
+        ] {
+            let frame: PaneFrame = serde_json::from_value(source.clone()).unwrap();
+            assert_eq!(serde_json::to_value(frame).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn pane_header_reveal_controls_overlay_placement() {
+        for (reveal, hover, focus) in [
+            (None, false, false),
+            (Some("hover"), true, false),
+            (Some("focus"), false, true),
+            (Some("focused"), false, true),
+        ] {
+            let header: Header =
+                serde_json::from_value(serde_json::json!({ "content": "tabs", "reveal": reveal }))
+                    .unwrap();
+            assert_eq!(header.hover(), hover);
+            assert_eq!(header.focus(), focus);
+            assert_eq!(header.overlay(), hover || focus);
+        }
     }
 
     #[test]

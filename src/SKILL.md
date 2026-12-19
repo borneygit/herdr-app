@@ -119,6 +119,11 @@ herdr-app do pane.swap '{"pane":"p12","target":"p14"}'
 `pane.equalize {pane?}` resets all split containers in `pane`'s tab (default:
 the active tab) to equal shares, leaving fixed `px` nodes untouched.
 
+`pane.view {pane?, mode?, mod?, props?}` shows a view mod in a terminal pane
+while the terminal stays attached. Use `mode: "chat"` to show the view and
+`mode: "terminal"` to return, or omit `mode` to toggle. The default mod is
+`orbit-chat`.
+
 `terminal.send_key {keys, terminal?}` sends one key such as `ctrl-b` in keys.json
 syntax. It defaults to the focused terminal, requires an attached view, and uses
 the program's current keyboard mode and the same connection as typing.

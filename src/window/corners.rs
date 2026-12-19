@@ -155,12 +155,13 @@ impl Cover {
         self: &Rc<Self>,
         el: Div,
         style: &PaneFrame,
+        background: Option<&Paint>,
         line: Option<&Line>,
     ) -> Div {
         if style.radius.unwrap_or(0.) != 0. {
             return self.with_conflict(el);
         }
-        let base = opaque_frame_background(style.background.as_ref());
+        let base = opaque_frame_background(background);
         let outline = frame_outline(style, base);
         if outline == Outline::None {
             return el;

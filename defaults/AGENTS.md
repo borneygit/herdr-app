@@ -542,13 +542,22 @@ The tab block says how each pane of the shown tab is wrapped:
 ```json
 { "tab": "active",
   "pane": { "gap": 6, "radius": 6, "background": "surface",
+            "unfocused_background": "background", "split_hud": true,
             "border": { "width": 1, "color": "border" }, "focus": { "width": 1, "color": "accent" },
-            "header": { "content": { "mod": "pane" }, "height": 30, "position": "top", "reveal": "always" },
+            "header": { "content": { "mod": "pane" }, "height": 30, "position": "top", "reveal": "focus" },
             "lone": false } }
 ```
 
 - The look applies to every pane; `focus` replaces the border while the
   pane has the keyboard; `gap` is the space between panes.
+- `unfocused_background` sets the fill for unselected panes in an unzoomed
+  split. The selected pane keeps its fill when a dialog or other control takes
+  the keyboard. When a frame opts in, solid colors (theme tokens or hex values)
+  also fill the terminal's default background. Program-set terminal backgrounds
+  take precedence.
+- `split_hud: true` shows the two panes' shares while dragging a pane split
+  divider. The divider snaps to 50% within 1.5 percentage points when both panes'
+  size limits allow it. Hold Alt (Option on macOS) to bypass snapping.
 - For rounded panes with a gap, give the tab block a solid `"background": "chrome"`
   and its pane style `"gap": 6, "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" }`.
   Use the actual tab block background for `outside`, since that is what shows
@@ -599,7 +608,9 @@ The tab block says how each pane of the shown tab is wrapped:
   Keep an opted-in header mod's content inside its header row.
   The mod's own background still draws over the app's fill. `position`: `top` or
   `bottom`; `reveal: "hover"` shows it only while the pointer is on the pane,
-  drawn over the terminal so the terminal never resizes. The shipped `pane`
+  drawn over the terminal so the terminal never resizes. `reveal: "focus"`
+  (alias `"focused"`) uses the same overlay and also shows it at rest in
+  the selected pane or when zoomed. The shipped `pane`
   mod keeps its divider on the terminal-facing edge and reads the frame
   position from `layout()`.
 - `lone: true` frames a tab's only pane too (default: only when split).
@@ -874,7 +885,7 @@ The main ones:
   resize mode is a mod that runs it on h/j/k/l), `pane.equalize {pane?}` (resets
   all split containers in that pane's tab, or the active tab, to equal shares
   while leaving fixed `px` nodes untouched), `pane.view {pane?, mode?, mod?, props?}`
-  (shows a view mod, default `"idea-chat"`, in place of a terminal pane without closing its
+  (shows a view mod, default `"orbit-chat"`, in place of a terminal pane without closing its
   terminal, or returns to `"terminal"`; omit `mode` to toggle).
   `pane.zoom` also makes the pane its tab's focused one (the tab isn't
   selected); on the zoomed pane it unzooms and focus stays. A tab with one

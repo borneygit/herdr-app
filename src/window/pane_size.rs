@@ -148,7 +148,13 @@ fn pane_size(n: &Node, size: Size<Pixels>, target: &str, frame: Option<TabFrame<
     let mut size = inset(bounds.size, 2.0 * x * zoom, 2.0 * y * zoom);
     if let Some(frame) = frame.filter(|_| n.is_pane()) {
         let border = frame.border(focused.contains(&n.id)).map_or(0.0, |line| line.width) * zoom;
-        let header = frame.style.header.as_ref().filter(|h| !h.hover()).map_or(0.0, header_height) * zoom;
+        let header = frame
+            .style
+            .header
+            .as_ref()
+            .filter(|h| !h.overlay())
+            .map_or(0.0, header_height)
+            * zoom;
         size = inset(size, 2.0 * border, 2.0 * border + header);
     }
     Some(size)
@@ -162,6 +168,28 @@ mod tests {
     use gpui::px;
     use serde_json::json;
     use std::collections::HashSet;
+
+    #[test]
+    fn overlay_headers_leave_the_pane_size_unchanged() {
+        let mut tab = Tab::new("tab", "", "a", "t1");
+        let other = Node::block(
+            "b",
+            Content::Terminal {
+                terminal: "t2".into(),
+            },
+        );
+        assert!(tab.root.split("a", Axis::Row, other, "row".into()));
+        let size = gpui::size(px(100.), px(80.));
+        for (reveal, height) in [("always", 50.), ("hover", 80.), ("focus", 80.)] {
+            let style: PaneFrame = serde_json::from_value(json!({
+                "header": { "content": "tabs", "reveal": reveal }
+            }))
+            .unwrap();
+            let frame = TabFrame::for_tab(&style, &tab);
+            let inner = pane_size(tab.shown(), size, "a", frame, &HashSet::new(), 1.).unwrap();
+            assert_eq!(inner.height, px(height), "{reveal}");
+        }
+    }
 
     #[test]
     fn a_single_pane_uses_the_resting_border_and_keeps_its_header() {
@@ -265,7 +293,9 @@ impl AppWindow {
     pub(super) fn unzoomed_neighbor(&self, tab: &Tab, from: &str, dir: &str) -> Option<String> {
         let (context, area) = self.context_area()?;
         let frame = match context.content() {
-            Some(Content::Context { pane: Some(frame), .. }) if frame.lone || tab.root.panes().len() > 1 => Some(frame),
+            Some(Content::Context {
+                pane: Some(frame), ..
+            }) if frame.lone || tab.root.panes().len() > 1 => Some(frame.as_ref()),
             _ => None,
         };
         let zoom = settings::zoom();
