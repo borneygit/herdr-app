@@ -74,6 +74,9 @@ herdr-app do agent.select --index 3
 `agent.select` uses the same navigation order as `agent.next` (1 = first).
 In `keys.json`, `agent.select:3` selects the third agent in that order.
 
+Closing the last tab or pane leaves the space open for `tab.new`.
+Use `space.close` to remove the space. If it has tabs, pass `confirmed: true`.
+
 For a remote space:
 
 ```sh

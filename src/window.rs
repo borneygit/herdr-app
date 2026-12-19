@@ -4098,7 +4098,7 @@ impl AppWindow {
             "space.close" => {
                 let Some(id) = Self::owned(a, "id").or_else(|| self.model.active.clone()) else { return self.fail("no space to close") };
                 let Some(p) = self.model.space(&id) else { return self.fail(format!("no space {id:?}")) };
-                if a.get("confirmed").and_then(Value::as_bool) != Some(true) {
+                if !p.tabs.is_empty() && a.get("confirmed").and_then(Value::as_bool) != Some(true) {
                     if !person {
                         return self.fail("space.close ends its terminals: pass confirmed: true");
                     }
@@ -4146,13 +4146,11 @@ impl AppWindow {
                 self.answer(r);
             }
             "tab.close" => {
-                let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to close") };
-                let Some(p) = self.model.space_of(&id) else { return self.fail(format!("no tab {id:?}")) };
-                // The last tab takes its space with it: ask like closing the space.
-                if p.tabs.len() == 1 {
-                    let mut args = json!({ "id": p.id });
-                    args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
-                    return self.dispatch("space.close", &args, person, window, cx);
+                let Some(id) = Self::owned(a, "id").or(active_ctx) else {
+                    return self.fail("no tab to close");
+                };
+                if self.model.tab(&id).is_none() {
+                    return self.fail(format!("no tab {id:?}"));
                 }
                 let (addrs, _) = self.model.remove_tab(&id);
                 self.close_terminals(addrs, cx);
@@ -4226,13 +4224,15 @@ impl AppWindow {
                 if c.root.find(&pane).is_some_and(|n| !n.closable()) {
                     return;
                 }
-                if c.root.panes().len() == 1 {
+                let addrs = if c.root.panes().len() == 1 {
                     let id = c.id.clone();
-                    return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
-                }
-                let addr = self.model.address_of(&pane);
-                self.model.remove_pane(&pane);
-                self.close_terminals(addr.into_iter().collect(), cx);
+                    self.model.remove_tab(&id).0
+                } else {
+                    let addr = self.model.address_of(&pane);
+                    self.model.remove_pane(&pane);
+                    addr.into_iter().collect()
+                };
+                self.close_terminals(addrs, cx);
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
@@ -6136,7 +6136,8 @@ impl AppWindow {
                     .into_any_element(),
             },
             Content::Context { pane, .. } => {
-                let body = match self.model.active_tab() {
+                let space = self.model.active_space();
+                let body = match space.and_then(|space| space.active_tab()) {
                     Some(tab) => {
                         let style = self.pane_style();
                         let frame = style.and_then(|style| pane_size::TabFrame::for_tab(style, tab));
@@ -6146,24 +6147,81 @@ impl AppWindow {
                         };
                         self.render_node(tab.shown(), focused, frame, tab_scope, rendered_dividers, cx)
                     }
-                    None if self.documents.get("").is_some_and(|s| s.layout() == "loading") => div().size_full().into_any_element(),
+                    None if space.is_none()
+                        && self
+                            .documents
+                            .get("")
+                            .is_some_and(|s| s.layout() == "loading") =>
+                    {
+                        div().size_full().into_any_element()
+                    }
                     None => {
-                        let hint = crate::keys::listing().into_iter().find(|(section, _, action)| section == "global" && action == "space.new")
-                            .map_or_else(
-                                || "A space keeps a folder, its terminals, and its agents together.".into(),
-                                |(_, key, _)| format!("Press {} to create a space.", crate::keys::shortcut_label(&key)),
-                            );
+                        let action = if space.is_some() {
+                            "tab.new"
+                        } else {
+                            "space.new"
+                        };
+                        let shortcut = crate::keys::listing()
+                            .into_iter()
+                            .find(|(section, _, bound)| section == "global" && bound == action)
+                            .map(|(_, key, _)| crate::keys::shortcut_label(&key));
+                        let title = space.map_or_else(
+                            || "No space open".to_owned(),
+                            |space| self.model.space_name(space, &home()),
+                        );
+                        let hint = match (space, shortcut) {
+                            (Some(_), Some(key)) => {
+                                format!("No terminals open. Press {key} to open a terminal.")
+                            }
+                            (Some(_), None) => "No terminals open in this space.".into(),
+                            (None, Some(key)) => format!("Press {key} to create a space."),
+                            (None, None) => {
+                                "A space keeps a folder, its terminals, and its agents together."
+                                    .into()
+                            }
+                        };
                         let surface = c("surface");
                         let opacity = settings::get().terminal_opacity;
-                        let radius = settings::z(pane.as_ref().and_then(|frame| frame.radius).unwrap_or_default());
-                        div().size_full().flex().items_center().justify_center().bg(surface.opacity(opacity)).rounded(radius)
-                            .child(div().w_full().max_w(settings::z(420.0)).min_w_0()
-                                .flex().flex_col().items_center().gap(settings::z(8.0))
-                                .p(settings::z(12.0)).text_center().whitespace_normal()
-                                .when(opacity < 1.0, |d| d.bg(surface).rounded(radius))
-                                .child(div().text_size(settings::z(16.0)).font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c("foreground")).child("No space open"))
-                                .child(div().w_full().text_size(settings::z(13.0)).text_color(c("muted")).child(hint)))
+                        let radius = settings::z(
+                            pane.as_ref()
+                                .and_then(|frame| frame.radius)
+                                .unwrap_or_default(),
+                        );
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(surface.opacity(opacity))
+                            .rounded(radius)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(settings::z(420.0))
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(settings::z(8.0))
+                                    .p(settings::z(12.0))
+                                    .text_center()
+                                    .whitespace_normal()
+                                    .when(opacity < 1.0, |d| d.bg(surface).rounded(radius))
+                                    .child(
+                                        div()
+                                            .text_size(settings::z(16.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c("foreground"))
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(settings::z(13.0))
+                                            .text_color(c("muted"))
+                                            .child(hint),
+                                    ),
+                            )
                             .into_any_element()
                     }
                 };
@@ -9977,6 +10035,166 @@ export default class extends View {
                 }
             }
         }));
+    }
+
+    #[test]
+    fn last_tab_and_pane_close_leave_an_open_space_for_a_new_tab() {
+        in_own_process("close_last_tab_or_pane");
+    }
+
+    #[gpui::test]
+    fn close_last_tab_or_pane(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("close_last_tab_or_pane") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id": "root", "type": "block", "content": {"tab": "active"}}),
+        );
+        let (sent, rpcs) = std::sync::mpsc::channel();
+        view.update_in(cx, |this, _, _| {
+            this.core = crate::hc::with_test_rpc(move |request| match request["method"].as_str() {
+                Some("terminal.kill" | "terminal.run") => {
+                    let reply = if request["method"] == "terminal.run" {
+                        json!({"address": "reopened"})
+                    } else {
+                        json!({})
+                    };
+                    sent.send(request).unwrap();
+                    Some(Ok(reply))
+                }
+                _ => Some(Ok(json!({}))),
+            });
+            this.documents.entry(String::new()).or_default().available = true;
+        });
+        for (space, command) in [("s-tab", "tab.close"), ("s-pane", "pane.close")] {
+            view.update_in(cx, |this, window, cx| {
+                this.model.add_space(
+                    space,
+                    "work",
+                    "/work",
+                    crate::model::Tab::new("tab", "", "pane", space),
+                );
+                this.sync(window, cx);
+                assert_eq!(
+                    this.run_as(command, json!({}), true, window, cx),
+                    json!({"ok": true})
+                );
+                assert!(this.overlays.is_empty(), "{command} opened an overlay");
+                assert_eq!(this.model.active.as_deref(), Some(space));
+                let active = this.model.active_space().unwrap();
+                assert!(active.tabs.is_empty());
+                assert!(active.active.is_none());
+            });
+            cx.run_until_parked();
+            let kill = rpcs.try_recv().unwrap();
+            assert_eq!(kill["method"], "terminal.kill");
+            assert_eq!(kill["params"]["terminal"], space);
+        }
+
+        let (reply, result) = std::sync::mpsc::channel();
+        view.update_in(cx, |this, window, cx| {
+            this.run_control("tab.new", json!({}), reply, window, cx);
+        });
+        cx.run_until_parked();
+        let run = rpcs.try_recv().unwrap();
+        assert_eq!(run["method"], "terminal.run");
+        assert_eq!(run["params"]["cwd"], "/work");
+        let reply = result.try_recv().unwrap();
+        assert_eq!(reply["space"], "s-pane");
+        assert_eq!(reply["terminal"], "reopened");
+        view.update_in(cx, |this, _, _| {
+            assert_eq!(this.model.active.as_deref(), Some("s-pane"));
+            assert_eq!(this.model.active_space().unwrap().tabs.len(), 1);
+            assert_eq!(
+                this.model.active_tab().map(|tab| tab.id.as_str()),
+                reply["tab"].as_str()
+            );
+        });
+    }
+
+    #[test]
+    fn space_close_confirms_only_when_tabs_are_open() {
+        in_own_process("space_close_confirmation");
+    }
+
+    #[gpui::test]
+    fn space_close_confirmation(cx: &mut gpui::TestAppContext) {
+        use crate::model::Tab;
+        use serde_json::json;
+        if !running_alone("space_close_confirmation") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id": "root", "type": "block", "content": {"tab": "active"}}),
+        );
+        view.update_in(cx, |this, window, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            for person in [true, false] {
+                this.model
+                    .add_space("s", "work", "/work", Tab::new("tab", "", "pane", "t"));
+                this.sync(window, cx);
+                if person {
+                    this.terms["pane"]
+                        .view
+                        .update(cx, |term, _| term.ended = Some("exited".into()));
+                    this.terminal_ended("pane", window, cx);
+                } else {
+                    this.checked_closed(
+                        this.core_generation,
+                        vec![("pane".into(), "t".into(), Ok(json!({"reason": "exited"})))],
+                        window,
+                        cx,
+                    );
+                }
+                assert_eq!(this.model.active.as_deref(), Some("s"));
+                assert!(this.model.active_space().unwrap().tabs.is_empty());
+                assert_eq!(
+                    this.run_as("space.close", json!({}), person, window, cx),
+                    json!({"ok": true})
+                );
+                assert!(
+                    this.overlays.is_empty(),
+                    "closing an empty space opened an overlay"
+                );
+                assert!(this.model.space("s").is_none());
+            }
+
+            this.model
+                .add_space("s", "work", "/work", Tab::new("tab", "", "pane", "t"));
+            this.sync(window, cx);
+            assert_eq!(
+                this.run_as("space.close", json!({}), false, window, cx),
+                json!({"error": "space.close ends its terminals: pass confirmed: true"})
+            );
+            assert!(this.overlays.is_empty());
+            assert_eq!(
+                this.run_as("space.close", json!({}), true, window, cx),
+                json!({"ok": true})
+            );
+            let [dialog] = this.overlays.as_slice() else {
+                panic!("closing an occupied space must open one dialog");
+            };
+            assert!(dialog.kind == super::OverlayKind::Dialog);
+            let props = &this.copies[&dialog.slot].inst.props;
+            assert_eq!(props["title"], "Close space?");
+            assert_eq!(
+                props["command"],
+                json!({"name": "space.close", "args": {"id": "s", "confirmed": true}})
+            );
+            assert_eq!(this.model.active_tab().unwrap().id, "tab");
+            assert_eq!(
+                this.run_as("space.close", json!({"confirmed": true}), false, window, cx),
+                json!({"ok": true})
+            );
+            assert!(this.model.space("s").is_none());
+        });
     }
 
     #[test]
