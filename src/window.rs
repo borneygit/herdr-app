@@ -511,6 +511,51 @@ enum DividerResize {
     Both,
 }
 
+impl DividerResize {
+    fn limits(
+        &self,
+        visible: &[&Node],
+        index: usize,
+        (la, lb): (f32, f32),
+        measured_len: impl Fn(&Node) -> Option<f32>,
+    ) -> (f32, f32) {
+        let (a, b) = (visible[index], visible[index + 1]);
+        let (target, neighbor, current, siblings) = match self {
+            Self::After => (b, a, lb, &visible[..index]),
+            _ => (a, b, la, &visible[index + 2..]),
+        };
+        let minimum = |node: &Node| node.min.unwrap_or(24.0).max(24.0);
+        let min = minimum(target);
+        let max = target.max.unwrap_or(f32::INFINITY);
+        let total = la + lb;
+
+        let (lo, hi) = if matches!(
+            (target.size, neighbor.size),
+            (Some(Span::Px { .. }), Some(Span::Px { .. }))
+        ) {
+            let mut flex_spare = None;
+            for child in siblings
+                .iter()
+                .filter(|child| !matches!(child.size, Some(Span::Px { .. })))
+            {
+                // An unmeasured sibling contributes no known spare space.
+                let spare = measured_len(child).map_or(0.0, |len| (len - minimum(child)).max(0.0));
+                *flex_spare.get_or_insert(0.0) += spare;
+            }
+            let capacity = flex_spare.map_or(total - 24.0, |spare| current + spare);
+            (min, max.min(capacity))
+        } else {
+            let neighbor_max = neighbor.max.unwrap_or(total);
+            (
+                min.max(total - neighbor_max),
+                max.min(total - minimum(neighbor)),
+            )
+        };
+        let hi = hi.max(0.0);
+        (lo.min(hi), hi)
+    }
+}
+
 struct Drag {
     container: String,
     index: usize,
@@ -6322,12 +6367,28 @@ impl AppWindow {
         }
     }
 
-    fn resizable_divider<'a>(&self, node: &'a Node, index: usize) -> Option<(&'a Node, &'a Node, DividerResize)> {
-        if !node.resizable() { return None; }
-        let mut visible = node.children().iter().filter(|child| !child.hidden);
-        let a = visible.nth(index)?;
-        let b = visible.next()?;
+    fn resizable_divider<'a>(
+        &self,
+        node: &'a Node,
+        index: usize,
+    ) -> Option<(Vec<&'a Node>, DividerResize)> {
+        if !node.resizable() {
+            return None;
+        }
+        let visible: Vec<_> = node
+            .children()
+            .iter()
+            .filter(|child| !child.hidden)
+            .collect();
+        let (a, b) = (*visible.get(index)?, *visible.get(index + 1)?);
+        let flexible = |child: &&Node| !matches!(child.size, Some(Span::Px { .. }));
         let resize = match (a.size, b.size) {
+            (Some(Span::Px { .. }), Some(Span::Px { .. }))
+                if !visible[index + 2..].iter().any(flexible)
+                    && visible[..index].iter().any(flexible) =>
+            {
+                DividerResize::After
+            }
             (Some(Span::Px { .. }), _) => DividerResize::Before,
             (_, Some(Span::Px { .. })) => DividerResize::After,
             _ => DividerResize::Both,
@@ -6335,9 +6396,11 @@ impl AppWindow {
         let bound = match resize {
             DividerResize::Before => self.option_binds(&a.id, "size"),
             DividerResize::After => self.option_binds(&b.id, "size"),
-            DividerResize::Both => self.option_binds(&a.id, "size") || self.option_binds(&b.id, "size"),
+            DividerResize::Both => {
+                self.option_binds(&a.id, "size") || self.option_binds(&b.id, "size")
+            }
         };
-        (!bound).then_some((a, b, resize))
+        (!bound).then_some((visible, resize))
     }
 
     fn split_hud_position(
@@ -6379,64 +6442,69 @@ impl AppWindow {
         let node = self.shown_chrome().find(&container)
             .or_else(|| self.model.tabs().find_map(|tab| tab.root.find(&container)));
         let Some(node) = node else { return };
-        let Some((a, b, resize)) = self.resizable_divider(node, index) else { return };
-        let bounds = self.bounds.borrow();
-        let (Some(ba), Some(bb)) = (bounds.get(&a.id).copied(), bounds.get(&b.id).copied()) else { return };
-        drop(bounds);
-        let (start, p) = match axis {
-            Axis::Row => (f32::from(ba.left()), f32::from(pos.x)),
-            Axis::Column => (f32::from(ba.top()), f32::from(pos.y)),
+        let Some((visible, resize)) = self.resizable_divider(node, index) else {
+            return;
         };
-        let (la, lb) = match axis {
-            Axis::Row => (f32::from(ba.size.width), f32::from(bb.size.width)),
-            Axis::Column => (f32::from(ba.size.height), f32::from(bb.size.height)),
+        let (a, b) = (visible[index], visible[index + 1]);
+        let bounds = self.bounds.borrow();
+        let (Some(ba), Some(bb)) = (bounds.get(&a.id).copied(), bounds.get(&b.id).copied()) else {
+            return;
         };
         // Measured on screen; sizes are stored as designed (unzoomed).
         let zoom = settings::zoom();
-        let (la, lb, start, p) = (la / zoom, lb / zoom, start / zoom, p / zoom);
+        let len = |bounds: Bounds<Pixels>| {
+            let span = match axis {
+                Axis::Row => bounds.size.width,
+                Axis::Column => bounds.size.height,
+            };
+            f32::from(span) / zoom
+        };
+        let (la, lb) = (len(ba), len(bb));
         let total = la + lb;
         // Squeezed and zero-size siblings cannot both keep the drag minimum.
-        if total <= 48.0 { return; }
-        let mut new_a = (p - start).clamp(24.0, total - 24.0);
-        if let Some(min) = a.min {
-            new_a = new_a.max(min);
+        if total <= 48.0 {
+            return;
         }
-        if let Some(max) = a.max {
-            new_a = new_a.min(max);
-        }
-        let mut new_a = new_a.min(total - 24.0);
+        let (lo, hi) = resize.limits(&visible, index, (la, lb), |child| {
+            bounds.get(&child.id).copied().map(len)
+        });
+        drop(bounds);
+        let offset = f32::from(match axis {
+            Axis::Row => pos.x - ba.left(),
+            Axis::Column => pos.y - ba.top(),
+        }) / zoom;
+        // pane.resize measures from a's trailing edge, which excludes the gap.
+        let desired = match resize {
+            DividerResize::Before => offset.round(),
+            DividerResize::After => (total - offset).round(),
+            DividerResize::Both => offset,
+        };
+        let mut new_len = desired.clamp(lo, hi);
         let mut hud = None;
         if d.is_split_hud && matches!(resize, DividerResize::Both) {
-            let min_a = a
-                .min
-                .unwrap_or(24.)
-                .max(24.)
-                .max(total - b.max.unwrap_or(total));
-            let max_a = a
-                .max
-                .unwrap_or(total)
-                .min(total - b.min.unwrap_or(24.).max(24.));
-            let (snapped_a, ratio, snapped) =
-                snap_split_ratio(new_a, total, min_a, max_a, alt_held);
-            new_a = snapped_a;
+            let (snapped_a, ratio, snapped) = snap_split_ratio(new_len, total, lo, hi, alt_held);
+            new_len = snapped_a;
             hud = self
-                .split_hud_position(&container, axis, ba, bb, px(new_a * zoom))
+                .split_hud_position(&container, axis, ba, bb, px(new_len * zoom))
                 .map(|position| SplitHud {
                     ratio,
                     snapped,
                     position,
                 });
         }
-        let (sa, sb) = (a.size, b.size);
         let (a_size, b_size) = match resize {
-            DividerResize::Before => (Some(Span::Px { px: new_a.round() }), None),
-            DividerResize::After => (None, Some(Span::Px { px: (total - new_a).round() })),
+            DividerResize::Before => (Some(Span::Px { px: new_len }), None),
+            DividerResize::After => (None, Some(Span::Px { px: new_len })),
             DividerResize::Both => {
-                let wa = match sa { Some(Span::Weight { weight }) => weight, _ => 1.0 };
-                let wb = match sb { Some(Span::Weight { weight }) => weight, _ => 1.0 };
-                let sum = wa + wb;
-                (Some(Span::Weight { weight: sum * new_a / total }),
-                    Some(Span::Weight { weight: sum * (total - new_a) / total }))
+                let sum = pane_size::weight(a) + pane_size::weight(b);
+                (
+                    Some(Span::Weight {
+                        weight: sum * new_len / total,
+                    }),
+                    Some(Span::Weight {
+                        weight: sum * (total - new_len) / total,
+                    }),
+                )
             }
         };
         let (a_id, b_id) = (a.id.clone(), b.id.clone());
