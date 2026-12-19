@@ -430,7 +430,7 @@ impl Model {
         Ok(())
     }
 
-    /// Removes a pane. Returns what else closed: the tab, and the space if it was its last.
+    /// Removes a pane. Returns `(tab_closed, space_emptied)`.
     pub fn remove_pane(&mut self, pane_id: &str) -> (bool, bool) {
         let Some(c) = self.tab_of_mut(pane_id) else { return (false, false) };
         c.root.remove(pane_id);
@@ -449,26 +449,22 @@ impl Model {
             return (false, false);
         }
         let id = c.id.clone();
-        let (_, space_closed) = self.remove_tab(&id);
-        (true, space_closed)
+        let (_, space_emptied) = self.remove_tab(&id);
+        (true, space_emptied)
     }
 
-    /// Removes a tab. Returns its terminal addresses and whether its space closed.
+    /// Removes a tab. Returns `(terminal_addresses, space_emptied)`.
     pub fn remove_tab(&mut self, ctx: &str) -> (Vec<String>, bool) {
         let Some(pi) = self.spaces.iter().position(|p| p.tab(ctx).is_some()) else { return (vec![], false) };
         let p = &mut self.spaces[pi];
         let ci = p.tabs.iter().position(|c| c.id == ctx).unwrap();
         let removed = p.tabs.remove(ci);
-        if p.active.as_deref() == Some(ctx) {
+        let space_emptied = p.tabs.is_empty();
+        if space_emptied || p.active.as_deref() == Some(ctx) {
             // The tab that slides into the slot, or the last one.
             p.active = p.tabs.get(ci).or(p.tabs.last()).map(|c| c.id.clone());
         }
-        let closed = p.tabs.is_empty();
-        if closed {
-            let id = p.id.clone();
-            self.remove_space(&id);
-        }
-        (addresses(&removed.root), closed)
+        (addresses(&removed.root), space_emptied)
     }
 
     /// Removes a space (remembered in `recent`). Returns its terminal addresses.
@@ -899,12 +895,18 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_last_pane_closes_tab_then_space_and_remembers_it() {
+    fn closing_the_last_pane_keeps_the_space_until_explicitly_removed() {
         let mut m = model_with_one();
         m.add_tab("p1", Tab::new("c2", "docs", "x2", "t2"));
         m.add_space("p2", "web", "/src/web", Tab::new("c3", "deploy", "x3", "t3"));
         assert_eq!(m.active.as_deref(), Some("p2"));
         assert_eq!(m.remove_pane("x3"), (true, true));
+        assert_eq!(m.active.as_deref(), Some("p2"));
+        let space = m.active_space().unwrap();
+        assert!(space.tabs.is_empty());
+        assert_eq!(space.active, None);
+        assert!(m.recent.is_empty());
+        assert!(m.remove_space("p2").is_empty());
         assert_eq!(m.active.as_deref(), Some("p1"));
         assert_eq!(m.recent, [Recent { name: "web".into(), folder: "/src/web".into() }]);
         // A tab closes with its last pane; the space stays while it has another.
@@ -913,6 +915,17 @@ mod tests {
         // Opening it again takes it off the recent list.
         m.add_space("p4", "web", "/src/web", Tab::new("c4", "x", "x4", "t4"));
         assert!(m.recent.is_empty());
+    }
+
+    #[test]
+    fn a_space_can_select_a_new_tab_after_its_last_tab_closes() {
+        let mut m = model_with_one();
+        assert_eq!(m.remove_tab("c1"), (vec!["t1".into()], true));
+        assert!(m.active_tab().is_none());
+
+        assert!(m.add_tab("p1", Tab::new("c2", "", "x2", "t2")));
+        assert_eq!(m.active.as_deref(), Some("p1"));
+        assert_eq!(m.active_tab().map(|tab| tab.id.as_str()), Some("c2"));
     }
 
     #[test]

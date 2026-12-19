@@ -33,7 +33,7 @@ Make a space: its name (default: none, so it's called after where its first term
 
 ## `space.close`
 
-Close a space and end its terminals (asks first unless confirmed).
+Close an empty space immediately. For a space with tabs, ask the person for confirmation or require confirmed: true from scripts.
 
 | Argument | Required |
 |---|---|

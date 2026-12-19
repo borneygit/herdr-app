@@ -306,10 +306,32 @@ mod tests {
         doc.replace(&mut m, None);
         assert_eq!(m.focused_pane().as_deref(), Some("p"));
         let mut other = model();
-        other.remove_pane("p");
+        other.remove_space("s");
         Document::capture(&other, None).replace(&mut m, None);
         assert!(m.active_space().is_none());
     }
+
+    #[test]
+    fn an_empty_space_round_trips_in_a_machine_document() {
+        let mut m = model();
+        m.remove_tab("t");
+        let doc = Document::capture(&m, None);
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"spaces": [{"id": "s", "name": "work", "folder": "/work", "tabs": []}]})
+        );
+
+        let mut restored = Model::default();
+        let decoded: Document = serde_json::from_value(json).unwrap();
+        decoded.replace(&mut restored, None);
+        assert_eq!(restored.active.as_deref(), Some("s"));
+        let space = restored.active_space().unwrap();
+        assert!(space.tabs.is_empty());
+        assert!(space.active.is_none());
+        assert_eq!(Document::capture(&restored, None), doc);
+    }
+
     #[test]
     fn late_remote_load_restores_only_that_machines_view() {
         let mut m = model();
