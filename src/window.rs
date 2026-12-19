@@ -6054,13 +6054,19 @@ impl AppWindow {
                     .sum::<f32>()
                     .max(f32::EPSILON);
                 for (i, child) in shown.iter().enumerate() {
+                    let mut handle = None;
                     if i > 0 {
-                        el = el.child(self.separator(n, axis, gap, i - 1, rendered_dividers, cx));
+                        el = el.child(self.separator_visual(n, axis, gap, i - 1));
+                        handle = self.separator_handle(n, axis, gap, i - 1, rendered_dividers, cx);
                     }
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
                     slot = sized(slot, child, axis, total);
-                    el = el.child(slot.child(self.render_node(child, focused, frame, scope, rendered_dividers, cx)));
+                    // Append the resize handle after the child so it stays above right/bottom native views.
+                    el = el.child(
+                        slot.child(self.render_node(child, focused, frame, scope, rendered_dividers, cx))
+                            .children(handle),
+                    );
                 }
                 el
             }
@@ -6353,7 +6359,7 @@ impl AppWindow {
         row.into_any_element()
     }
 
-    fn separator(&self, n: &Node, axis: Axis, gap: f32, index: usize, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    fn separator_visual(&self, n: &Node, axis: Axis, gap: f32, index: usize) -> AnyElement {
         let row = axis == Axis::Row;
         let zoom = settings::zoom();
         let resizable = self.resizable_divider(n, index).is_some();
@@ -6376,56 +6382,131 @@ impl AppWindow {
             }
             sep = sep.child(separator_line(row, w, color, top, end_inset));
         }
-        if resizable {
-            let container = n.id.clone();
-            let hit = HANDLE.max(width);
-            let tracks_drag_color = n.divider.as_ref().is_some_and(|d| d.hover.is_some() || d.active.is_some());
-            let on_down = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                if let Some(space) = this.model.space_of(&container)
-                    && this.require_document(space.machine.as_deref()).is_err()
-                {
+        sep.into_any_element()
+    }
+
+    fn separator_handle(&self, n: &Node, axis: Axis, gap: f32, index: usize, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.resizable_divider(n, index)?;
+        let row = axis == Axis::Row;
+        let zoom = settings::zoom();
+        let width = pane_size::separator_width(n, gap) * zoom;
+        let hit = HANDLE.max(width);
+        let hover_key = n.divider.as_ref().is_some_and(|d| d.hover.is_some())
+            .then(|| (n.id.clone(), index));
+        let container = n.id.clone();
+        let on_down = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+            if let Some(space) = this.model.space_of(&container)
+                && this.require_document(space.machine.as_deref()).is_err()
+            {
+                return;
+            }
+            this.drag = Some(Drag {
+                container: container.clone(),
+                index,
+                axis,
+                is_split_hud: this.chrome.find(&container).is_none()
+                    && this.pane_style().is_some_and(|frame| frame.split_hud),
+                hud: None,
+            });
+            cx.stop_propagation();
+            cx.notify();
+        });
+        let handle = div()
+            .absolute()
+            .when(row, |d| d.top_0().bottom_0().left(px(-(width + hit) / 2.0)).w(px(hit)).cursor_col_resize())
+            .when(!row, |d| d.left_0().right_0().top(px(-(width + hit) / 2.0)).h(px(hit)).cursor_row_resize())
+            .on_mouse_down(MouseButton::Left, on_down);
+        if let Some(key) = hover_key {
+            let epoch = self.divider_hover_epoch;
+            let id = SharedString::from(format!("divider-{epoch}-{}-{index}", n.id));
+            rendered_dividers.insert(key.clone());
+            Some(handle.id(id).on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if this.divider_hover_epoch != epoch {
                     return;
                 }
-                this.drag = Some(Drag {
-                    container: container.clone(),
-                    index,
-                    axis,
-                    is_split_hud: this.chrome.find(&container).is_none()
-                        && this.pane_style().is_some_and(|frame| frame.split_hud),
-                    hud: None,
-                });
-                cx.stop_propagation();
-                if tracks_drag_color {
+                let changed = if *over {
+                    this.divider_hover.insert(key.clone())
+                } else {
+                    this.divider_hover.remove(&key)
+                };
+                if changed {
                     cx.notify();
                 }
-            });
-            let handle = div()
-                .absolute()
-                .when(row, |d| d.top_0().bottom_0().left(px((width - hit) / 2.0)).w(px(hit)).cursor_col_resize())
-                .when(!row, |d| d.left_0().right_0().top(px((width - hit) / 2.0)).h(px(hit)).cursor_row_resize())
-                .on_mouse_down(MouseButton::Left, on_down);
-            if let Some(key) = hover_key {
-                let epoch = self.divider_hover_epoch;
-                let id = SharedString::from(format!("divider-{epoch}-{}-{index}", n.id));
-                rendered_dividers.insert(key.clone());
-                sep = sep.child(handle.id(id).on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                    if this.divider_hover_epoch != epoch {
-                        return;
-                    }
-                    let changed = if *over {
-                        this.divider_hover.insert(key.clone())
-                    } else {
-                        this.divider_hover.remove(&key)
-                    };
-                    if changed {
-                        cx.notify();
-                    }
-                })));
-            } else {
-                sep = sep.child(handle);
-            }
+            })).into_any_element())
+        } else {
+            Some(handle.into_any_element())
         }
-        sep.into_any_element()
+    }
+
+    fn divider_drag_layer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity().downgrade();
+        div()
+            .id("divider-drag-layer")
+            .absolute()
+            .inset_0()
+            .when_some(self.drag.as_ref(), |d, drag| {
+                let cursor = if drag.axis == Axis::Row {
+                    CursorStyle::ResizeLeftRight
+                } else {
+                    CursorStyle::ResizeUpDown
+                };
+                d.occlude().cursor(cursor)
+            })
+            .children(
+                self.drag
+                    .as_ref()
+                    .and_then(|drag| drag.hud)
+                    .map(render_split_hud),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let t = this.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let handled = t
+                                    .update(cx, |this, cx| {
+                                        if this.drag.is_none() {
+                                            return false;
+                                        }
+                                        if ev.pressed_button != Some(MouseButton::Left) {
+                                            this.finish_divider_drag(window, cx);
+                                        } else {
+                                            this.drag_to(ev.position, ev.modifiers.alt);
+                                            cx.notify();
+                                        }
+                                        true
+                                    })
+                                    .unwrap_or(false);
+                                if handled {
+                                    cx.stop_propagation();
+                                }
+                            }
+                        });
+                        let t = this.clone();
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                                let handled = t
+                                    .update(cx, |this, cx| {
+                                        if this.drag.is_none() {
+                                            return false;
+                                        }
+                                        this.finish_divider_drag(window, cx);
+                                        true
+                                    })
+                                    .unwrap_or(false);
+                                if handled {
+                                    cx.stop_propagation();
+                                }
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .into_any_element()
     }
 
     fn finish_divider_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7654,32 +7735,17 @@ impl Render for AppWindow {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.pointer = ev.position))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
                 this.drag_window(ev, window);
-                if this.drag.is_none() {
-                    return;
-                }
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    this.finish_divider_drag(window, cx);
-                    return;
-                }
-                this.drag_to(ev.position, ev.modifiers.alt);
-                cx.notify();
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, window, cx| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
                 this.drag_from = None;
-                this.finish_divider_drag(window, cx);
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 this.finish_divider_drag(window, cx);
             }))
             .child(tree)
-            .children(
-                self.drag
-                    .as_ref()
-                    .and_then(|drag| drag.hud)
-                    .map(render_split_hud),
-            )
+            .child(self.divider_drag_layer(cx))
             .children(overlays)
             .children(tracker)
             .children(win_tracker)

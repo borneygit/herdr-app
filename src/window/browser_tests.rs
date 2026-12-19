@@ -1169,3 +1169,131 @@ fn assert_ephemeral_not_saved(saved: &[u8]) {
     assert_eq!(persisted["sentinel"], "round3");
     assert_eq!(browser_keys(&persisted), browser_keys(&saved));
 }
+
+#[::core::prelude::v1::test]
+fn divider_drag_across_browser_native_view_in_isolation() {
+    let home = crate::test_tmp().join(format!("herdr-browser-divider-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "window::browser_tests::divider_drag_across_browser_native_view",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("HERDR_APP_HOME", &home)
+        .env("HERDR_TEST_BROWSER", "1")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(home);
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success() && log.contains("1 passed"), "{log}");
+}
+
+#[gpui::test]
+fn divider_drag_across_browser_native_view(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    if std::env::var("HERDR_TEST_BROWSER").as_deref() != Ok("1") {
+        return;
+    }
+    let home = mods::app_dir();
+    mods::write_workspace().unwrap();
+    std::fs::create_dir_all(home.join("layouts")).unwrap();
+    let layout = json!({
+        "id": "test", "type": "row", "gap": 3, "titlebar": "none",
+        "children": [
+            { "id": "workspace", "type": "block", "content": { "mod": "slot" } },
+            { "id": "browser", "type": "block", "size": { "px": 360 }, "content": { "mod": "slot" } }
+        ]
+    });
+    std::fs::write(home.join("layouts/test.json"), layout.to_string()).unwrap();
+    write_mods();
+    std::fs::write(
+        home.join("shared.json"),
+        br#"{ "layout":"test", "frame.welcomed":"test" }"#,
+    )
+    .unwrap();
+    cx.update(mods::init);
+    let requests = mods::install_policy();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        AppWindow::with_file_events(crate::hc::offline(), requests, None, window, cx)
+    });
+    view.update_in(cx, |this, window, cx| {
+        this.install_fake_browser(window, cx);
+    });
+    assert_ok(
+        &view,
+        cx,
+        "browser.attach",
+        json!({ "id": "docs", "slot": "browser" }),
+    );
+    cx.simulate_resize(size(px(900.), px(600.)));
+    draw(cx);
+
+    let platform_window = cx.platform_test_window();
+    let right = view.read_with(cx, |this, _| this.bounds.borrow()["browser"]);
+    let overhang = point(right.left() + px(1.), right.center().y);
+    let deep_inside = point(right.right() - px(40.), right.center().y);
+    let drag_target = point(right.left() + px(100.), right.center().y);
+
+    assert_eq!(
+        platform_window.hit_test_native_view(overhang),
+        None,
+        "divider handle overhang must sit above the right sibling's native view"
+    );
+    let native_id = platform_window
+        .hit_test_native_view(deep_inside)
+        .expect("browser native view must remain hittable away from the divider");
+
+    cx.simulate_mouse_down(overhang, MouseButton::Left, Modifiers::default());
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.drag.is_some(),
+            "pressing the overhang must start a drag"
+        );
+    });
+
+    // Move deep over the native view before a redraw to prove capture-phase tracking works immediately.
+    cx.simulate_mouse_move(drag_target, MouseButton::Left, Modifiers::default());
+    let browser_width = |cx: &VisualTestContext| {
+        view.read_with(cx, |this, _| match this.chrome.children()[1].size {
+            Some(super::Span::Px { px }) => px,
+            other => panic!("expected px size on browser block, got {other:?}"),
+        })
+    };
+    let moved_width = browser_width(cx);
+    assert!(
+        moved_width < 360.0,
+        "dragging right over the browser must shrink the browser column immediately (got {moved_width})"
+    );
+
+    draw(cx);
+    assert_eq!(
+        platform_window.hit_test_native_view(deep_inside),
+        None,
+        "active divider drag shield must occlude the native view"
+    );
+
+    let release_target = drag_target + point(px(20.), px(0.));
+    cx.simulate_mouse_move(release_target, MouseButton::Left, Modifiers::default());
+    let final_width = browser_width(cx);
+    assert!(
+        final_width < moved_width,
+        "continued drag over the occluded browser must keep resizing ({final_width} vs {moved_width})"
+    );
+    cx.simulate_mouse_up(release_target, MouseButton::Left, Modifiers::default());
+    view.read_with(cx, |this, _| {
+        assert!(this.drag.is_none(), "mouse up must end the divider drag");
+    });
+
+    draw(cx);
+    assert_eq!(
+        platform_window.hit_test_native_view(deep_inside),
+        Some(native_id),
+        "ending the drag must restore native view hit testing"
+    );
+}
