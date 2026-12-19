@@ -334,10 +334,10 @@ fn divider_option_sizes(cx: &mut gpui::TestAppContext) {
     assert_eq!(super::read_state("test"), changed);
 }
 
-fn open_workbench(
-    cx: &mut gpui::TestAppContext,
-    bind_right: bool,
-) -> (gpui::Entity<super::AppWindow>, &mut gpui::VisualTestContext) {
+fn open_workbench<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    bound: Option<(&str, f32)>,
+) -> (gpui::Entity<super::AppWindow>, &'a mut gpui::VisualTestContext) {
     let mut layout = json!({
         "id": "workbench", "type": "row", "titlebar": "none", "gap": 3,
         "children": [
@@ -349,10 +349,10 @@ fn open_workbench(
               "content": { "mod": "divider-probe" } }
         ]
     });
-    if bind_right {
+    if let Some((id, px)) = bound {
         layout["options"] = json!({
-            "right": { "kind": "switch", "label": "Right width", "default": true,
-                "set": { "on": { "col-right": { "size": { "px": 350 } } } } }
+            "bound": { "kind": "switch", "label": "Column width", "default": true,
+                "set": { "on": { id: { "size": { "px": px } } } } }
         });
     }
     let (view, cx) = open_window(cx, "divider-probe", "export default () => null;", layout);
@@ -372,69 +372,78 @@ fn workbench_right_divider(cx: &mut gpui::TestAppContext) {
     if !running_alone("workbench_right_divider") {
         return;
     }
-    let (view, cx) = open_workbench(cx, false);
-    let drag = |cx: &mut VisualTestContext, detail, steps: &[(f32, f32)]| {
-        let edge = view.read_with(cx, |this, _| this.bounds.borrow()["col-detail"].right());
+    let (view, cx) = open_workbench(cx, None);
+    let drag = |cx: &mut VisualTestContext, total: f32, steps: &[(f32, f32, f32)]| {
+        let (edge, detail_left, main_w) = view.read_with(cx, |this, _| {
+            let bounds = this.bounds.borrow();
+            let detail = bounds["col-detail"];
+            (detail.right(), detail.left(), bounds["col-main"].size.width)
+        });
         let start = point(edge, px(90.0));
         let modifiers = Modifiers::default();
         cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
         let mut end = start;
-        for &(delta, right) in steps {
+        for &(delta, detail, right) in steps {
             end.x = edge + px(delta);
             cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
             cx.update(|window, cx| window.draw(cx).clear(cx));
             view.read_with(cx, |this, _| {
                 let children = this.chrome.children();
                 assert_eq!(
+                    children[2].size,
+                    Some(super::Span::Px { px: detail }),
+                    "detail size after moving {delta}px",
+                );
+                assert_eq!(
                     children[3].size,
                     Some(super::Span::Px { px: right }),
                     "right size after moving {delta}px",
                 );
-                assert_eq!(children[2].size, Some(super::Span::Px { px: detail }));
                 assert_eq!(children[1].size, None);
                 assert_eq!(children[0].size, Some(super::Span::Px { px: 60.0 }));
                 let bounds = this.bounds.borrow();
                 let drawn_detail = bounds["col-detail"];
+                let drawn_right = bounds["col-right"];
+                assert_eq!(drawn_detail.left(), detail_left);
+                assert_eq!(bounds["col-main"].size.width, main_w);
                 assert_eq!(drawn_detail.size.width, px(detail));
-                assert_eq!(bounds["col-right"].size.width, px(right));
-                assert_eq!(drawn_detail.right(), edge + px(300.0 - right));
-                if right == 300.0 - delta {
+                assert_eq!(drawn_right.size.width, px(right));
+                assert_eq!(drawn_detail.size.width + drawn_right.size.width, px(total));
+                if edge + px(delta) == detail_left + px(detail) {
                     assert_eq!(drawn_detail.right(), end.x);
                 }
-                assert!(bounds["col-main"].size.width >= px(24.0));
             });
         }
         cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
     };
     drag(
         cx,
-        500.0,
+        800.0,
         &[
-            (-20.0, 320.0),
-            (-45.0, 345.0),
-            (-45.0, 345.0),
-            (35.0, 265.0),
-            (65.0, 240.0),
-            (-360.0, 640.0),
-            (0.0, 300.0),
+            (-20.0, 480.0, 320.0),
+            (-45.0, 455.0, 345.0),
+            (35.0, 535.0, 265.0),
+            (100.0, 560.0, 240.0),
+            (-250.0, 320.0, 480.0),
+            (0.0, 500.0, 300.0),
         ],
     );
 
+    cx.simulate_resize(size(px(1600.0), px(400.0)));
     view.update_in(cx, |this, window, cx| {
         this.run(
             "layout.resize",
-            json!({ "id": "col-detail", "px": 320 }),
+            json!({ "id": "col-detail", "px": 800 }),
             window,
             cx,
         );
     });
-    cx.simulate_resize(size(px(950.0), px(400.0)));
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    // The 950px row leaves 537px for col-right once col-main reaches 24px.
+    // With total 1100px, col-right max (640px) clamps col-detail to 460px without moving col-main.
     drag(
         cx,
-        320.0,
-        &[(-15.0, 315.0), (-300.0, 537.0), (-300.0, 537.0)],
+        1100.0,
+        &[(-100.0, 700.0, 400.0), (-400.0, 460.0, 640.0), (-400.0, 460.0, 640.0)],
     );
 }
 
@@ -449,7 +458,7 @@ fn workbench_detail_divider(cx: &mut gpui::TestAppContext) {
     if !running_alone("workbench_detail_divider") {
         return;
     }
-    let (view, cx) = open_workbench(cx, false);
+    let (view, cx) = open_workbench(cx, None);
     let edge = view.read_with(cx, |this, _| this.bounds.borrow()["col-main"].right());
     let start = point(edge, px(90.0));
     let modifiers = Modifiers::default();
@@ -464,6 +473,11 @@ fn workbench_detail_divider(cx: &mut gpui::TestAppContext) {
                 this.chrome.children()[2].size,
                 Some(super::Span::Px { px: detail }),
                 "detail size after moving {delta}px",
+            );
+            assert_eq!(
+                this.chrome.children()[3].size,
+                Some(super::Span::Px { px: 300.0 }),
+                "right size stays unchanged when dragging col-main|col-detail",
             );
             assert_eq!(this.bounds.borrow()["col-detail"].size.width, px(detail));
         });
@@ -482,8 +496,11 @@ fn workbench_bound_right(cx: &mut gpui::TestAppContext) {
     if !running_alone("workbench_bound_right") {
         return;
     }
-    let (view, cx) = open_workbench(cx, true);
-    let edge = view.read_with(cx, |this, _| this.bounds.borrow()["col-detail"].right());
+    let (view, cx) = open_workbench(cx, Some(("col-right", 350.0)));
+    let (edge, main_w) = view.read_with(cx, |this, _| {
+        let bounds = this.bounds.borrow();
+        (bounds["col-detail"].right(), bounds["col-main"].size.width)
+    });
     let start = point(edge, px(90.0));
     let end = point(edge - px(40.0), start.y);
     let modifiers = Modifiers::default();
@@ -494,8 +511,42 @@ fn workbench_bound_right(cx: &mut gpui::TestAppContext) {
     view.read_with(cx, |this, _| {
         let bounds = this.bounds.borrow();
         assert_eq!(bounds["col-detail"].right(), edge);
+        assert_eq!(bounds["col-main"].size.width, main_w);
         assert_eq!(bounds["col-detail"].size.width, px(500.0));
         assert_eq!(bounds["col-right"].size.width, px(350.0));
+    });
+    assert!(super::read_state("test").nodes.is_empty());
+}
+
+#[test]
+fn workbench_option_bound_detail_disables_right_divider_drag() {
+    in_own_process("workbench_bound_detail");
+}
+
+#[gpui::test]
+fn workbench_bound_detail(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    if !running_alone("workbench_bound_detail") {
+        return;
+    }
+    let (view, cx) = open_workbench(cx, Some(("col-detail", 460.0)));
+    let (edge, main_w) = view.read_with(cx, |this, _| {
+        let bounds = this.bounds.borrow();
+        (bounds["col-detail"].right(), bounds["col-main"].size.width)
+    });
+    let start = point(edge, px(90.0));
+    let end = point(edge - px(40.0), start.y);
+    let modifiers = Modifiers::default();
+    cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+    view.read_with(cx, |this, _| {
+        let bounds = this.bounds.borrow();
+        assert_eq!(bounds["col-detail"].right(), edge);
+        assert_eq!(bounds["col-main"].size.width, main_w);
+        assert_eq!(bounds["col-detail"].size.width, px(460.0));
+        assert_eq!(bounds["col-right"].size.width, px(300.0));
     });
     assert!(super::read_state("test").nodes.is_empty());
 }

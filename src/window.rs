@@ -509,6 +509,7 @@ enum DividerResize {
     Before,
     After,
     Both,
+    BothPx,
 }
 
 impl DividerResize {
@@ -529,10 +530,12 @@ impl DividerResize {
         let max = target.max.unwrap_or(f32::INFINITY);
         let total = la + lb;
 
-        let (lo, hi) = if matches!(
-            (target.size, neighbor.size),
-            (Some(Span::Px { .. }), Some(Span::Px { .. }))
-        ) {
+        let (lo, hi) = if matches!(self, Self::Before | Self::After)
+            && matches!(
+                (target.size, neighbor.size),
+                (Some(Span::Px { .. }), Some(Span::Px { .. }))
+            )
+        {
             let mut flex_spare = None;
             for child in siblings
                 .iter()
@@ -551,6 +554,9 @@ impl DividerResize {
                 max.min(total - minimum(neighbor)),
             )
         };
+        if matches!(self, Self::BothPx) {
+            return (lo.max(0.0), hi.min(total).max(0.0));
+        }
         let hi = hi.max(0.0);
         (lo.min(hi), hi)
     }
@@ -6372,10 +6378,9 @@ impl AppWindow {
         let flexible = |child: &&Node| !matches!(child.size, Some(Span::Px { .. }));
         let resize = match (a.size, b.size) {
             (Some(Span::Px { .. }), Some(Span::Px { .. }))
-                if !visible[index + 2..].iter().any(flexible)
-                    && visible[..index].iter().any(flexible) =>
+                if !visible[index + 2..].iter().any(flexible) =>
             {
-                DividerResize::After
+                DividerResize::BothPx
             }
             (Some(Span::Px { .. }), _) => DividerResize::Before,
             (_, Some(Span::Px { .. })) => DividerResize::After,
@@ -6384,7 +6389,7 @@ impl AppWindow {
         let bound = match resize {
             DividerResize::Before => self.option_binds(&a.id, "size"),
             DividerResize::After => self.option_binds(&b.id, "size"),
-            DividerResize::Both => {
+            DividerResize::Both | DividerResize::BothPx => {
                 self.option_binds(&a.id, "size") || self.option_binds(&b.id, "size")
             }
         };
@@ -6457,13 +6462,16 @@ impl AppWindow {
             bounds.get(&child.id).copied().map(len)
         });
         drop(bounds);
+        if lo > hi {
+            return;
+        }
         let offset = f32::from(match axis {
             Axis::Row => pos.x - ba.left(),
             Axis::Column => pos.y - ba.top(),
         }) / zoom;
         // pane.resize measures from a's trailing edge, which excludes the gap.
         let desired = match resize {
-            DividerResize::Before => offset.round(),
+            DividerResize::Before | DividerResize::BothPx => offset.round(),
             DividerResize::After => (total - offset).round(),
             DividerResize::Both => offset,
         };
@@ -6483,6 +6491,12 @@ impl AppWindow {
         let (a_size, b_size) = match resize {
             DividerResize::Before => (Some(Span::Px { px: new_len }), None),
             DividerResize::After => (None, Some(Span::Px { px: new_len })),
+            DividerResize::BothPx => (
+                Some(Span::Px { px: new_len }),
+                Some(Span::Px {
+                    px: (total - new_len).max(0.0),
+                }),
+            ),
             DividerResize::Both => {
                 let sum = pane_size::weight(a) + pane_size::weight(b);
                 (
