@@ -12,7 +12,7 @@ const SWAP: &str = "#swap";
 /// Slot suffix for a view mod shown in a terminal pane.
 const VIEW: &str = "#view";
 /// Mod shown by `pane.view` when entering a view without a specific mod.
-const DEFAULT_PANE_VIEW_MOD: &str = "idea-chat";
+pub(crate) const DEFAULT_PANE_VIEW_MOD: &str = "orbit-chat";
 
 /// Returns the slot for a terminal swapped into `pane`.
 pub(super) fn swap_slot(pane: &str) -> String {
@@ -353,7 +353,7 @@ mod tests {
     fn pane_view_toggle_uses_the_current_mod_or_default() {
         let mut presentation = PanePresentation::default();
         change_view(&mut presentation, json!({})).unwrap();
-        assert_eq!(presentation.view_name("pane-1"), Some("idea-chat"));
+        assert_eq!(presentation.view_name("pane-1"), Some("orbit-chat"));
 
         change_view(&mut presentation, json!({"mode": null, "mod": "custom"})).unwrap();
         assert_eq!(presentation.view_name("pane-1"), Some("custom"));
@@ -362,7 +362,7 @@ mod tests {
 
         for toggle in [json!({}), json!({"mod": ""}), json!({"mod": null})] {
             change_view(&mut presentation, json!({"mode": "chat", "mod": ""})).unwrap();
-            assert_eq!(presentation.view_name("pane-1"), Some("idea-chat"));
+            assert_eq!(presentation.view_name("pane-1"), Some("orbit-chat"));
             change_view(&mut presentation, toggle).unwrap();
             assert_eq!(presentation.view_name("pane-1"), None);
         }
@@ -458,7 +458,7 @@ mod tests {
             ),
         ] {
             assert_eq!(change_view(&mut presentation, args), Err(error.into()));
-            assert_eq!(presentation.view_name("pane-1"), Some("idea-chat"));
+            assert_eq!(presentation.view_name("pane-1"), Some("orbit-chat"));
         }
         let error = presentation.apply_view_command(
             &json!({}),
@@ -482,7 +482,7 @@ mod tests {
         .unwrap();
         let (slot, view) = presentation.view_instance("pane-2", Some("live")).unwrap();
         assert_eq!(slot, "pane-2#view");
-        assert_eq!(view.name, "idea-chat");
+        assert_eq!(view.name, "orbit-chat");
         assert_eq!(
             view.props,
             json!({"pane": "pane-2", "terminal": "live", "tag": "kept"})
@@ -605,7 +605,7 @@ mod tests {
         );
         assert_eq!(
             json!(presentation.view_status()),
-            json!({"live-view": "idea-chat"})
+            json!({"live-view": "orbit-chat"})
         );
         assert_eq!(presentation.swapped_terminal("closed-swap"), None);
         assert_eq!(presentation.swapped_terminal("dead-swap"), None);

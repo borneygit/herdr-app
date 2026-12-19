@@ -515,6 +515,68 @@ struct Drag {
     container: String,
     index: usize,
     axis: Axis,
+    is_split_hud: bool,
+    hud: Option<SplitHud>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SplitHud {
+    ratio: f32,
+    snapped: bool,
+    position: Point<Pixels>,
+}
+
+const SPLIT_SNAP_THRESHOLD: f32 = 0.015;
+
+fn snap_split_ratio(
+    new_a: f32,
+    total: f32,
+    min_a: f32,
+    max_a: f32,
+    alt_held: bool,
+) -> (f32, f32, bool) {
+    if total <= 0.0 {
+        return (new_a, 0.5, false);
+    }
+    let raw = new_a / total;
+    let mid = total * 0.5;
+    if !alt_held && (raw - 0.5).abs() < SPLIT_SNAP_THRESHOLD && mid >= min_a && mid <= max_a {
+        return (mid, 0.5, true);
+    }
+    (new_a, raw.clamp(0.0, 1.0), false)
+}
+
+fn format_split_hud_ratio(ratio: f32) -> String {
+    let a = (ratio * 100.0).round().clamp(1.0, 99.0) as u32;
+    format!("{a}% · {}%", 100 - a)
+}
+
+fn render_split_hud(hud: SplitHud) -> Div {
+    let accent = c("accent");
+    // The zero-size flex parent centers the pill on the divider without capturing input.
+    div()
+        .absolute()
+        .left(hud.position.x)
+        .top(hud.position.y)
+        .size(px(0.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .rounded_full()
+                .px(px(10.))
+                .py(px(4.))
+                .bg(c("popover").opacity(0.94))
+                .border_1()
+                .border_color(if hud.snapped { accent } else { c("border") })
+                .text_color(if hud.snapped { accent } else { c("foreground") })
+                .text_xs()
+                .shadow_md()
+                .child(format_split_hud_ratio(hud.ratio)),
+        )
 }
 
 #[derive(Default)]
@@ -4842,8 +4904,14 @@ impl AppWindow {
             Axis::Row => point(b.right() + delta, b.top()),
             Axis::Column => point(b.left(), b.bottom() + delta),
         };
-        self.drag = Some(Drag { container, index, axis });
-        self.drag_to(pos);
+        self.drag = Some(Drag {
+            container,
+            index,
+            axis,
+            is_split_hud: false,
+            hud: None,
+        });
+        self.drag_to(pos, false);
         self.drag = None;
         Ok(())
     }
@@ -5642,10 +5710,13 @@ impl AppWindow {
     }
 
     fn pane_style(&self) -> Option<&PaneFrame> {
-        self.shown_chrome().visible_blocks().into_iter().find_map(|n| match n.content() {
-            Some(Content::Context { pane, .. }) => pane.as_ref(),
-            _ => None,
-        })
+        self.shown_chrome()
+            .visible_blocks()
+            .into_iter()
+            .find_map(|n| match n.content() {
+                Some(Content::Context { pane, .. }) => pane.as_deref(),
+                _ => None,
+            })
     }
 
     /// The shown tab block's pane frame, if its panes are framed now: when
@@ -5654,11 +5725,38 @@ impl AppWindow {
         pane_size::TabFrame::for_tab(self.pane_style()?, self.model.active_tab()?)
     }
 
+    fn is_unfocused_split_pane(&self, pane: &str) -> bool {
+        self.model.active_tab().is_some_and(|tab| {
+            tab.zoomed.is_none()
+                && tab.root.panes().len() > 1
+                && tab.focused_pane().is_some_and(|focused| focused != pane)
+        })
+    }
+
+    fn pane_header_visible(&self, header: &crate::layout::Header, pane: &str) -> bool {
+        header.focus() && !self.is_unfocused_split_pane(pane)
+    }
+
+    fn terminal_pane_background(&self, frame: pane_size::TabFrame<'_>, pane: &str) -> Option<Hsla> {
+        let style = frame.style;
+        let unfocused = style.unfocused_background.as_ref()?;
+        let background = if self.is_unfocused_split_pane(pane) {
+            unfocused
+        } else {
+            style.background.as_ref()?
+        };
+        match background {
+            Paint::Color(token) => Some(c(token)),
+            _ => None,
+        }
+    }
+
     fn sync_terminal_padding(&self, cx: &mut Context<Self>) {
         let agent = self.agent_block().and_then(|block| self.agent_view(&block, &self.shown_agent()?));
         // An agent block can show the same terminal with different framing.
         if let Some(agent) = agent {
             TerminalView::set_padding_extension(&agent.view, false, cx);
+            TerminalView::set_pane_background(&agent.view, None, cx);
         }
         let mut backgrounds = HashMap::new();
         if let Some(tab) = self.model.active_tab().filter(|_| self.shows_tab()) {
@@ -5667,8 +5765,13 @@ impl AppWindow {
             let paints_header = frame.and_then(|frame| frame.style.header.as_ref()).is_some_and(|header| header.program_background);
             for pane in tab.shown().visible_blocks().into_iter().filter(|pane| pane.terminal().is_some()) {
                 if let Some(terminal) = self.pane_term(&pane.id) {
-                    let extend = square_frame && pane.radius.unwrap_or(0.) == 0.
-                        && !agent.is_some_and(|agent| agent.view == terminal.view);
+                    let is_agent = agent.is_some_and(|agent| agent.view == terminal.view);
+                    let extend = square_frame && pane.radius.unwrap_or(0.) == 0. && !is_agent;
+                    if !is_agent {
+                        let bg =
+                            frame.and_then(|frame| self.terminal_pane_background(frame, &pane.id));
+                        TerminalView::set_pane_background(&terminal.view, bg, cx);
+                    }
                     let color = TerminalView::set_padding_extension(&terminal.view, extend, cx);
                     if paints_header && let Some(color) = color {
                         backgrounds.insert(pane.id.clone(), Self::veiled_program_background(color, self.veil(frame.and_then(|f| f.style.veil), &pane.id)));
@@ -5689,18 +5792,23 @@ impl AppWindow {
     }
 
     /// A pane in its frame: the look, and the header mod above or below it
-    /// (on hover: drawn over the terminal, so it never resizes).
+    /// (overlay headers draw over the terminal, so it never resizes).
     fn frame_pane(&self, n: &Node, frame: pane_size::TabFrame<'_>, on: bool, inner: AnyElement, scope: corners::Scope<'_>, cx: &mut Context<Self>) -> AnyElement {
         let own_cover = scope.pane_cover();
         let cover = own_cover.as_ref().or_else(|| scope.active());
         let line = frame.border(on);
         let f = frame.style;
+        let tint = f
+            .unfocused_background
+            .as_ref()
+            .filter(|_| self.is_unfocused_split_pane(&n.id));
+        let pane_bg = tint.or(f.background.as_ref());
         let group = SharedString::from(format!("pane-{}", n.id));
         let mut el = div().size_full().relative().flex().flex_col().overflow_hidden().group(group.clone());
         if let Some(r) = f.radius {
             el = el.rounded(settings::z(r));
         }
-        if let Some(bg) = &f.background {
+        if let Some(bg) = pane_bg {
             el = paint(el, bg);
         }
         if let Some(l) = line {
@@ -5710,15 +5818,25 @@ impl AppWindow {
         // program colors the header, that strip takes the program's color too, so nothing
         // shows between the tab, the header and the terminal. Drawn over the border only,
         // and only then: otherwise the frame draws exactly as before.
-        let rim = match (&f.background, &f.border, &f.header, line) {
-            (Some(Paint::Color(bg)), Some(border), Some(h), Some(l)) if *bg == border.color && l == border && border.width > 0.
-                && h.program_background && c(bg).a >= 1. && f.radius.unwrap_or(0.) == 0. && n.radius.unwrap_or(0.) == 0. =>
-                self.pane_term(&n.id).map(|term| (term.view.clone(), border.width)),
+        let rim = match (pane_bg, &f.border, &f.header, line) {
+            (Some(Paint::Color(bg)), Some(border), Some(h), Some(l))
+                if *bg == border.color
+                    && l == border
+                    && border.width > 0.
+                    && tint.is_none()
+                    && h.program_background
+                    && c(bg).a >= 1.
+                    && f.radius.unwrap_or(0.) == 0.
+                    && n.radius.unwrap_or(0.) == 0. =>
+            {
+                self.pane_term(&n.id)
+                    .map(|term| (term.view.clone(), border.width))
+            }
             _ => None,
         };
         if let Some(cover) = cover {
             // The rim's corners are cut with the rest; a line in the frame color has no arc to draw.
-            el = cover.with_frame(el, f, if rim.is_some() { None } else { line });
+            el = cover.with_frame(el, f, pane_bg, if rim.is_some() { None } else { line });
         }
         let veil = self.veil(f.veil, &n.id);
         let finish = |el: Div| {
@@ -5753,7 +5871,9 @@ impl AppWindow {
                 None => el.into_any_element(),
             }
         };
-        el = shadow(el, f.shadow.as_deref());
+        if tint.is_none() {
+            el = shadow(el, f.shadow.as_deref());
+        }
         let mut body = div().flex_1().min_h_0().flex().relative().child(inner);
         // No listeners, so no hitbox: clicks still reach the terminal below.
         // Use the terminal's opaque theme color even for transparent layouts.
@@ -5788,18 +5908,24 @@ impl AppWindow {
                     }
                 },
             ).absolute().inset_0());
-            if !h.bottom() && !h.hover() {
+            if !h.bottom() && !h.overlay() {
                 // Only the prepaint order changes: the body sizes its terminal
                 // before the header needs the background for that frame.
-                let image = matches!(f.background, Some(Paint::Image { .. }));
+                let image = matches!(pane_bg, Some(Paint::Image { .. }));
                 el = el.with_dynamic_prepaint_order(move |_, _| {
                     if image { smallvec::smallvec![0, 2, 1] } else { smallvec::smallvec![1, 0] }
                 });
             }
         }
         let head = head.child(self.render_slot(&format!("{}#frame", n.id), cx));
-        if h.hover() {
-            let head = head.absolute().left_0().right_0().opacity(0.).group_hover(group, |s| s.opacity(1.));
+        if h.overlay() {
+            let visible = self.pane_header_visible(h, &n.id);
+            let head = head
+                .absolute()
+                .left_0()
+                .right_0()
+                .opacity(if visible { 1. } else { 0. })
+                .group_hover(group, |s| s.opacity(1.));
             let head = if h.bottom() { head.bottom_0() } else { head.top_0() };
             return finish(el.child(body).child(head));
         }
@@ -5890,7 +6016,10 @@ impl AppWindow {
                 }
             }
         };
-        let row = frame.and_then(|f| f.style.header.as_ref()).filter(|h| !h.bottom() && !h.hover()).map(pane_size::header_height);
+        let row = frame
+            .and_then(|f| f.style.header.as_ref())
+            .filter(|h| !h.bottom() && !h.overlay())
+            .map(pane_size::header_height);
         let el = el.children(self.render_floats(n, cx)).children(self.pane_grip(&n.id, row, cx));
         match own_cover {
             Some(cover) => cover.wrap(el),
@@ -5948,7 +6077,7 @@ impl AppWindow {
                     Some(tab) => {
                         let style = self.pane_style();
                         let frame = style.and_then(|style| pane_size::TabFrame::for_tab(style, tab));
-                        let tab_scope = match (pane.as_ref(), style) {
+                        let tab_scope = match (pane.as_deref(), style) {
                             (Some(pane), Some(style)) if std::ptr::eq(pane, style) => scope.for_tab(n, &tab.root, style),
                             _ => scope,
                         };
@@ -5979,7 +6108,14 @@ impl AppWindow {
                     && let Some(style) = self.pane_style()
                 {
                     // Check the tab area's content box even when no frame is drawn.
-                    cover.with_frame(div().size_full().flex().child(body), style, None).into_any_element()
+                    cover
+                        .with_frame(
+                            div().size_full().flex().child(body),
+                            style,
+                            style.background.as_ref(),
+                            None,
+                        )
+                        .into_any_element()
                 } else {
                     body
                 }
@@ -6116,19 +6252,30 @@ impl AppWindow {
             let container = n.id.clone();
             let hit = HANDLE.max(width);
             let tracks_drag_color = n.divider.as_ref().is_some_and(|d| d.hover.is_some() || d.active.is_some());
+            let on_down = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                if let Some(space) = this.model.space_of(&container)
+                    && this.require_document(space.machine.as_deref()).is_err()
+                {
+                    return;
+                }
+                this.drag = Some(Drag {
+                    container: container.clone(),
+                    index,
+                    axis,
+                    is_split_hud: this.chrome.find(&container).is_none()
+                        && this.pane_style().is_some_and(|frame| frame.split_hud),
+                    hud: None,
+                });
+                cx.stop_propagation();
+                if tracks_drag_color {
+                    cx.notify();
+                }
+            });
             let handle = div()
                 .absolute()
                 .when(row, |d| d.top_0().bottom_0().left(px((width - hit) / 2.0)).w(px(hit)).cursor_col_resize())
                 .when(!row, |d| d.left_0().right_0().top(px((width - hit) / 2.0)).h(px(hit)).cursor_row_resize())
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    if let Some(space) = this.model.space_of(&container)
-                        && this.require_document(space.machine.as_deref()).is_err() { return; }
-                    this.drag = Some(Drag { container: container.clone(), index, axis });
-                    cx.stop_propagation();
-                    if tracks_drag_color {
-                        cx.notify();
-                    }
-                }));
+                .on_mouse_down(MouseButton::Left, on_down);
             if let Some(key) = hover_key {
                 let epoch = self.divider_hover_epoch;
                 let id = SharedString::from(format!("divider-{epoch}-{}-{index}", n.id));
@@ -6181,7 +6328,40 @@ impl AppWindow {
         (!bound).then_some((a, b, resize))
     }
 
-    fn drag_to(&mut self, pos: Point<Pixels>) {
+    fn split_hud_position(
+        &self,
+        container: &str,
+        axis: Axis,
+        before: Bounds<Pixels>,
+        after: Bounds<Pixels>,
+        live_size: Pixels,
+    ) -> Option<Point<Pixels>> {
+        let bounds = self.bounds.borrow();
+        let center = bounds.get(container)?.center();
+        let viewport = bounds.get(&self.shown_chrome().id)?;
+        let position = match axis {
+            Axis::Row => point(
+                before.left() + live_size + (after.left() - before.right()) / 2.,
+                center.y,
+            ),
+            Axis::Column => point(
+                center.x,
+                before.top() + live_size + (after.top() - before.bottom()) / 2.,
+            ),
+        };
+        let x_margin = px(60.).min(viewport.size.width / 2.);
+        let y_margin = px(20.).min(viewport.size.height / 2.);
+        Some(point(
+            position
+                .x
+                .clamp(viewport.left() + x_margin, viewport.right() - x_margin),
+            position
+                .y
+                .clamp(viewport.top() + y_margin, viewport.bottom() - y_margin),
+        ))
+    }
+
+    fn drag_to(&mut self, pos: Point<Pixels>, alt_held: bool) {
         let Some(d) = &self.drag else { return };
         let (container, index, axis) = (d.container.clone(), d.index, d.axis);
         let node = self.shown_chrome().find(&container)
@@ -6212,7 +6392,29 @@ impl AppWindow {
         if let Some(max) = a.max {
             new_a = new_a.min(max);
         }
-        let new_a = new_a.min(total - 24.0);
+        let mut new_a = new_a.min(total - 24.0);
+        let mut hud = None;
+        if d.is_split_hud && matches!(resize, DividerResize::Both) {
+            let min_a = a
+                .min
+                .unwrap_or(24.)
+                .max(24.)
+                .max(total - b.max.unwrap_or(total));
+            let max_a = a
+                .max
+                .unwrap_or(total)
+                .min(total - b.min.unwrap_or(24.).max(24.));
+            let (snapped_a, ratio, snapped) =
+                snap_split_ratio(new_a, total, min_a, max_a, alt_held);
+            new_a = snapped_a;
+            hud = self
+                .split_hud_position(&container, axis, ba, bb, px(new_a * zoom))
+                .map(|position| SplitHud {
+                    ratio,
+                    snapped,
+                    position,
+                });
+        }
         let (sa, sb) = (a.size, b.size);
         let (a_size, b_size) = match resize {
             DividerResize::Before => (Some(Span::Px { px: new_a.round() }), None),
@@ -6226,6 +6428,9 @@ impl AppWindow {
             }
         };
         let (a_id, b_id) = (a.id.clone(), b.id.clone());
+        if let Some(drag) = &mut self.drag {
+            drag.hud = hud;
+        }
         let resize = |parent: &mut Node| {
             if let Some(children) = parent.children_mut() {
                 for (id, size) in [(&a_id, a_size), (&b_id, b_size)] {
@@ -7205,8 +7410,12 @@ impl Render for AppWindow {
         // On macOS is_window_hovered reports keyboard focus.
         self.divider_window_hovered = !cfg!(any(target_os = "linux", target_os = "windows", target_os = "freebsd"))
             || window.is_window_hovered();
-        // Mods can reorder agents without a window command.
-        if self.shows_agent() {
+        // Agent selection and split-pane focus can change without a window command.
+        if self.shows_agent()
+            || self
+                .pane_style()
+                .is_some_and(|f| f.unfocused_background.is_some())
+        {
             self.sync_terminal_padding(cx);
         }
         let focused = self.focused_path(window, cx);
@@ -7295,7 +7504,7 @@ impl Render for AppWindow {
                     this.finish_divider_drag(window, cx);
                     return;
                 }
-                this.drag_to(ev.position);
+                this.drag_to(ev.position, ev.modifiers.alt);
                 cx.notify();
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -7306,6 +7515,12 @@ impl Render for AppWindow {
                 this.finish_divider_drag(window, cx);
             }))
             .child(tree)
+            .children(
+                self.drag
+                    .as_ref()
+                    .and_then(|drag| drag.hud)
+                    .map(render_split_hud),
+            )
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
@@ -11020,6 +11235,7 @@ export default class Probe extends View {
     }
 
     include!("window/drag_tests.rs");
+    include!("window/pane_frame_tests.rs");
 
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one

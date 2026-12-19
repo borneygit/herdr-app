@@ -48,14 +48,16 @@ pub struct PaneClick {
 
 fn pane(n: &Node) -> Option<&PaneFrame> {
     match n.content() {
-        Some(Content::Context { pane, .. }) => pane.as_ref(),
+        Some(Content::Context { pane, .. }) => pane.as_deref(),
         _ => None,
     }
 }
 
 fn pane_mut(n: &mut Node) -> Option<&mut PaneFrame> {
     match &mut n.kind {
-        Kind::Block { content: Content::Context { pane, .. } } => pane.as_mut(),
+        Kind::Block {
+            content: Content::Context { pane, .. },
+        } => pane.as_deref_mut(),
         _ => None,
     }
 }

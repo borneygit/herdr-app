@@ -1,4 +1,146 @@
 #[test]
+fn split_snap_respects_alt_and_both_limits() {
+    use super::{format_split_hud_ratio, snap_split_ratio};
+    assert_eq!(
+        snap_split_ratio(101., 200., 24., 176., false),
+        (100., 0.5, true)
+    );
+    assert_eq!(
+        snap_split_ratio(101., 200., 24., 176., true),
+        (101., 0.505, false)
+    );
+    assert_eq!(
+        snap_split_ratio(101., 200., 101., 176., false),
+        (101., 0.505, false)
+    );
+    assert_eq!(
+        snap_split_ratio(99., 200., 24., 99., false),
+        (99., 0.495, false)
+    );
+    assert_eq!(
+        snap_split_ratio(104., 200., 24., 176., false),
+        (104., 0.52, false)
+    );
+    assert_eq!(format_split_hud_ratio(0.5), "50% · 50%");
+    assert_eq!(format_split_hud_ratio(0.624), "62% · 38%");
+    assert_eq!(format_split_hud_ratio(1.), "99% · 1%");
+    assert_eq!(format_split_hud_ratio(0.), "1% · 99%");
+}
+
+#[test]
+fn bsp_split_hud_tracks_pointer_drags_until_release() {
+    in_own_process("split_hud_drag");
+}
+
+#[gpui::test]
+fn split_hud_drag(cx: &mut gpui::TestAppContext) {
+    use gpui::{Background, Modifiers, MouseButton, VisualTestContext, point, px, size};
+    use serde_json::json;
+    if !running_alone("split_hud_drag") {
+        return;
+    }
+    let (view, cx) = open_window(
+        cx,
+        "unused",
+        "",
+        json!({
+            "id": "chrome", "type": "row", "titlebar": "none",
+            "children": [
+                { "id": "sidebar", "type": "block", "content": { "mod": "unused" } },
+                { "id": "tabs", "type": "block", "content": {
+                    "tab": "active", "pane": { "split_hud": true, "gap": 8 }
+                } }
+            ]
+        }),
+    );
+    view.update_in(cx, |this, window, cx| {
+        let mut tab = crate::model::Tab::new("tab", "test", "a", "t1");
+        assert!(tab.root.split(
+            "a",
+            super::Axis::Row,
+            crate::model::pane("b", "t2"),
+            "split".into(),
+        ));
+        this.model.add_space("sp", "work", "/tmp", tab);
+        this.documents.entry(String::new()).or_default().available = true;
+        this.sync(window, cx);
+    });
+    cx.simulate_resize(size(px(900.), px(400.)));
+    let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+    let hud = |cx: &VisualTestContext| {
+        view.read_with(cx, |this, _| this.drag.as_ref().and_then(|drag| drag.hud))
+    };
+    draw(cx);
+
+    // The layout's own weighted divider can land near half without snapping.
+    let edge = view.read_with(cx, |this, _| this.bounds.borrow()["sidebar"].right());
+    let start = point(edge - px(1.), px(80.));
+    let end = point(edge + px(6.), start.y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    view.read_with(cx, |this, _| {
+        let drag = this.drag.as_ref().unwrap();
+        assert!(!drag.is_split_hud);
+        assert!(drag.hud.is_none());
+        let sizes: Vec<_> = this
+            .chrome
+            .children()
+            .iter()
+            .map(|child| child.size)
+            .collect();
+        assert_ne!(sizes[0], sizes[1]);
+    });
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    draw(cx);
+
+    for alt in [false, true] {
+        let (a, b) = view.read_with(cx, |this, _| {
+            let bounds = this.bounds.borrow();
+            (bounds["a"], bounds["b"])
+        });
+        let start = point((a.right() + b.left()) / 2., a.center().y);
+        let end = point(a.left() + (a.size.width + b.size.width) * 0.51, start.y);
+        let modifiers = Modifiers {
+            alt,
+            ..Modifiers::default()
+        };
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        let observed = hud(cx).expect("BSP divider has a HUD during the drag");
+        assert_eq!(observed.snapped, !alt);
+        assert!((observed.ratio - if alt { 0.51 } else { 0.5 }).abs() < 0.001);
+        draw(cx);
+        cx.update(|window, _| {
+            let fill: Background = super::c("popover").opacity(0.94).into();
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == fill)
+            );
+        });
+
+        // The pill lies over the pointer. Moving and releasing there still resize and finish.
+        cx.simulate_mouse_move(end - point(px(1.), px(0.)), MouseButton::Left, modifiers);
+        let final_hud = hud(cx).unwrap();
+        assert_eq!(final_hud.snapped, !alt);
+        cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+        view.read_with(cx, |this, _| {
+            assert!(this.drag.is_none());
+            let tab = this.model.active_tab().unwrap();
+            let weights = tab
+                .root
+                .children()
+                .iter()
+                .map(super::pane_size::weight)
+                .collect::<Vec<_>>();
+            assert!((weights[0] / (weights[0] + weights[1]) - final_hud.ratio).abs() < 0.001);
+        });
+        draw(cx);
+    }
+}
+
+#[test]
 fn dividers_follow_the_current_layout() {
     in_own_process("divider_interaction");
 }
@@ -118,8 +260,14 @@ fn squeezed_layout_drag(cx: &mut gpui::TestAppContext) {
                         let total = f32::from(bounds[&a.id].size.height + bounds[&b.id].size.height) / super::settings::zoom();
                         drop(bounds);
                         let before = serde_json::to_value(parent).unwrap();
-                        this.drag = Some(super::Drag { container: container.into(), index, axis: super::Axis::Column });
-                        this.drag_to(point(px(100.0), px(y)));
+                        this.drag = Some(super::Drag {
+                            container: container.into(),
+                            index,
+                            axis: super::Axis::Column,
+                            is_split_hud: false,
+                            hud: None,
+                        });
+                        this.drag_to(point(px(100.0), px(y)), false);
                         let after = this.chrome.find(container).unwrap();
                         if container == "sidebar" || total <= 48.0 {
                             assert_eq!(serde_json::to_value(after).unwrap(), before, "{container}[{index}], height {height}");

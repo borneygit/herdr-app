@@ -150,6 +150,7 @@ struct ProgramPadding {
 /// What the canvas closures need, shared outside the entity so prepaint can resize.
 struct Grid {
     padding: Option<ProgramPadding>,
+    pane_background: Option<Hsla>,
     vt: Vt,
     fitted: (u16, u16),
     size_control: bool,
@@ -422,6 +423,7 @@ impl TerminalView {
             sending: Vec::new(),
             grid: Rc::new(RefCell::new(Grid {
                 padding: None,
+                pane_background: None,
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
                 fitted: (size_hint.0.max(2), size_hint.1.max(1)),
                 size_control: core.supports_size_control(),
@@ -822,6 +824,17 @@ impl TerminalView {
 
     pub(crate) fn program_background(&self) -> Option<Rgb> {
         self.grid.borrow().padding.as_ref().and_then(|padding| padding.background)
+    }
+
+    pub(crate) fn set_pane_background(view: &Entity<Self>, bg: Option<Hsla>, cx: &mut App) {
+        let mut grid = view.read(cx).grid.borrow_mut();
+        if grid.pane_background == bg {
+            return;
+        }
+        grid.pane_background = bg;
+        drop(grid);
+        let id = view.entity_id();
+        cx.defer(move |cx| cx.notify(id));
     }
 
     /// The window puts this terminal on screen in the frame it's building.
@@ -2959,6 +2972,11 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(cell.height) * g.vt.rows as f32).max(0.0);
     let scale = window.scale_factor();
     let frame = frame.unwrap_or_else(|| g.vt.frame());
+    let base_bg = if frame.bg == vt::theme().bg {
+        g.pane_background.unwrap_or_else(|| hsla(frame.bg))
+    } else {
+        hsla(frame.bg)
+    };
     let padding = g.padding.as_ref().filter(|_| frame.alt_screen).map(|padding| padding.choice.flatten());
     let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
     let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
@@ -2997,7 +3015,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     let marked = g.marked.clone();
     drop(g);
 
-    window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
+    window.paint_quad(fill(
+        bounds,
+        base_bg.opacity(crate::settings::get().terminal_opacity),
+    ));
     let at = |x: usize, y: usize| origin + point(cell.width * x as f32, cell.height * y as f32);
     // Edges round to device pixels, so cells side by side meet without seams.
     let snap_box = |b: Bounds<Pixels>| {
@@ -3202,7 +3223,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
                     let run = TextRun {
                         len: c.text.len(),
                         font: cell_font(c.bold, c.italic),
-                        color: hsla(frame.bg),
+                        color: base_bg,
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -3234,7 +3255,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             strikethrough: None,
         };
         let line = window.text_system().shape_line(text.into(), px(crate::settings::font_size()), &[run], None);
-        window.paint_quad(fill(snap_box(Bounds::new(p, size(line.width, cell.height))), hsla(frame.bg)));
+        window.paint_quad(fill(
+            snap_box(Bounds::new(p, size(line.width, cell.height))),
+            base_bg,
+        ));
         paint_cell_text(&line, p, metrics, window, cx);
         let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
         window.paint_quad(fill(snap_box(underline), fg));
@@ -3386,6 +3410,11 @@ impl Render for TerminalView {
             format!("{} matches", search_progress.total)
         };
         let address = self.address.clone();
+        let pane_background = self
+            .grid
+            .borrow()
+            .pane_background
+            .unwrap_or_else(|| hsla(vt::theme().bg));
 
         div()
             .id(SharedString::from(format!("term-{}", self.address)))
@@ -3394,7 +3423,7 @@ impl Render for TerminalView {
             .size_full()
             .relative()
             // Below 1, the layout's background shows through (cells a program colors stay solid).
-            .bg(hsla(vt::theme().bg).opacity(crate::settings::get().terminal_opacity))
+            .bg(pane_background.opacity(crate::settings::get().terminal_opacity))
             .on_action(cx.listener(|this, a: &herdr_shell::action::ShellAction, window, cx| {
                 if this.find_field_focused(window, cx) {
                     let action: Option<Box<dyn gpui::Action>> = match a.id() {
