@@ -361,6 +361,13 @@ pub(super) struct Layout {
     stacking: Option<Vec<NativeViewId>>,
 }
 
+impl Layout {
+    // HERDR: detect frames that move, show, hide, or restack native views.
+    pub(super) fn has_changes(&self) -> bool {
+        !self.placements.is_empty() || self.stacking.is_some()
+    }
+}
+
 /// Works out which attached views the scene moves, shows, hides, or restacks.
 pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
     if state.native_views.views.is_empty() {
@@ -426,8 +433,14 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                 .iter_mut()
                 .find(|attached| attached.id == id)
             {
+                let previous = attached.placement;
                 attached.placement = placement;
-                placements.push((attached.view.clone(), attached.container.clone(), placement));
+                placements.push((
+                    attached.view.clone(),
+                    attached.container.clone(),
+                    previous,
+                    placement,
+                ));
             }
         }
         let stacking = layout.stacking.map(|stacking| {
@@ -462,7 +475,7 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
     let to_rect = |[x, y, width, height]: [f64; 4]| {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     };
-    for (view, container, placement) in placements {
+    for (view, container, previous, placement) in placements {
         match placement {
             Some(placement) => {
                 // HERDR: reattach the container under the GPUI view when shown.
@@ -481,9 +494,17 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                         }
                     }
                 }
-                container.setFrame(to_rect(placement.container));
-                view.setFrame(to_rect(placement.view));
-                container.setHidden(false);
+                if previous.map(|p| p.container) != Some(placement.container) {
+                    container.setFrame(to_rect(placement.container));
+                }
+                // HERDR: skip redundant view.setFrame: calls when the view frame is unchanged
+                // so WKWebView avoids unnecessary layout/repaint work.
+                if previous.map(|p| p.view) != Some(placement.view) {
+                    view.setFrame(to_rect(placement.view));
+                }
+                if previous.is_none() {
+                    container.setHidden(false);
+                }
             }
             None => {
                 // SAFETY: The window and both views are live, and drawing runs on the main thread.
@@ -1629,5 +1650,24 @@ mod tests {
 
     fn id(id: u64) -> NativeViewId {
         NativeViewId::for_test(id)
+    }
+
+    #[test]
+    fn layout_has_changes_reports_placement_and_stacking_updates() {
+        assert!(!Layout::default().has_changes());
+        assert!(
+            Layout {
+                placements: vec![(id(1), None)],
+                stacking: None,
+            }
+            .has_changes()
+        );
+        assert!(
+            Layout {
+                placements: Vec::new(),
+                stacking: Some(vec![id(1)]),
+            }
+            .has_changes()
+        );
     }
 }

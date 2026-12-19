@@ -2254,7 +2254,17 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
+        // HERDR: present Metal in the same CoreAnimation transaction when native
+        // views move, resize, show, hide, or restack so the cutout and NSView stay in lockstep.
+        let sync_native_views =
+            native_view_layout.has_changes() && !this.renderer.presents_with_transaction();
+        if sync_native_views {
+            this.renderer.set_presents_with_transaction(true);
+        }
         this.renderer.draw(scene);
+        if sync_native_views {
+            this.renderer.set_presents_with_transaction(false);
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
