@@ -1589,6 +1589,103 @@ fn settings_keyboard_uses_native_chords_for_search_and_drafts(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn settings_keyboard_inputs_keep_focus_on_click(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point, px};
+
+    cx.update(herdr_shell::init);
+    cx.set_platform_info(gpui::PlatformInfo {
+        os: gpui::OperatingSystem::Linux,
+        target: gpui::PlatformTarget::Native,
+    });
+    let staged = Staged::new();
+    let mut values = keyboard_values(
+        "linux",
+        r#"{"global":{"ctrl-a":"app.help","ctrl-b":"tab.new"}}"#,
+        None,
+    );
+    values.insert("unavailableLayoutOptions".into(), json!({}));
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store-keyboard-focus.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(values, calls.clone()))
+        .unwrap();
+    herdr_shell::policy::set_default(policy);
+
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| {
+        RootedView(runtime.try_load(staged.0.join("frame/settings"), window, cx).unwrap())
+    });
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    let view: gpui::Entity<herdr_shell::ScriptView> = window
+        .root(&mut context)
+        .unwrap()
+        .read_with(&context, |root, cx| {
+            root.0.read(cx).content().clone().downcast().unwrap()
+        });
+
+    let settle_and_quads = |context: &mut VisualTestContext| {
+        context.run_until_parked();
+        context.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .into_iter()
+                .map(|q| {
+                    gpui::Bounds::new(
+                        point(
+                            px(q.bounds.origin.x.0 / scale),
+                            px(q.bounds.origin.y.0 / scale),
+                        ),
+                        gpui::size(
+                            px(q.bounds.size.width.0 / scale),
+                            px(q.bounds.size.height.0 / scale),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let click = |context: &mut VisualTestContext, pos| {
+        context.simulate_mouse_move(pos, None, Modifiers::default());
+        context.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+        context.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+        context.run_until_parked();
+    };
+    let snapshot = |context: &mut VisualTestContext| {
+        context.update(|_, cx| {
+            view.read(cx)
+                .snapshot()
+                .map(herdr_shell::RenderSnapshot::debug_tree)
+                .unwrap_or_default()
+        })
+    };
+
+    let quads = settle_and_quads(&mut context);
+    let search_bounds = quads
+        .iter()
+        .copied()
+        .find(|b| b.origin.x >= px(140.) && b.size.height == px(36.) && b.size.width > px(200.))
+        .unwrap_or_else(|| panic!("expected shortcuts search bar quad, got: {quads:?}"));
+    click(
+        &mut context,
+        point(search_bounds.origin.x + px(80.), search_bounds.center().y),
+    );
+    context.simulate_keystrokes("t a b");
+    settle_and_quads(&mut context);
+
+    let tree = snapshot(&mut context);
+    assert!(
+        tree.contains("tab.new") && !tree.contains("app.help"),
+        "expected search input to keep focus and filter to tab.new: {tree}"
+    );
+
+    context.update(|window, _| window.remove_window());
+    context.run_until_parked();
+}
+
+#[gpui::test]
 fn settings_keyboard_renders_native_validator_issues_without_fallback(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

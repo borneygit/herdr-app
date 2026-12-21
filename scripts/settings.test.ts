@@ -65,13 +65,14 @@ type Rendered = {
   items: (Rendered | string)[];
   id?: string;
   click?: (event: unknown, cx: unknown) => void;
+  mouseDownLeft?: (event: unknown, cx: unknown) => void;
 };
 
 function recordElement() {
   const node: Rendered = { items: [] };
   const proxy: any = new Proxy(node, {
     get(target, method) {
-      if (method in target || method === "id" || method === "click") {
+      if (method in target || method === "id" || method === "click" || method === "mouseDownLeft") {
         if (method === "id" && !target.id) return (id: string) => { target.id = id; return proxy; };
         return Reflect.get(target, method);
       }
@@ -79,10 +80,24 @@ function recordElement() {
       if (method === "children") return (items: Rendered[]) => { node.items.push(...items); return proxy; };
       if (method === "when") return (yes: boolean, build: (el: Rendered) => void) => { if (yes) build(proxy); return proxy; };
       if (method === "on_click") return (action: Rendered["click"]) => { node.click = action; return proxy; };
+      if (method === "on_mouse_down") return (button: string, action: Rendered["mouseDownLeft"]) => {
+        if (button === "left") node.mouseDownLeft = action;
+        return proxy;
+      };
       return () => proxy;
     },
   });
   return proxy;
+}
+
+function parentOf(node: Rendered | string, childId: string): Rendered | undefined {
+  if (typeof node === "string") return undefined;
+  for (const child of node.items) {
+    if (typeof child !== "string" && child.id === childId) return node;
+    const found = parentOf(child, childId);
+    if (found) return found;
+  }
+  return undefined;
 }
 
 function* renderedItems(node: Rendered | string): Iterable<Rendered | string> {
@@ -134,7 +149,7 @@ mock.module("gpui-base", () => ({
         if (event === "change") change = handler;
         if (event === "focus") onFocus = handler;
       },
-      focus: (cx?: unknown) => { onFocus?.(null, cx); },
+      focus: (cx?: unknown) => { onFocus?.(null, cx ?? { notify() {} }); },
       type: (text: string, cx: unknown) => { value = text; change?.(null, cx); },
     };
   } },
@@ -1497,6 +1512,45 @@ test("Keyboard inline Replace button overwrites conflicting binding in one click
     expect(JSON.parse(disk.keysRaw!)).toEqual({ global: { "cmd-w": "pane.close" } });
     expect(harness.view.shortcutConflict).toBeNull();
     expect(harness.view.shortcutEdits["global:cmd-shift-w"]).toBeUndefined();
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("Keyboard inputs and adjacent controls stop left mouse-down propagation", async () => {
+  resetDisk(null);
+  platform = "macos";
+  disk.keysRaw = JSON.stringify({
+    global: { "cmd-w": "tab.close", "cmd-shift-w": "pane.close" },
+  });
+  const harness = keyboardHarness();
+  try {
+    await harness.settleTasks();
+    harness.view.shortcutInput.set_value("cmd");
+    harness.view.newShortcut({}, harness.cx);
+    const tree = harness.tree();
+
+    const assertStops = (node: Rendered | undefined, label: string) => {
+      expect(node?.mouseDownLeft, `${label} should define left on_mouse_down`).toBeFunction();
+      let stopped = 0;
+      node!.mouseDownLeft!(null, { stop_propagation: () => { stopped++; } });
+      expect(stopped, `${label} should call cx.stop_propagation()`).toBe(1);
+    };
+
+    const searchField = control(tree, "st-keys-search-field");
+    expect(searchField?.mouseDownLeft).toBeFunction();
+    let stopped = 0;
+    expect(harness.view.shortcutSearchFocused).toBe(false);
+    searchField!.mouseDownLeft!(null, { stop_propagation: () => { stopped++; } });
+    expect(stopped).toBe(1);
+    expect(harness.view.shortcutSearchFocused).toBe(true);
+
+    assertStops(control(tree, "st-keys-search-clear"), "st-keys-search-clear");
+    assertStops(control(tree, "st-keys-search-record"), "st-keys-search-record");
+    assertStops(control(tree, "st-keys-record-key"), "st-keys-record-key");
+    for (const id of ["st-keys-edit-scope", "st-keys-edit-key", "st-keys-edit-action"]) {
+      assertStops(parentOf(tree, id), `wrapper around ${id}`);
+    }
   } finally {
     harness.cleanup();
   }
