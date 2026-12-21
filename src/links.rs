@@ -436,6 +436,13 @@ impl Resolved {
         let native = if remote && file_spelling.is_some() { None } else { native };
         Some(Click { handlers, native })
     }
+
+    pub fn system_click(self) -> Option<Click> {
+        if self.remote && (handler_file_uri(&self.raw).is_some() || !has_scheme(&self.raw)) {
+            return None;
+        }
+        self.native.map(native_click)
+    }
 }
 
 fn native_click(native: Target) -> Click {
@@ -519,6 +526,46 @@ fn open_system(arg: &std::ffi::OsStr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_click_opens_local_files_and_urls_from_either_terminal() {
+        let cwd = std::env::temp_dir().join(format!("herdr-system-link-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("report page.html");
+        std::fs::write(&file, "").unwrap();
+        let file_uri = url::Url::from_file_path(&file).unwrap();
+        let url = "https://host.test";
+
+        for (raw, remote, target) in [
+            (
+                "./report page.html",
+                false,
+                Some(Target::File(file.clone())),
+            ),
+            (
+                "./report page.html:12:4",
+                false,
+                Some(Target::File(file.clone())),
+            ),
+            (file_uri.as_str(), false, Some(Target::File(file))),
+            (url, false, Some(Target::Url(url.into()))),
+            (url, true, Some(Target::Url(url.into()))),
+            ("./gone.png", false, None),
+            ("./report page.html", true, None),
+            (file_uri.as_str(), true, None),
+            ("FiLe:/tmp/report.html", true, None),
+        ] {
+            assert_eq!(
+                resolve(raw, Some(&cwd), remote).system_click(),
+                target.map(|target| Click {
+                    handlers: Vec::new(),
+                    native: Some(target),
+                }),
+                "{raw}, remote={remote}"
+            );
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
 
     #[test]
     fn guest_file_urls_convert_decoded_paths_before_opening() {

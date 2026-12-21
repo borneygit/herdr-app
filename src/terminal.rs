@@ -67,6 +67,12 @@ enum LinkTarget {
     Terminal(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkMode {
+    Default,
+    System,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct LinkQuery {
     cwd: Option<PathBuf>,
@@ -1433,9 +1439,13 @@ impl TerminalView {
         self.grid.borrow().hover.is_some()
     }
 
-    fn link_query(&self, pos: Point<Pixels>) -> (Option<(LinkTarget, vt::Spans)>, LinkQuery) {
+    fn link_query(
+        &self,
+        pos: Point<Pixels>,
+        mode: LinkMode,
+    ) -> (Option<(LinkTarget, vt::Spans)>, LinkQuery) {
         let mut paths = Vec::new();
-        let terminal = self.link_at_with(pos, |path| {
+        let terminal = self.link_at_with(pos, mode, |path| {
             if !paths.iter().any(|p| p == path) { paths.push(path.to_owned()); }
             None
         });
@@ -1444,18 +1454,25 @@ impl TerminalView {
 
     /// WSL filesystem checks spawn processes; render only collects candidates and
     /// reads a view-local result. Clicks reuse it when the query matches.
-    fn link_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> Option<(LinkTarget, vt::Spans)> {
+    fn link_at(
+        &mut self,
+        pos: Point<Pixels>,
+        mode: LinkMode,
+        cx: &mut Context<Self>,
+    ) -> Option<(LinkTarget, vt::Spans)> {
         let remote = self.address.contains('/');
         if remote || crate::wsl::active().is_none() {
-            return self.link_at_with(pos, |path| Some(links::resolve(path, self.cwd.as_deref(), remote)));
+            return self.link_at_with(pos, mode, |path| {
+                Some(links::resolve(path, self.cwd.as_deref(), remote))
+            });
         }
-        let (terminal, query) = self.link_query(pos);
+        let (terminal, query) = self.link_query(pos, mode);
         if query.paths.is_empty() { self.clear_link_query(); return terminal; }
         if self.link_cache.request(Some(query.clone())) {
             self.link_generation.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(resolved) = &self.link_cache.resolved {
-            return self.link_at_with(pos, |path| resolved.get(path).cloned());
+            return self.link_at_with(pos, mode, |path| resolved.get(path).cloned());
         }
         if self.link_resolver.is_none() {
             let generation = self.link_generation.clone();
@@ -1482,16 +1499,18 @@ impl TerminalView {
         if self.link_cache.request(None) { self.link_generation.fetch_add(1, Ordering::Relaxed); }
     }
 
-    fn click_link(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+    fn click_link(&mut self, pos: Point<Pixels>, mode: LinkMode, cx: &mut Context<Self>) -> bool {
         let remote = self.address.contains('/');
         if remote || crate::wsl::active().is_none() {
-            if let Some((target, _)) = self.link_at_with(pos, |path| Some(links::resolve(path, self.cwd.as_deref(), remote))) {
+            if let Some((target, _)) = self.link_at_with(pos, mode, |path| {
+                Some(links::resolve(path, self.cwd.as_deref(), remote))
+            }) {
                 Self::open_link(target, cx);
                 return true;
             }
             return false;
         }
-        let (terminal, query) = self.link_query(pos);
+        let (terminal, query) = self.link_query(pos, mode);
         self.link_click_resolver = None;
         if query.paths.is_empty() {
             if let Some((target, _)) = terminal {
@@ -1503,7 +1522,9 @@ impl TerminalView {
         if self.link_cache.query.as_ref() == Some(&query)
             && let Some(resolved) = &self.link_cache.resolved
         {
-            if let Some((target, _)) = self.link_at_with(pos, |path| resolved.get(path).cloned()) {
+            if let Some((target, _)) =
+                self.link_at_with(pos, mode, |path| resolved.get(path).cloned())
+            {
                 Self::open_link(target, cx);
                 return true;
             }
@@ -1513,10 +1534,12 @@ impl TerminalView {
             let requested = query.clone();
             let resolved = cx.background_executor().spawn(async move { requested.resolve(|| true) }).await;
             let _ = this.update(cx, |this, cx| {
-                let (current_terminal, current) = this.link_query(pos);
+                let (current_terminal, current) = this.link_query(pos, mode);
                 this.link_click_resolver = None;
-                if current == query && current_terminal == terminal
-                    && let Some((target, _)) = this.link_at_with(pos, |path| resolved.get(path).cloned())
+                if current == query
+                    && current_terminal == terminal
+                    && let Some((target, _)) =
+                        this.link_at_with(pos, mode, |path| resolved.get(path).cloned())
                 {
                     Self::open_link(target, cx);
                 }
@@ -1526,11 +1549,19 @@ impl TerminalView {
     }
 
     fn open_link(target: LinkTarget, cx: &mut Context<Self>) {
+        Self::open_link_with(target, cx, links::open);
+    }
+
+    fn open_link_with(
+        target: LinkTarget,
+        cx: &mut Context<Self>,
+        open_native: impl FnOnce(&links::Target),
+    ) {
         match target {
             LinkTarget::External(click) if !click.handlers.is_empty() => cx.emit(TerminalEvent::Link(click)),
             LinkTarget::External(click) => {
                 if let Some(target) = click.native {
-                    links::open(&target);
+                    open_native(&target);
                 }
             }
             LinkTarget::Terminal(address) => cx.emit(TerminalEvent::Peek(address)),
@@ -1540,7 +1571,12 @@ impl TerminalView {
     /// The link at a window position, and where it shows. A `None` from
     /// `resolve` means the candidate has not been checked yet; a resolved
     /// candidate without a native opener may still have a mod handler.
-    fn link_at_with(&self, pos: Point<Pixels>, mut resolve: impl FnMut(&str) -> Option<links::Resolved>) -> Option<(LinkTarget, vt::Spans)> {
+    fn link_at_with(
+        &self,
+        pos: Point<Pixels>,
+        mode: LinkMode,
+        mut resolve: impl FnMut(&str) -> Option<links::Resolved>,
+    ) -> Option<(LinkTarget, vt::Spans)> {
         let g = self.grid.borrow();
         let (x, y) = local(&g, pos);
         let (mut col, row) = ((x / f32::from(g.cell.width)) as u16, (y / f32::from(g.cell.height)) as u16);
@@ -1553,10 +1589,14 @@ impl TerminalView {
             col = logical as u16;
         }
         let active = self.link_handlers.borrow();
+        let click = |link: links::Resolved| match mode {
+            LinkMode::Default => link.click(&active),
+            LinkMode::System => link.system_click(),
+        };
         let mut target = None;
         use vt::LinkScan;
         let hit = g.vt.link_at(col, row, |text, at, scan| {
-            if scan == LinkScan::Unresolved && active.is_empty() {
+            if scan == LinkScan::Unresolved && (mode == LinkMode::System || active.is_empty()) {
                 return None;
             }
             if let Some(range) = links::find(text, at)
@@ -1568,11 +1608,11 @@ impl TerminalView {
                     LinkScan::Unresolved => link.native.is_none(),
                 };
                 if eligible {
-                    target = Some(LinkTarget::External(link.click(&active)?));
+                    target = Some(LinkTarget::External(click(link)?));
                     return Some(range);
                 }
             }
-            if scan != LinkScan::Plain {
+            if scan != LinkScan::Plain || mode == LinkMode::System {
                 return None;
             }
             let range = links::word(text, at)?;
@@ -1581,7 +1621,7 @@ impl TerminalView {
             Some(range)
         })?;
         // OSC 8 bypasses text detection. The URI is already the full destination.
-        let target = target.or_else(|| resolve(&hit.target)?.click(&active).map(LinkTarget::External))?;
+        let target = target.or_else(|| click(resolve(&hit.target)?).map(LinkTarget::External))?;
         Some((target, hit.spans))
     }
 
@@ -1928,9 +1968,24 @@ fn mouse_mods(m: Modifiers) -> GhosttyMods {
     mods
 }
 
-fn link_mods(m: &Modifiers) -> bool {
-    let key = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
-    key && !m.alt && !m.shift
+fn link_mode_for(m: &Modifiers, macos: bool) -> Option<LinkMode> {
+    let key = if macos {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
+    };
+    if !key || m.alt {
+        return None;
+    }
+    Some(if m.shift {
+        LinkMode::System
+    } else {
+        LinkMode::Default
+    })
+}
+
+fn link_mode(m: &Modifiers) -> Option<LinkMode> {
+    link_mode_for(m, cfg!(target_os = "macos"))
 }
 
 fn local(g: &Grid, p: Point<Pixels>) -> (f32, f32) {
@@ -3388,10 +3443,14 @@ impl Render for TerminalView {
         let show_fit = self.grid.borrow().show_fit();
         let cell = cell_size(window);
         let hover = self.grid.borrow().hover;
-        let found = match hover.filter(|_| link_mods(&window.modifiers())) {
-            Some(pos) => self.link_at(pos, cx),
-            None => { self.clear_link_query(); None }
-        };
+        let found =
+            match hover.and_then(|pos| link_mode(&window.modifiers()).map(|mode| (pos, mode))) {
+                Some((pos, mode)) => self.link_at(pos, mode, cx),
+                None => {
+                    self.clear_link_query();
+                    None
+                }
+            };
         let (link, spans) = found.unzip();
         self.link = link;
         self.grid.borrow_mut().link_spans = spans.unwrap_or_default();
@@ -3467,7 +3526,11 @@ impl Render for TerminalView {
                 this.focus.focus(window, cx);
                 this.grid.borrow().request_fit();
                 cx.notify();
-                if link_mods(&ev.modifiers) && this.click_link(ev.position, cx) { return; }
+                if let Some(mode) = link_mode(&ev.modifiers)
+                    && this.click_link(ev.position, mode, cx)
+                {
+                    return;
+                }
                 let mut g = this.grid.borrow_mut();
                 if let (Some(track), Some(thumb)) = (g.track, g.thumb)
                     && track.contains(&ev.position)
@@ -3519,7 +3582,7 @@ impl Render for TerminalView {
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.grid.borrow_mut().hover = Some(ev.position);
-                if link_mods(&ev.modifiers) || this.link.is_some() {
+                if link_mode(&ev.modifiers).is_some() || this.link.is_some() {
                     cx.notify();
                 }
                 if !this.selecting && ev.pressed_button.is_none() {
@@ -3818,6 +3881,38 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn link_chord_selects_default_or_system_for_each_platform() {
+        use super::{LinkMode, link_mode_for};
+        use gpui::Modifiers;
+
+        let combinations = [(false, false), (false, true), (true, false), (true, true)];
+        for macos in [true, false] {
+            for (platform, control) in combinations {
+                let primary = (platform, control) == (macos, !macos);
+                for (shift, alt) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let modifiers = Modifiers {
+                        platform,
+                        control,
+                        shift,
+                        alt,
+                        ..Modifiers::default()
+                    };
+                    let expected = match (primary, shift, alt) {
+                        (true, false, false) => Some(LinkMode::Default),
+                        (true, true, false) => Some(LinkMode::System),
+                        _ => None,
+                    };
+                    assert_eq!(
+                        link_mode_for(&modifiers, macos),
+                        expected,
+                        "macos={macos}, {modifiers:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scroll_refreshes_only_when_leaving_or_reaching_end_or_alternate_screen() {
         for (previous, current, changed) in [
             (Some(0), Some(10), true),
@@ -3881,7 +3976,7 @@ mod tests {
 
     #[gpui::test]
     fn terminal_link_scans_keep_peeks_and_verified_joins_ahead_of_missing_paths(cx: &mut gpui::TestAppContext) {
-        use super::{LinkTarget, TerminalView};
+        use super::{LinkMode, LinkTarget, TerminalView};
         use crate::{links, mods};
         use gpui::*;
 
@@ -3894,7 +3989,7 @@ mod tests {
             view.cwd = Some(cwd.clone());
             view.grid.borrow_mut().vt.write(b"./gone.png\r\npeer.test/t7\r\n  see ./abc/de\r\n  fg/x.png ok");
             let hit = |view: &TerminalView, col: f32, row: f32| {
-                view.link_at_with(point(px(9.0 * col + 1.0), px(18.0 * row + 1.0)), |path| Some(links::resolve(path, view.cwd.as_deref(), view.address.contains('/'))))
+                view.link_at_with(point(px(9.0 * col + 1.0), px(18.0 * row + 1.0)), LinkMode::Default, |path| Some(links::resolve(path, view.cwd.as_deref(), view.address.contains('/'))))
                     .map(|(target, _)| target)
             };
             assert!(hit(view, 6.0, 0.0).is_none());
@@ -3902,10 +3997,10 @@ mod tests {
             let rules: Vec<links::Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
             view.link_handlers.borrow_mut().push(("viewer".into(), rules.into()));
             let pos = point(px(9.0 * 6.0 + 1.0), px(1.0));
-            let (pending, query) = view.link_query(pos);
+            let (pending, query) = view.link_query(pos, LinkMode::Default);
             assert!(pending.is_none(), "unverified candidates are not yet actionable");
             let resolved = query.resolve(|| true);
-            let Some((LinkTarget::External(missing), _)) = view.link_at_with(pos, |path| resolved.get(path).cloned()) else {
+            let Some((LinkTarget::External(missing), _)) = view.link_at_with(pos, LinkMode::Default, |path| resolved.get(path).cloned()) else {
                 panic!("missing link handler after resolution");
             };
             assert_eq!(missing.handlers[0].1, json!({"kind":"file", "raw":"./gone.png", "path":null}));
@@ -3919,6 +4014,203 @@ mod tests {
             assert_eq!(file.handlers[0].1["raw"], "./abc/defg/x.png");
             assert_eq!(file.native, Some(links::Target::File(joined)));
         });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    fn link_test_terminal(
+        cx: &mut gpui::TestAppContext,
+        address: &str,
+        size: (u16, u16),
+        cwd: &std::path::Path,
+        text: &str,
+    ) -> gpui::Entity<super::TerminalView> {
+        use gpui::AppContext;
+
+        let view = cx
+            .new(|cx| super::TerminalView::attach(crate::hc::offline(), address.into(), size, cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.into());
+            view.grid.borrow_mut().vt.write(text.as_bytes());
+            for (name, kind, pattern) in [("viewer", "file", "."), ("browser", "url", "^https:")] {
+                let rules: Vec<crate::links::Rule> =
+                    serde_json::from_value(json!([{"kind": kind, "pattern": pattern}])).unwrap();
+                view.link_handlers
+                    .borrow_mut()
+                    .push((name.into(), rules.into()));
+            }
+        });
+        view
+    }
+
+    fn link_test_position(col: u16, row: u16) -> gpui::Point<gpui::Pixels> {
+        gpui::point(
+            gpui::px(9.0 * f32::from(col) + 1.0),
+            gpui::px(18.0 * f32::from(row) + 1.0),
+        )
+    }
+
+    #[gpui::test]
+    fn system_terminal_links_bypass_handlers_and_require_native_targets(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{LinkMode, LinkTarget};
+        use crate::{links, mods};
+
+        let cwd =
+            std::env::temp_dir().join(format!("herdr-system-link-scan-{}", std::process::id()));
+        std::fs::create_dir_all(cwd.join("abc/defg")).unwrap();
+        for path in ["page.html", "notes.md", "abc/defg/x.png"] {
+            std::fs::write(cwd.join(path), "").unwrap();
+        }
+        let file_uri = url::Url::from_file_path(cwd.join("notes.md")).unwrap();
+        let url = "https://host.test";
+        let osc_file = format!("\x1b]8;;{file_uri}\x1b\\notes\x1b]8;;\x1b\\");
+        let osc_url = format!("\x1b]8;;{url}\x1b\\website\x1b]8;;\x1b\\");
+        let text = format!(
+            "./page.html:8:2\r\n./notes.md\r\n  see ./abc/de\r\n  fg/x.png ok\r\n\
+             {osc_file}\r\n{url}\r\n{osc_url}\r\n./gone.png\r\npeer.test/t7\r\n{file_uri}"
+        );
+        let local = link_test_terminal(cx, "t1", (18, 18), &cwd, &text);
+        let remote = link_test_terminal(
+            cx,
+            "remote/t1",
+            (18, 5),
+            &cwd,
+            &format!("./page.html\r\n{url}\r\n{osc_file}\r\nfile:./page.html"),
+        );
+        let hit = |view: &gpui::Entity<super::TerminalView>, mode, col, row| {
+            view.read_with(cx, |view, _| {
+                let remote = view.address.contains('/');
+                view.link_at_with(link_test_position(col, row), mode, |path| {
+                    Some(links::resolve(path, view.cwd.as_deref(), remote))
+                })
+            })
+        };
+
+        let file = |name| Some(links::Target::File(cwd.join(name)));
+        let web = || Some(links::Target::Url(url.into()));
+        for (view, col, row, handler, native) in [
+            (&local, 5, 0, "viewer", file("page.html")),
+            (&local, 5, 1, "viewer", file("notes.md")),
+            (&local, 5, 3, "viewer", file("abc/defg/x.png")),
+            (&local, 2, 4, "viewer", file("notes.md")),
+            (&local, 5, 5, "browser", web()),
+            (&local, 2, 6, "browser", web()),
+            (&local, 5, 7, "viewer", None),
+            (&local, 5, 9, "viewer", file("notes.md")),
+            (&remote, 5, 0, "viewer", None),
+            (&remote, 5, 1, "browser", web()),
+            (&remote, 2, 2, "viewer", None),
+            (&remote, 5, 3, "viewer", None),
+        ] {
+            let Some((LinkTarget::External(default), _)) = hit(view, LinkMode::Default, col, row)
+            else {
+                panic!("default click missed {handler} at row {row}");
+            };
+            assert_eq!(default.handlers[0].0, handler, "row {row}");
+            assert_eq!(
+                hit(view, LinkMode::System, col, row).map(|(target, _)| target),
+                native.map(|target| LinkTarget::External(links::Click {
+                    handlers: Vec::new(),
+                    native: Some(target),
+                })),
+                "system click at row {row}"
+            );
+        }
+        let (_, spans) = hit(&local, LinkMode::System, 5, 3).unwrap();
+        assert_eq!(spans.len(), 2, "the joined path spans both rows");
+
+        mods::publish_terminals(json!([{"address": "peer.test/t7"}]));
+        assert!(matches!(
+            hit(&local, LinkMode::Default, 5, 8),
+            Some((LinkTarget::Terminal(address), _)) if address == "peer.test/t7"
+        ));
+        assert!(hit(&local, LinkMode::System, 5, 8).is_none());
+        mods::publish_terminals(json!([]));
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn terminal_link_clicks_dispatch_to_mods_or_the_system(cx: &mut gpui::TestAppContext) {
+        use super::{LinkMode, LinkTarget, TerminalEvent, TerminalView};
+        use crate::{links, mods};
+        use gpui::AppContext;
+
+        let cwd =
+            std::env::temp_dir().join(format!("herdr-system-link-open-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("page.html");
+        std::fs::write(&file, "").unwrap();
+        let url = "https://host.test";
+        let view = link_test_terminal(
+            cx,
+            "t1",
+            (30, 5),
+            &cwd,
+            &format!("./page.html\r\n{url}\r\npeer.test/t7"),
+        );
+        let events = cx.new(|cx| {
+            cx.subscribe(
+                &view,
+                |events: &mut Vec<LinkTarget>, _, event, _| match event {
+                    TerminalEvent::Link(click) => events.push(LinkTarget::External(click.clone())),
+                    TerminalEvent::Peek(address) => {
+                        events.push(LinkTarget::Terminal(address.clone()))
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+            Vec::new()
+        });
+
+        for (row, handler, expected) in [
+            (0, "viewer", links::Target::File(file)),
+            (1, "browser", links::Target::Url(url.into())),
+        ] {
+            for mode in [LinkMode::Default, LinkMode::System] {
+                let mut opened = None;
+                view.update(cx, |view, cx| {
+                    let (target, _) = view.link_at(link_test_position(5, row), mode, cx).unwrap();
+                    TerminalView::open_link_with(target, cx, |target| {
+                        opened = Some(target.clone())
+                    });
+                });
+                let emitted = events.update(cx, |events, _| std::mem::take(events));
+                match mode {
+                    LinkMode::Default => {
+                        assert_eq!(opened, None);
+                        assert!(
+                            matches!(
+                                emitted.as_slice(), [LinkTarget::External(click)]
+                                if click.handlers.len() == 1 && click.handlers[0].0 == handler
+                            ),
+                            "{emitted:?}"
+                        );
+                    }
+                    LinkMode::System => {
+                        assert_eq!(
+                            opened.as_ref(),
+                            Some(&expected),
+                            "row {row}, emitted {emitted:?}"
+                        );
+                        assert!(emitted.is_empty(), "{emitted:?}");
+                    }
+                }
+            }
+        }
+
+        mods::publish_terminals(json!([{"address": "peer.test/t7"}]));
+        view.update(cx, |view, cx| {
+            let position = link_test_position(5, 2);
+            assert!(!view.click_link(position, LinkMode::System, cx));
+            assert!(view.click_link(position, LinkMode::Default, cx));
+        });
+        assert_eq!(
+            events.read_with(cx, |events, _| events.clone()),
+            [LinkTarget::Terminal("peer.test/t7".into())]
+        );
+        mods::publish_terminals(json!([]));
         std::fs::remove_dir_all(cwd).unwrap();
     }
 
