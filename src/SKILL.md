@@ -20,6 +20,10 @@ prints the built-in command list even without an open window. Do not launch bare
 signal or restart the person's app or core. A window closing does not kill
 its terminals.
 
+`tab.close {id?, confirmed?}` and `pane.close {pane?, confirmed?}` end
+the affected terminals. Keys and clicks ask for confirmation when closing
+would end a live coding agent. Calls through `herdr-app do` close immediately.
+
 Browser views use the transient `browser.*` commands listed by `herdr-app commands`.
 Their host-owned snapshots are available to mods through `shared("browser.capabilities")`
 and `shared("browser.state.<id>")`; check mode may return `null` for capabilities.

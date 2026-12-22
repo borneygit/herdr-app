@@ -203,6 +203,187 @@ pub fn of(app: Option<&str>, argv: &[String]) -> Value {
     TABLE.with(|t| resolve(&t.borrow(), app, argv))
 }
 
+/// The agent a close would interrupt, from a live terminal's core record.
+pub(crate) fn live_agent(record: &Value) -> Option<String> {
+    if record["state"] == "finished" {
+        return None;
+    }
+    let reported = record
+        .pointer("/report/app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|app| !app.is_empty());
+    let foreground = &record["foreground"];
+    if foreground.is_null()
+        && let Some(app) = reported
+    {
+        return Some(name(app));
+    }
+    let program = TABLE.with(|t| {
+        let table = t.borrow();
+        if foreground.is_null() {
+            command_kind(&table, &terminal_argv(&record["argv"]))
+        } else {
+            foreground_kind(&table, foreground)
+        }
+    });
+    match program {
+        CommandKind::Agent(name) => Some(name),
+        CommandKind::Unknown => reported.map(name),
+        CommandKind::Shell | CommandKind::Tool => None,
+    }
+}
+
+enum CommandKind {
+    Agent(String),
+    Shell,
+    Tool,
+    Unknown,
+}
+
+fn terminal_argv(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn foreground_kind(t: &Table, foreground: &Value) -> CommandKind {
+    let mut argv = terminal_argv(&foreground["argv"]);
+    let name = foreground["name"].as_str().filter(|name| !name.is_empty());
+    // An interactive foreground shell supersedes both a stale report and the
+    // original agent launch. Core may only have the shell's process name.
+    let shell = name.filter(|name| shell_name(t, name));
+    if let Some(shell) = shell {
+        match argv.first_mut() {
+            Some(first) if !shell_name(t, first) => *first = shell.to_owned(),
+            None => argv.push(shell.to_owned()),
+            _ => {}
+        }
+    }
+    match command_kind(t, &argv) {
+        CommandKind::Unknown if shell.is_none() => name
+            .map(|name| command_kind(t, &[name.to_owned()]))
+            .unwrap_or(CommandKind::Unknown),
+        kind => kind,
+    }
+}
+
+fn shell_name(t: &Table, name: &str) -> bool {
+    let bin = base(name);
+    t.shells.iter().any(|shell| shell.eq_ignore_ascii_case(bin)) || matches!(bin, "ash" | "mksh")
+}
+
+fn command_kind(t: &Table, argv: &[String]) -> CommandKind {
+    let Some(first) = argv.first().map(|word| base(word)) else {
+        return CommandKind::Unknown;
+    };
+    if shell_name(t, first) {
+        return shell_program(t, first, argv);
+    }
+    let interpreted = interpreted_program(t, first, &argv[1..]);
+    let entry = interpreted.or_else(|| find(t, first));
+    match entry {
+        Some((key, entry))
+            if !entry.run.is_empty()
+                || matches!(
+                    key,
+                    "agent" | "command-code" | "prime-agent" | "ollama" | "freehands"
+                ) =>
+        {
+            CommandKind::Agent(entry.name.clone().unwrap_or_else(|| key.to_owned()))
+        }
+        Some(("shell", _)) => CommandKind::Shell,
+        Some(("program", _)) => CommandKind::Unknown,
+        Some(_) if interpreted.is_none() && t.interpreters.iter().any(|i| i == first) => {
+            CommandKind::Unknown
+        }
+        Some(_) => CommandKind::Tool,
+        None if first.eq_ignore_ascii_case("freehands") => CommandKind::Agent("freehands".into()),
+        None => CommandKind::Unknown,
+    }
+}
+
+fn shell_program(t: &Table, shell: &str, argv: &[String]) -> CommandKind {
+    if let Some(command) = herdr_shell_command(t, argv) {
+        return command_kind(t, command);
+    }
+    let shell = shell.to_ascii_lowercase();
+    let powershell = matches!(shell.as_str(), "pwsh" | "powershell");
+    let mut args = argv[1..].iter().enumerate();
+    while let Some((i, arg)) = args.next() {
+        let flag = arg.to_ascii_lowercase();
+        let command_flag = match shell.as_str() {
+            "cmd" => matches!(flag.as_str(), "/c" | "/k"),
+            "pwsh" | "powershell" => {
+                matches!(flag.as_str(), "-c" | "-command" | "-commandwithargs")
+            }
+            _ => {
+                matches!(flag.as_str(), "--command" | "--commands")
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c'))
+            }
+        };
+        if command_flag {
+            let Some((_, line)) = args.next() else {
+                return CommandKind::Shell;
+            };
+            return command_kind(t, &command_words(line));
+        }
+        if (powershell
+            && matches!(
+                flag.as_str(),
+                "-executionpolicy"
+                    | "-inputformat"
+                    | "-outputformat"
+                    | "-workingdirectory"
+                    | "-configurationname"
+            ))
+            || matches!(
+                arg.as_str(),
+                "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file" | "--init-command" | "-C"
+            )
+        {
+            args.next();
+        } else if !arg.starts_with(['-', '+']) && (shell != "cmd" || !arg.starts_with('/')) {
+            return command_kind(t, &argv[i + 1..]);
+        }
+    }
+    CommandKind::Shell
+}
+
+fn command_words(line: &str) -> Vec<String> {
+    if let Some(words) = powershell_words(line) {
+        return words;
+    }
+    // Read the first simple command only. Shell operators or expansions may
+    // change what runs, so we use the foreground/report in that case.
+    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^[ \t]*(?:"([^"$]+)"|'([^']+)'|([^\s;&|<>"'$\x60]+))"#)
+            .expect("simple shell word")
+    });
+    let mut rest = line.trim_start();
+    let mut words = Vec::new();
+    while let Some(word) = WORD.captures(rest) {
+        rest = &rest[word.get_match().end()..];
+        if !rest.is_empty() && !rest.starts_with([' ', '\t', '\n', ';', '&', '|', '<', '>']) {
+            break;
+        }
+        if let Some(value) = word.get(1).or_else(|| word.get(2)).or_else(|| word.get(3)) {
+            words.push(value.as_str().to_owned());
+        }
+        if !rest.starts_with([' ', '\t']) {
+            break;
+        }
+    }
+    if words.first().is_some_and(|word| word == "exec") {
+        words.remove(0);
+    }
+    words
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct ProgramIconSpec {
@@ -409,6 +590,41 @@ fn find<'a>(t: &'a Table, name: &str) -> Option<(&'a str, &'a Entry)> {
     }
 }
 
+fn herdr_shell_command<'a>(t: &Table, argv: &'a [String]) -> Option<&'a [String]> {
+    // The app starts commands in the person's shell: `zsh -ic '"$@"; exec "$0" -i' zsh <cmd>...`,
+    // or fish's `command $argv[2..]; exec $argv[1] -i`; on macOS both as login shells (`-lic`, `-li`).
+    (argv.len() > 4
+        && t.shells.iter().any(|s| s == base(&argv[0]))
+        && argv[1].starts_with('-')
+        && argv[1].ends_with('c')
+        && (argv[2].contains("\"$@\"")
+            || matches!(
+                argv[2].as_str(),
+                "command $argv[2..]; exec $argv[1] -i" | "command $argv[2..]; exec $argv[1] -li"
+            )))
+    .then(|| &argv[4..])
+}
+
+fn interpreted_program<'a>(
+    t: &'a Table,
+    first: &str,
+    args: &[String],
+) -> Option<(&'a str, &'a Entry)> {
+    // `node .../vite.js dev`, `npx vite`, `uv run pytest`: the program they run, when it's known.
+    if !t.interpreters.iter().any(|i| i == first) {
+        return None;
+    }
+    args.iter().filter(|a| !a.starts_with('-')).find_map(|arg| {
+        // A script's name without its extension (`vite.js`), never a module path (`http.server`).
+        let name = base(arg);
+        let stem = [".js", ".mjs", ".cjs", ".ts", ".py", ".rb"]
+            .iter()
+            .find_map(|x| name.strip_suffix(x))
+            .unwrap_or(name);
+        find(t, stem).filter(|(k, _)| !t.interpreters.iter().any(|i| i == k))
+    })
+}
+
 fn resolve(t: &Table, app: Option<&str>, argv: &[String]) -> Value {
     if let Some(app) = app.filter(|a| !a.is_empty()) {
         return match find(t, app) {
@@ -416,15 +632,8 @@ fn resolve(t: &Table, app: Option<&str>, argv: &[String]) -> Value {
             None => shown("agent", t.programs.get("agent").unwrap_or(&Entry::default()), Some(app), false, true),
         };
     }
-    // The app starts commands in the person's shell: `zsh -ic '"$@"; exec "$0" -i' zsh <cmd>...`,
-    // or fish's `command $argv[2..]; exec $argv[1] -i`; on macOS both as login shells (`-lic`, `-li`).
-    if argv.len() > 4
-        && t.shells.iter().any(|s| s == base(&argv[0]))
-        && argv[1].starts_with('-')
-        && argv[1].ends_with('c')
-        && (argv[2].contains("\"$@\"") || matches!(argv[2].as_str(), "command $argv[2..]; exec $argv[1] -i" | "command $argv[2..]; exec $argv[1] -li"))
-    {
-        return resolve(t, None, &argv[4..]);
+    if let Some(command) = herdr_shell_command(t, argv) {
+        return resolve(t, None, command);
     }
     // On Windows: `pwsh -NoExit -Command "& 'codex' ..."`.
     if argv.len() == 4
@@ -438,16 +647,8 @@ fn resolve(t: &Table, app: Option<&str>, argv: &[String]) -> Value {
     let Some(first) = argv.first().map(|a| base(a)) else {
         return shown("shell", t.programs.get("shell").unwrap_or(&Entry::default()), None, true, false);
     };
-    // `node .../vite.js dev`, `npx vite`, `uv run pytest`: the program they run, when it's known.
-    if t.interpreters.iter().any(|i| i == first) {
-        for arg in argv[1..].iter().filter(|a| !a.starts_with('-')) {
-            // A script's name without its extension (`vite.js`), never a module path (`http.server`).
-            let name = base(arg);
-            let stem = [".js", ".mjs", ".cjs", ".ts", ".py", ".rb"].iter().find_map(|x| name.strip_suffix(x)).unwrap_or(name);
-            if let Some((key, e)) = find(t, stem).filter(|(k, _)| !t.interpreters.iter().any(|i| i == k)) {
-                return shown(key, e, None, false, false);
-            }
-        }
+    if let Some((key, e)) = interpreted_program(t, first, &argv[1..]) {
+        return shown(key, e, None, false, false);
     }
     if let Some((key, e)) = find(t, first) {
         return shown(key, e, None, false, false);
@@ -491,6 +692,116 @@ mod tests {
     fn key(app: Option<&str>, argv: &[&str]) -> String {
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         resolve(&t(), app, &argv)["key"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn live_agent_uses_current_program_or_a_report_for_opaque_foreground() {
+        for (record, expected) in [
+            (
+                json!({"foreground": {"argv": ["/bin/claude"]}}),
+                "Claude Code",
+            ),
+            (json!({"foreground": {"name": "agent"}}), "Cursor"),
+            (
+                json!({"foreground": {"name": "command-code"}}),
+                "Command Code",
+            ),
+            (json!({"foreground": {"name": "prime-agent"}}), "Prime"),
+            (json!({"foreground": {"name": "ollama"}}), "Ollama"),
+            (json!({"foreground": {"name": "freehands"}}), "freehands"),
+            (
+                json!({"foreground": {"argv": ["zsh", "-lic", "\"$@\"; exec \"$0\" -li", "zsh", "codex"]}}),
+                "Codex",
+            ),
+            (
+                json!({"foreground": {"argv": ["bash", "-c", "exec node '/with spaces/claude.js'"]}}),
+                "Claude Code",
+            ),
+            (
+                json!({"foreground": {"argv": ["pwsh.exe", "-NoLogo", "-NoExit", "-Command", "& 'pi'"]}}),
+                "Pi",
+            ),
+            (
+                json!({"foreground": {"argv": ["cmd.exe", "/d", "/c", "codex"]}}),
+                "Codex",
+            ),
+            (
+                json!({"foreground": {"argv": ["node", "/tools/codex.js"]}}),
+                "Codex",
+            ),
+            (
+                json!({"foreground": {"argv": ["node", "custom.js"]}, "report": {"app": "claude-code"}}),
+                "Claude Code",
+            ),
+            (
+                json!({"foreground": {"argv": ["npx", "unlisted"]}, "report": {"app": "claude-code"}}),
+                "Claude Code",
+            ),
+            (
+                json!({"foreground": {"name": "internal-tool"}, "report": {"app": "Team Agent"}}),
+                "Team Agent",
+            ),
+            (json!({"report": {"app": "freehands"}}), "freehands"),
+            (json!({"foreground": null, "argv": ["pi"]}), "Pi"),
+            (
+                json!({"argv": ["zsh", "-lic", "\"$@\"; exec \"$0\" -li", "zsh", "codex"]}),
+                "Codex",
+            ),
+        ] {
+            assert_eq!(live_agent(&record).as_deref(), Some(expected), "{record}");
+        }
+    }
+
+    #[test]
+    fn live_agent_uses_the_configured_program_display_name() {
+        let mut table = t();
+        table.programs.insert(
+            "work-agent".into(),
+            Entry {
+                name: Some("Work Agent".into()),
+                run: vec!["work-agent".into()],
+                ..Entry::default()
+            },
+        );
+        let old = TABLE.with(|t| t.replace(table));
+        let agent = live_agent(&json!({"foreground": {"argv": ["work-agent"]}}));
+        TABLE.with(|t| t.replace(old));
+        assert_eq!(agent.as_deref(), Some("Work Agent"));
+    }
+
+    #[test]
+    fn live_agent_ignores_stale_reports_after_exit_or_when_a_known_tool_takes_over() {
+        for foreground in [
+            json!({"argv": ["-zsh", "-li"]}),
+            json!({"name": "/bin/bash", "argv": []}),
+            json!({"name": "zsh", "argv": ["unknown"]}),
+            json!({"argv": ["fish", "-l"]}),
+            json!({"argv": ["bash", "--rcfile", "/tmp/my-bashrc", "-i"]}),
+            json!({"name": "dash"}),
+            json!({"name": "nu"}),
+            json!({"argv": ["C:\\Windows\\pwsh.exe", "-ExecutionPolicy", "Bypass", "-NoLogo"]}),
+            json!({"name": "powershell.exe"}),
+            json!({"argv": ["cmd.exe", "/q"]}),
+            json!({"argv": ["vim", "file.txt"]}),
+            json!({"name": "htop"}),
+            json!({"argv": ["bash", "-c", "vim file.txt"]}),
+            json!({"argv": ["node", "/tools/vite.js"]}),
+        ] {
+            let record = json!({
+                "foreground": foreground,
+                "argv": ["zsh", "-ic", "\"$@\"; exec \"$0\" -i", "zsh", "codex"],
+                "report": {"app": "codex"},
+            });
+            assert_eq!(live_agent(&record), None, "{record}");
+        }
+        for record in [
+            json!({"argv": ["/bin/zsh"]}),
+            json!({"foreground": {"argv": ["vim"]}}),
+            json!({"foreground": {"argv": ["unlisted-tool"]}, "report": {"app": " "}}),
+            json!({"state": "finished", "foreground": {"argv": ["claude"]}, "report": {"app": "claude"}}),
+        ] {
+            assert_eq!(live_agent(&record), None, "{record}");
+        }
     }
 
     #[test]

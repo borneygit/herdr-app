@@ -3848,9 +3848,37 @@ impl AppWindow {
     }
 
     fn close_terminals(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
-        let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
-        let doomed = kill_targets(addresses, &self.model, &self.live, legacy);
+        let doomed = self.close_targets(addresses);
         self.kill(doomed, cx);
+    }
+
+    fn close_targets(&self, addresses: Vec<String>) -> Vec<String> {
+        let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
+        kill_targets(addresses, &self.model, &self.live, legacy)
+    }
+
+    fn live_agent_close_detail(&self, addresses: Vec<String>, label: &str) -> Option<String> {
+        let mut agents: Vec<_> = self
+            .close_targets(addresses)
+            .iter()
+            .filter_map(|address| self.live.get(address).and_then(crate::programs::live_agent))
+            .collect();
+        let detail = match agents.as_slice() {
+            [] => return None,
+            [agent] => format!("{agent} is still running"),
+            _ => {
+                let count = agents.len();
+                agents.sort_unstable();
+                agents.dedup();
+                format!("{count} running agents ({})", agents.join(", "))
+            }
+        };
+        let label = label.trim();
+        if label.is_empty() || agents.iter().any(|agent| agent.eq_ignore_ascii_case(label)) {
+            Some(detail)
+        } else {
+            Some(format!("{label} — {detail}"))
+        }
     }
 
     fn kill(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
@@ -4224,8 +4252,23 @@ impl AppWindow {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else {
                     return self.fail("no tab to close");
                 };
-                if self.model.tab(&id).is_none() {
+                let Some(tab) = self.model.tab(&id) else {
                     return self.fail(format!("no tab {id:?}"));
+                };
+                if person
+                    && a.get("confirmed").and_then(Value::as_bool) != Some(true)
+                    && let Some(detail) =
+                        self.live_agent_close_detail(model::addresses(&tab.root), &tab.name)
+                {
+                    self.confirm(
+                        "Close tab?",
+                        &detail,
+                        "tab.close",
+                        json!({"id": id, "confirmed": true}),
+                        window,
+                        cx,
+                    );
+                    return;
                 }
                 self.note_pane_folders();
                 let (addrs, _) = self.model.remove_tab(&id);
@@ -4297,7 +4340,27 @@ impl AppWindow {
             "pane.close" => {
                 let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) else { return self.fail("no pane to close") };
                 let Some(c) = self.model.tab_of(&pane) else { return self.fail(format!("no pane {pane:?}")) };
-                if c.root.find(&pane).is_some_and(|n| !n.closable()) {
+                let Some(node) = c.root.find(&pane).filter(|node| node.is_pane()) else {
+                    return self.fail(format!("no pane {pane:?}"));
+                };
+                if !node.closable() {
+                    return;
+                }
+                if person
+                    && a.get("confirmed").and_then(Value::as_bool) != Some(true)
+                    && let Some(detail) = self.live_agent_close_detail(
+                        model::addresses(node),
+                        node.title.as_deref().unwrap_or_default(),
+                    )
+                {
+                    self.confirm(
+                        "Close pane?",
+                        &detail,
+                        "pane.close",
+                        json!({"pane": pane, "confirmed": true}),
+                        window,
+                        cx,
+                    );
                     return;
                 }
                 let only_tab_id = (c.root.panes().len() == 1).then(|| c.id.clone());
@@ -10661,41 +10724,395 @@ export default class extends View {
         if !running_alone("close_keys_dismiss_dialog") {
             return;
         }
-        let (view, cx) = open_window(cx, "unused", "", json!({
-            "id": "root", "type": "block", "content": { "tab": "active" }
-        }));
-        cx.update(|window, cx| view.update(cx, |this, cx| {
-            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
-            this.sync(window, cx);
-            this.open_overlay("bottom".into(), json!({"kind": "dialog"}), window, cx);
-            for kind in ["dialog", "popup"] {
-                for name in ["tab.close", "pane.close"] {
-                    let mut bindings = vec![None, Some(json!({}))];
-                    if name == "tab.close" {
-                        bindings.extend([Some(json!({"confirmed": true})), Some(json!({"id": null})), Some(json!({"id": null, "confirmed": true}))]);
-                    } else {
-                        bindings.push(Some(json!({"pane": null})));
-                    }
-                    for args in bindings {
-                        this.open_overlay("top".into(), json!({"kind": kind}), window, cx);
-                        if let Some(args) = args {
-                            this.run_key(name, args, window, cx);
-                        } else {
-                            this.run_action(name, window, cx);
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({
+                "id": "root", "type": "block", "content": { "tab": "active" }
+            }),
+        );
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.model.add_space(
+                    "sp1",
+                    "",
+                    "/tmp",
+                    crate::model::Tab::new("tb1", "", "p1", "t1"),
+                );
+                this.sync(window, cx);
+                this.open_overlay("bottom".into(), json!({"kind": "dialog"}), window, cx);
+                for kind in ["dialog", "popup"] {
+                    for name in ["tab.close", "pane.close"] {
+                        let target = if name == "tab.close" { "id" } else { "pane" };
+                        let bindings = [
+                            None,
+                            Some(json!({})),
+                            Some(json!({"confirmed": true})),
+                            Some(json!({target: null})),
+                            Some(json!({target: null, "confirmed": true})),
+                        ];
+                        for args in bindings {
+                            this.open_overlay("top".into(), json!({"kind": kind}), window, cx);
+                            if let Some(args) = args {
+                                this.run_key(name, args, window, cx);
+                            } else {
+                                this.run_action(name, window, cx);
+                            }
+                            assert!(!this.overlays.iter().any(|o| o.id == "top"));
+                            assert!(this.overlays.iter().any(|o| o.id == "bottom"));
+                            assert_eq!(this.model.focused_pane().as_deref(), Some("p1"));
+                            assert!(this.model.tab("tb1").is_some());
                         }
-                        assert!(!this.overlays.iter().any(|o| o.id == "top"));
-                        assert!(this.overlays.iter().any(|o| o.id == "bottom"));
-                        assert_eq!(this.model.focused_pane().as_deref(), Some("p1"));
-                        assert!(this.model.tab("tb1").is_some());
                     }
                 }
-            }
-        }));
+            });
+        });
     }
 
     #[test]
     fn last_tab_and_pane_close_leave_an_open_space_for_a_new_tab() {
         in_own_process("close_last_tab_or_pane");
+    }
+
+    #[test]
+    fn closing_a_live_agent_tab_as_a_person_requires_confirmation() {
+        in_own_process("close_live_agent_tab");
+    }
+
+    fn record_terminal_kills() -> (
+        std::sync::Arc<crate::hc::Core>,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        let (sent, kills) = std::sync::mpsc::channel();
+        let core = crate::hc::with_test_rpc(move |request| {
+            if request["method"] == "terminal.kill" {
+                sent.send(request["params"]["terminal"].clone()).unwrap();
+            }
+            Some(Ok(serde_json::json!({})))
+        });
+        (core, kills)
+    }
+
+    #[gpui::test]
+    fn close_live_agent_tab(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("close_live_agent_tab") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id": "root", "type": "block", "content": {"tab": "active"}}),
+        );
+        let (core, kills) = record_terminal_kills();
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.add_space(
+                "s",
+                "",
+                "/tmp",
+                crate::model::Tab::new("t", "Work", "p", "agent"),
+            );
+            this.live
+                .insert("agent".into(), json!({"foreground": {"argv": ["claude"]}}));
+            this.sync(window, cx);
+        });
+        let close = |cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |this, window, cx| {
+                this.run_key("tab.close", json!({}), window, cx);
+            });
+            cx.run_until_parked();
+        };
+        close(cx);
+        view.update_in(cx, |this, _, _| {
+            let [dialog] = this.overlays.as_slice() else {
+                panic!("closing the live agent tab must open one dialog");
+            };
+            assert!(dialog.kind == super::OverlayKind::Dialog);
+            let props = &this.copies[&dialog.slot].inst.props;
+            assert_eq!(props["title"], "Close tab?");
+            assert_eq!(props["detail"], "Work — Claude Code is still running");
+            assert_eq!(
+                props["command"],
+                json!({"name": "tab.close", "args": {"id": "t", "confirmed": true}})
+            );
+        });
+        assert!(kills.try_recv().is_err());
+        for cancel in ["key", "escape"] {
+            if cancel == "key" {
+                close(cx);
+            } else {
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+            }
+            view.update_in(cx, |this, _, _| {
+                assert!(this.overlays.is_empty());
+                assert!(this.model.tab("t").is_some());
+                assert!(this.live.contains_key("agent"));
+            });
+            assert!(kills.try_recv().is_err());
+            close(cx);
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |this, _, _| {
+            assert!(this.overlays.is_empty());
+            assert!(this.model.tab("t").is_none());
+        });
+        assert_eq!(kills.try_recv().unwrap(), "agent");
+    }
+
+    #[test]
+    fn closing_a_live_agent_pane_as_a_person_requires_confirmation() {
+        in_own_process("close_live_agent_pane");
+    }
+
+    #[gpui::test]
+    fn close_live_agent_pane(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("close_live_agent_pane") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id": "root", "type": "block", "content": {"tab": "active"}}),
+        );
+        let (core, kills) = record_terminal_kills();
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.add_space(
+                "s",
+                "",
+                "/tmp",
+                crate::model::Tab::new("t", "", "p", "agent"),
+            );
+            this.model
+                .split("p", crate::layout::Axis::Row, "shell-pane", "shell");
+            this.live
+                .insert("agent".into(), json!({"foreground": {"argv": ["codex"]}}));
+            this.live
+                .insert("shell".into(), json!({"foreground": {"name": "zsh"}}));
+            this.sync(window, cx);
+            let result = this.run_as(
+                "pane.close",
+                json!({"pane": "shell-pane"}),
+                true,
+                window,
+                cx,
+            );
+            assert_eq!(result, json!({"ok": true}));
+            assert!(
+                this.overlays.is_empty(),
+                "a sibling's agent must not protect the shell pane"
+            );
+            assert!(this.model.address_of("shell-pane").is_none());
+            assert!(this.model.tab("t").is_some());
+        });
+        cx.run_until_parked();
+        assert_eq!(kills.try_recv().unwrap(), "shell");
+        view.update_in(cx, |this, window, cx| {
+            this.model
+                .split("p", crate::layout::Axis::Row, "other-pane", "other");
+            this.sync(window, cx);
+            this.run_key("tab.close", json!({}), window, cx);
+            let [dialog] = this.overlays.as_slice() else {
+                panic!("closing the tab must protect the agent in a sibling pane");
+            };
+            assert_eq!(this.copies[&dialog.slot].inst.props["title"], "Close tab?");
+            this.run_key("tab.close", json!({}), window, cx);
+            assert!(this.overlays.is_empty());
+            let result = this.run_as("pane.close", json!({"pane": "p"}), true, window, cx);
+            assert_eq!(result, json!({"ok": true}));
+            let [dialog] = this.overlays.as_slice() else {
+                panic!("closing the agent pane must open one dialog");
+            };
+            assert!(dialog.kind == super::OverlayKind::Dialog);
+            let props = &this.copies[&dialog.slot].inst.props;
+            assert_eq!(props["title"], "Close pane?");
+            assert_eq!(props["detail"], "Codex is still running");
+            assert_eq!(
+                props["command"],
+                json!({"name": "pane.close", "args": {"pane": "p", "confirmed": true}})
+            );
+        });
+        cx.run_until_parked();
+        assert!(kills.try_recv().is_err());
+        view.update_in(cx, |this, window, cx| {
+            this.run_key("pane.close", json!({"confirmed": true}), window, cx);
+            assert!(this.overlays.is_empty());
+            assert_eq!(this.model.address_of("p").as_deref(), Some("agent"));
+            this.run_key("pane.close", json!({"pane": "p"}), window, cx);
+            assert_eq!(this.overlays.len(), 1);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |this, _, _| {
+            assert!(this.overlays.is_empty());
+            assert!(this.model.address_of("p").is_none());
+            assert_eq!(
+                this.model.address_of("other-pane").as_deref(),
+                Some("other")
+            );
+        });
+        assert_eq!(kills.try_recv().unwrap(), "agent");
+        assert!(kills.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_person_closing_a_live_agent_gets_a_close_dialog() {
+        in_own_process("close_without_live_agent_prompt");
+    }
+
+    #[gpui::test]
+    fn close_without_live_agent_prompt(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("close_without_live_agent_prompt") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id": "root", "type": "block", "content": {"tab": "active"}}),
+        );
+        let (core, kills) = record_terminal_kills();
+        view.update_in(cx, |this, _, _| {
+            this.core = core;
+            this.documents.entry(String::new()).or_default().available = true;
+        });
+        for command in ["tab.close", "pane.close"] {
+            let cases = [
+                ("shell", json!({"foreground": {"argv": ["zsh"]}}), true),
+                (
+                    "vim",
+                    json!({"foreground": {"name": "vim"}, "report": {"app": "claude"}}),
+                    true,
+                ),
+                (
+                    "finished",
+                    json!({"state": "finished", "argv": ["claude"]}),
+                    true,
+                ),
+                (
+                    "exited",
+                    json!({
+                        "argv": ["zsh", "-lic", "\"$@\"; exec \"$0\" -li", "zsh", "claude"],
+                        "foreground": {"name": "zsh"},
+                        "report": {"app": "claude-code"},
+                    }),
+                    true,
+                ),
+                ("unlisted", serde_json::Value::Null, true),
+                ("script", json!({"foreground": {"argv": ["codex"]}}), false),
+            ];
+            for (case, record, person) in cases {
+                let address = format!("{command}-{case}");
+                view.update_in(cx, |this, window, cx| {
+                    this.model.add_space(
+                        &address,
+                        "",
+                        "/tmp",
+                        crate::model::Tab::new("t", "", "p", &address),
+                    );
+                    if !record.is_null() {
+                        this.live.insert(address.clone(), record);
+                    }
+                    this.sync(window, cx);
+                    let result = this.run_as(command, json!({}), person, window, cx);
+                    assert_eq!(result, json!({"ok": true}), "{address}");
+                    assert!(
+                        this.overlays.is_empty(),
+                        "{address} unexpectedly opened a dialog"
+                    );
+                    assert!(this.model.tab("t").is_none(), "{address} did not close");
+                });
+                cx.run_until_parked();
+                assert_eq!(kills.try_recv().unwrap(), address);
+            }
+            view.update_in(cx, |this, window, cx| {
+                let node = crate::layout::Node::block(
+                    "p",
+                    crate::layout::Content::Mod {
+                        name: "unused".into(),
+                        props: serde_json::Value::Null,
+                    },
+                );
+                this.model.add_space(
+                    command,
+                    "",
+                    "/tmp",
+                    crate::model::Tab::with_pane("t", "", node),
+                );
+                this.sync(window, cx);
+                assert_eq!(
+                    this.run_as(command, json!({}), true, window, cx),
+                    json!({"ok": true})
+                );
+                assert!(this.overlays.is_empty());
+                assert!(this.model.tab("t").is_none());
+            });
+            cx.run_until_parked();
+            assert!(kills.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn close_confirmation_includes_legacy_child_agents() {
+        in_own_process("close_live_agent_legacy_children");
+    }
+
+    #[gpui::test]
+    fn close_live_agent_legacy_children(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("close_live_agent_legacy_children") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id": "root", "type": "block", "content": {"tab": "active"}}),
+        );
+        let (mut core, kills) = record_terminal_kills();
+        std::sync::Arc::get_mut(&mut core).unwrap().hello = json!({"version": "0.1.12"});
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.add_space("s", "", "/tmp", crate::model::Tab::new("t", "", "p", "shell"));
+            this.live.insert("shell".into(), json!({"foreground": {"name": "zsh"}}));
+            this.live.insert("c1".into(), json!({"foreground": {"name": "codex"}, "parent": "shell"}));
+            this.live.insert("c2".into(), json!({"foreground": {"name": "claude"}, "parent": "c1"}));
+            this.live.insert("kept".into(), json!({"foreground": {"name": "pi"}, "parent": "shell", "labels": {"herdr.space": "elsewhere"}}));
+            this.sync(window, cx);
+            for (command, title) in [("tab.close", "Close tab?"), ("pane.close", "Close pane?")] {
+                this.run_key(command, json!({}), window, cx);
+                let [dialog] = this.overlays.as_slice() else {
+                    panic!("{command} must protect the legacy child agents");
+                };
+                let props = &this.copies[&dialog.slot].inst.props;
+                assert_eq!(props["title"], title);
+                assert_eq!(props["detail"], "2 running agents (Claude Code, Codex)");
+                if command == "tab.close" {
+                    this.run_key(command, json!({}), window, cx);
+                }
+            }
+        });
+        cx.run_until_parked();
+        assert!(kills.try_recv().is_err());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(kills.try_iter().collect::<Vec<_>>(), ["shell", "c1", "c2"]);
+        view.update_in(cx, |this, _, _| {
+            assert!(this.overlays.is_empty());
+            assert!(this.model.tab("t").is_none());
+        });
     }
 
     #[gpui::test]
