@@ -28,6 +28,21 @@ fn split_snap_respects_alt_and_both_limits() {
 }
 
 #[test]
+fn v4_snap_px_collapse_damping_and_ease_out() {
+    use super::{col_anim_ease_out, collapse_drag_width, snap_px_detent};
+    assert_eq!(snap_px_detent(228., &[224., 280., 480.], 160., 420., false), (224., true));
+    assert_eq!(snap_px_detent(228., &[224., 280., 480.], 160., 420., true), (228., false));
+    assert_eq!(snap_px_detent(240., &[224., 280., 480.], 160., 420., false), (240., false));
+    assert_eq!(snap_px_detent(224., &[224.], 240., 420., false), (224., false));
+    assert_eq!(collapse_drag_width(110.), 110.);
+    assert_eq!(collapse_drag_width(40.), 40.);
+    assert_eq!(collapse_drag_width(-200.), 0.);
+    assert!((col_anim_ease_out(0., 200., 0.) - 0.).abs() < 1e-4);
+    assert!((col_anim_ease_out(0., 200., 1.) - 200.).abs() < 1e-4);
+    assert!(col_anim_ease_out(0., 200., 0.5) > 150., "cubic ease-out moves quickly early");
+}
+
+#[test]
 fn bsp_split_hud_tracks_pointer_drags_until_release() {
     in_own_process("split_hud_drag");
 }
@@ -68,7 +83,7 @@ fn split_hud_drag(cx: &mut gpui::TestAppContext) {
     cx.simulate_resize(size(px(900.), px(400.)));
     let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
     let hud = |cx: &VisualTestContext| {
-        view.read_with(cx, |this, _| this.drag.as_ref().and_then(|drag| drag.hud))
+        view.read_with(cx, |this, _| this.drag.as_ref().and_then(|drag| drag.hud.clone()))
     };
     draw(cx);
 
@@ -266,6 +281,8 @@ fn squeezed_layout_drag(cx: &mut gpui::TestAppContext) {
                             axis: super::Axis::Column,
                             is_split_hud: false,
                             hud: None,
+                            collapsing: None,
+                            pre_drag: Vec::new(),
                         });
                         this.drag_to(point(px(100.0), px(y)), false);
                         let after = this.chrome.find(container).unwrap();
@@ -424,10 +441,36 @@ fn workbench_right_divider(cx: &mut gpui::TestAppContext) {
             (-45.0, 455.0, 345.0),
             (35.0, 535.0, 265.0),
             (100.0, 560.0, 240.0),
-            (-250.0, 320.0, 480.0),
+            (-180.0, 320.0, 480.0),
             (0.0, 500.0, 300.0),
         ],
     );
+
+    // Dragging past col-detail min (320px) cascades spare width from col-main into col-right.
+    {
+        let (edge, main_w) = view.read_with(cx, |this, _| {
+            let bounds = this.bounds.borrow();
+            (bounds["col-detail"].right(), bounds["col-main"].size.width)
+        });
+        let start = point(edge, px(90.0));
+        let end = point(edge - px(250.0), px(90.0));
+        let modifiers = Modifiers::default();
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.read_with(cx, |this, _| {
+            let children = this.chrome.children();
+            assert_eq!(children[2].size, Some(super::Span::Px { px: 320.0 }));
+            assert_eq!(children[3].size, Some(super::Span::Px { px: 550.0 }));
+            assert_eq!(this.bounds.borrow()["col-main"].size.width, main_w - px(70.0));
+        });
+        cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+        view.update_in(cx, |this, window, cx| {
+            this.run("layout.resize", json!({ "id": "col-detail", "px": 500 }), window, cx);
+            this.run("layout.resize", json!({ "id": "col-right", "px": 300 }), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
 
     cx.simulate_resize(size(px(1600.0), px(400.0)));
     view.update_in(cx, |this, window, cx| {
@@ -549,4 +592,299 @@ fn workbench_bound_detail(cx: &mut gpui::TestAppContext) {
         assert_eq!(bounds["col-right"].size.width, px(300.0));
     });
     assert!(super::read_state("test").nodes.is_empty());
+}
+
+#[test]
+fn workbench_animated_column_commands_do_not_panic_outside_render() {
+    in_own_process("workbench_animated_column_commands");
+}
+
+#[gpui::test]
+fn workbench_animated_column_commands(cx: &mut gpui::TestAppContext) {
+    if !running_alone("workbench_animated_column_commands") {
+        return;
+    }
+    let (view, cx) = open_workbench(cx, None);
+
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.hide", json!({ "id": "col-left", "animate": true }), window, cx);
+        assert!(this.col_anims.get("col-left").is_some_and(|a| a.hide_on_finish));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Reversing a hide right away cancels it (or animates back open if it already moved).
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.show", json!({ "id": "col-left", "animate": true }), window, cx);
+        assert!(this.chrome.find("col-left").is_some_and(|n| !n.hidden));
+        assert!(this.col_anims.get("col-left").is_none_or(|a| !a.hide_on_finish));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Showing a fully hidden column starts an expand animation without panicking.
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.hide", json!({ "id": "col-left" }), window, cx);
+        assert!(this.chrome.find("col-left").is_some_and(|n| n.hidden));
+        this.run("layout.show", json!({ "id": "col-left", "animate": true }), window, cx);
+        assert!(this.col_anims.get("col-left").is_some_and(|a| !a.hide_on_finish));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.toggle", json!({ "id": "col-right", "animate": true }), window, cx);
+        assert!(this.col_anims.get("col-right").is_some_and(|a| a.hide_on_finish));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.resize", json!({ "id": "col-detail", "px": 420, "animate": true }), window, cx);
+        assert_eq!(this.col_anims.get("col-detail").map(|a| a.target_px), Some(420.0));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    view.update_in(cx, |this, _, _| {
+        this.col_anims.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.show", json!({ "id": "col-detail", "animate": true }), window, cx);
+        assert!(!this.col_anims.contains_key("col-detail"));
+    });
+}
+
+#[test]
+fn workbench_sidebars_drag_past_min_and_auto_collapse_on_release() {
+    in_own_process("workbench_collapse_drag");
+}
+
+#[gpui::test]
+fn workbench_collapse_drag(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton, VisualTestContext};
+    if !running_alone("workbench_collapse_drag") {
+        return;
+    }
+    let layout = json!({
+        "id": "workbench", "type": "row", "titlebar": "none", "gap": 3,
+        "divider": { "width": 0, "handle_width": 13, "grip": true, "snap_px": [224, 280, 480], "hud": true },
+        "children": [
+            { "id": "col-left", "type": "block", "size": { "px": 224 }, "min": 160, "max": 420,
+              "collapse_below": 140, "content": { "mod": "divider-probe" } },
+            { "id": "col-main", "type": "block", "min": 440, "content": { "mod": "divider-probe" } },
+            { "id": "col-detail", "type": "block", "hidden": true, "size": { "px": 480 }, "min": 280, "max": 900,
+              "content": { "mod": "divider-probe" } },
+            { "id": "col-right", "type": "block", "size": { "px": 280 }, "min": 200, "max": 640,
+              "collapse_below": 180, "content": { "mod": "divider-probe" } }
+        ]
+    });
+    let (view, cx) = open_window(cx, "divider-probe", "export default () => null;", layout);
+    cx.simulate_resize(size(px(1400.0), px(400.0)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let modifiers = Modifiers::default();
+
+    let drag_left = |cx: &mut VisualTestContext, target_x: f32, release: bool| {
+        let (start_x, left_x) = view.read_with(cx, |this, _| {
+            let b = this.bounds.borrow()["col-left"];
+            (b.right(), b.left())
+        });
+        let start = point(start_x, px(90.0));
+        let end = point(left_x + px(target_x), px(90.0));
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let live_w = view.read_with(cx, |this, _| this.bounds.borrow()["col-left"].size.width);
+        if release {
+            cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        (live_w, end)
+    };
+
+    // 1. Left column drags continuously below min (160) to 80px and 20px.
+    let (w80, _) = drag_left(cx, 80.0, false);
+    assert_eq!(w80, px(80.0), "col-left must shrink continuously past min");
+    let end_recover = view.read_with(cx, |this, _| {
+        assert_eq!(this.drag.as_ref().and_then(|d| d.collapsing.as_deref()), Some("col-left"));
+        point(this.bounds.borrow()["col-left"].left() + px(210.0), px(90.0))
+    });
+    // Dragging back above min cancels collapse.
+    cx.simulate_mouse_move(end_recover, MouseButton::Left, modifiers);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.drag.as_ref().and_then(|d| d.collapsing.as_deref()), None);
+    });
+    cx.simulate_mouse_up(end_recover, MouseButton::Left, modifiers);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(cx, |this, _| {
+        assert!(!this.chrome.find("col-left").unwrap().hidden);
+    });
+
+    // Releasing inside [collapse_below, min) snaps back to min (160) without hiding.
+    let (w150, _) = drag_left(cx, 150.0, true);
+    assert_eq!(w150, px(150.0));
+    view.read_with(cx, |this, _| {
+        let left = this.chrome.find("col-left").unwrap();
+        assert!(!left.hidden);
+        assert_eq!(left.size, Some(super::Span::Px { px: 160.0 }));
+    });
+
+    // Dragging left to 224 then below collapse_below (40px) hides col-left and restores pre-drag size.
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.resize", json!({ "id": "col-left", "px": 224 }), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (w40, _) = drag_left(cx, 40.0, true);
+    assert_eq!(w40, px(40.0));
+    view.read_with(cx, |this, _| {
+        let left = this.chrome.find("col-left").unwrap();
+        assert!(left.hidden, "col-left must hide when released below collapse_below");
+        assert_eq!(left.size, Some(super::Span::Px { px: 224.0 }));
+    });
+
+    // 2. Right column with col-detail hidden (After mode): shrinks to 90px, snaps in [180, 200), collapses at 40px.
+    let drag_right = |cx: &mut VisualTestContext, prev_id: &str, target_w: f32, release: bool| {
+        let (start_x, total) = view.read_with(cx, |this, _| {
+            let bounds = this.bounds.borrow();
+            let prev = bounds[prev_id];
+            let right = bounds["col-right"];
+            (prev.right(), prev.size.width + right.size.width)
+        });
+        let start = point(start_x, px(90.0));
+        let end = point(start_x + (total - px(target_w)) - view.read_with(cx, |this, _| this.bounds.borrow()[prev_id].size.width), px(90.0));
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let live_w = view.read_with(cx, |this, _| this.bounds.borrow()["col-right"].size.width);
+        if release {
+            cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        live_w
+    };
+    let rw190 = drag_right(cx, "col-main", 190.0, true);
+    assert_eq!(rw190, px(190.0), "col-right (After) must shrink continuously into buffer");
+    view.read_with(cx, |this, _| {
+        let right = this.chrome.find("col-right").unwrap();
+        assert!(!right.hidden);
+        assert_eq!(right.size, Some(super::Span::Px { px: 200.0 }));
+    });
+
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.resize", json!({ "id": "col-right", "px": 280 }), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let rw40 = drag_right(cx, "col-main", 40.0, true);
+    assert_eq!(rw40, px(40.0), "col-right (After) must shrink continuously below collapse_below");
+    view.read_with(cx, |this, _| {
+        let right = this.chrome.find("col-right").unwrap();
+        assert!(right.hidden, "col-right (After) must hide when released below collapse_below");
+        assert_eq!(right.size, Some(super::Span::Px { px: 280.0 }));
+    });
+
+    // 3. Right column with col-detail visible (BothPx / has_left_flex mode).
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.show", json!({ "id": "col-detail" }), window, cx);
+        this.run("layout.show", json!({ "id": "col-right" }), window, cx);
+        this.run("layout.resize", json!({ "id": "col-detail", "px": 480 }), window, cx);
+        this.run("layout.resize", json!({ "id": "col-right", "px": 280 }), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let rw190_both = drag_right(cx, "col-detail", 190.0, true);
+    assert_eq!(rw190_both, px(190.0), "col-right (BothPx) must shrink continuously into buffer");
+    view.read_with(cx, |this, _| {
+        let right = this.chrome.find("col-right").unwrap();
+        let detail = this.chrome.find("col-detail").unwrap();
+        assert!(!right.hidden);
+        assert_eq!(right.size, Some(super::Span::Px { px: 200.0 }));
+        assert_eq!(detail.size, Some(super::Span::Px { px: 560.0 }));
+    });
+
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.resize", json!({ "id": "col-detail", "px": 480 }), window, cx);
+        this.run("layout.resize", json!({ "id": "col-right", "px": 280 }), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let rw40_both = drag_right(cx, "col-detail", 40.0, true);
+    assert_eq!(rw40_both, px(40.0), "col-right (BothPx) must shrink continuously below collapse_below");
+    view.read_with(cx, |this, _| {
+        let right = this.chrome.find("col-right").unwrap();
+        let detail = this.chrome.find("col-detail").unwrap();
+        assert!(right.hidden, "col-right (BothPx) must hide when released below collapse_below");
+        assert_eq!(right.size, Some(super::Span::Px { px: 280.0 }));
+        assert_eq!(detail.size, Some(super::Span::Px { px: 480.0 }));
+    });
+}
+
+#[test]
+fn workbench_drag_ignores_mid_drag_layout_resize() {
+    in_own_process("workbench_mid_drag_resize_guard");
+}
+
+#[gpui::test]
+fn workbench_mid_drag_resize_guard(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    if !running_alone("workbench_mid_drag_resize_guard") {
+        return;
+    }
+    let layout = json!({
+        "id": "workbench", "type": "row", "titlebar": "none", "gap": 3,
+        "divider": { "width": 0, "handle_width": 13, "grip": true, "snap_px": [224, 280, 480], "hud": true },
+        "children": [
+            { "id": "col-left", "type": "block", "size": { "px": 224 }, "min": 160, "max": 420,
+              "collapse_below": 140, "content": { "mod": "divider-probe" } },
+            { "id": "col-main", "type": "block", "min": 440, "content": { "mod": "divider-probe" } },
+            { "id": "col-right", "type": "block", "size": { "px": 280 }, "min": 200, "max": 640,
+              "collapse_below": 180, "content": { "mod": "divider-probe" } }
+        ]
+    });
+    let (view, cx) = open_window(cx, "divider-probe", "export default () => null;", layout);
+    cx.simulate_resize(size(px(1400.0), px(400.0)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let modifiers = Modifiers::default();
+
+    let (start_x, left_x) = view.read_with(cx, |this, _| {
+        let b = this.bounds.borrow()["col-left"];
+        (b.right(), b.left())
+    });
+    let start = point(start_x, px(90.0));
+    let dragged = point(left_x + px(300.0), px(90.0));
+    cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    cx.simulate_mouse_move(dragged, MouseButton::Left, modifiers);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    view.update_in(cx, |this, window, cx| {
+        assert_eq!(this.window_json(window)["dragging"], json!(true));
+        this.run("layout.resize", json!({ "id": "col-left", "px": 224 }), window, cx);
+        this.run("layout.hide", json!({ "id": "col-left" }), window, cx);
+        let left = this.chrome.find("col-left").unwrap();
+        assert_eq!(left.size, Some(super::Span::Px { px: 300.0 }), "mid-drag layout.resize must be ignored");
+        assert!(!left.hidden, "mid-drag layout.hide must be ignored");
+    });
+
+    // Also guard below-min continuous collapse drag against mid-drag commands.
+    let collapsed = point(left_x + px(120.0), px(90.0));
+    cx.simulate_mouse_move(collapsed, MouseButton::Left, modifiers);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        assert_eq!(this.window_json(window)["dragging"], json!(true));
+        this.run("layout.resize", json!({ "id": "col-left", "px": 224 }), window, cx);
+        this.run("layout.hide", json!({ "id": "col-left" }), window, cx);
+        let left = this.chrome.find("col-left").unwrap();
+        assert_eq!(left.size, Some(super::Span::Px { px: 120.0 }));
+        assert!(!left.hidden);
+    });
+
+    // Release back at 300px so drag ends without auto-collapsing.
+    cx.simulate_mouse_move(dragged, MouseButton::Left, modifiers);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_mouse_up(dragged, MouseButton::Left, modifiers);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    view.update_in(cx, |this, window, cx| {
+        assert_eq!(this.window_json(window)["dragging"], json!(false));
+        assert_eq!(this.chrome.find("col-left").unwrap().size, Some(super::Span::Px { px: 300.0 }));
+        this.run("layout.resize", json!({ "id": "col-left", "px": 224 }), window, cx);
+        assert_eq!(this.chrome.find("col-left").unwrap().size, Some(super::Span::Px { px: 224.0 }));
+        this.run("layout.hide", json!({ "id": "col-left" }), window, cx);
+        assert!(this.chrome.find("col-left").unwrap().hidden);
+    });
 }

@@ -568,16 +568,68 @@ struct Drag {
     axis: Axis,
     is_split_hud: bool,
     hud: Option<SplitHud>,
+    collapsing: Option<String>,
+    pre_drag: Vec<(String, Option<Span>)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SplitHud {
+    label: String,
     ratio: f32,
     snapped: bool,
+    danger: bool,
     position: Point<Pixels>,
 }
 
 const SPLIT_SNAP_THRESHOLD: f32 = 0.015;
+const PX_SNAP_THRESHOLD: f32 = 8.0;
+const COL_ANIM_MS: f32 = 200.0;
+const EDGE_REVEAL_DRAG_PX: f32 = 12.0;
+
+struct ColAnim {
+    from: f32,
+    to: f32,
+    target_px: f32,
+    start: Instant,
+    duration_ms: f32,
+    hide_on_finish: bool,
+}
+
+impl ColAnim {
+    fn current(&self) -> f32 {
+        let t = self.start.elapsed().as_secs_f32() * 1000.0 / self.duration_ms.max(1.0);
+        col_anim_ease_out(self.from, self.to, t)
+    }
+
+    fn finished(&self) -> bool {
+        self.start.elapsed().as_secs_f32() * 1000.0 >= self.duration_ms
+    }
+}
+
+fn col_anim_ease_out(from: f32, to: f32, t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - clamped).powi(3);
+    from + (to - from) * eased
+}
+
+fn snap_px_detent(val: f32, detents: &[f32], lo: f32, hi: f32, alt_held: bool) -> (f32, bool) {
+    if alt_held || detents.is_empty() {
+        return (val, false);
+    }
+    let best = detents
+        .iter()
+        .copied()
+        .filter(|&d| d >= lo && d <= hi && (val - d).abs() <= PX_SNAP_THRESHOLD)
+        .min_by(|a, b| (val - *a).abs().total_cmp(&(val - *b).abs()));
+    match best {
+        Some(d) => (d, true),
+        None => (val, false),
+    }
+}
+
+fn collapse_drag_width(raw: f32) -> f32 {
+    raw.max(0.0)
+}
 
 fn snap_split_ratio(
     new_a: f32,
@@ -604,6 +656,9 @@ fn format_split_hud_ratio(ratio: f32) -> String {
 
 fn render_split_hud(hud: SplitHud) -> Div {
     let accent = c("accent");
+    let danger = c("blocked");
+    let tone = if hud.danger { danger } else if hud.snapped { accent } else { c("border") };
+    let text_tone = if hud.danger { danger } else if hud.snapped { accent } else { c("foreground") };
     // The zero-size flex parent centers the pill on the divider without capturing input.
     div()
         .absolute()
@@ -622,11 +677,11 @@ fn render_split_hud(hud: SplitHud) -> Div {
                 .py(px(4.))
                 .bg(c("popover").opacity(0.94))
                 .border_1()
-                .border_color(if hud.snapped { accent } else { c("border") })
-                .text_color(if hud.snapped { accent } else { c("foreground") })
+                .border_color(tone)
+                .text_color(text_tone)
                 .text_xs()
                 .shadow_md()
-                .child(format_split_hud_ratio(hud.ratio)),
+                .child(hud.label),
         )
 }
 
@@ -730,6 +785,9 @@ pub struct AppWindow {
     divider_hover: HashSet<(String, usize)>,
     divider_hover_epoch: u64,
     divider_window_hovered: bool,
+    col_anims: HashMap<String, ColAnim>,
+    edge_hover: HashSet<String>,
+    edge_drag: Option<(String, crate::layout::Edge, Pixels, String)>,
     model: Model,
     /// Terminal views by block id (panes and chrome terminal blocks).
     terms: HashMap<String, Term>,
@@ -889,6 +947,9 @@ impl AppWindow {
             divider_hover: HashSet::new(),
             divider_hover_epoch: 0,
             divider_window_hovered: true,
+            col_anims: HashMap::new(),
+            edge_hover: HashSet::new(),
+            edge_drag: None,
             model: Model::default(),
             terms: HashMap::new(),
             copies: HashMap::new(),
@@ -1616,6 +1677,9 @@ impl AppWindow {
         self.float_anims.clear();
         self.float_reveal.clear();
         self.float_hover.clear();
+        self.col_anims.clear();
+        self.edge_hover.clear();
+        self.edge_drag = None;
         let other = next != self.layout_name;
         if other {
             self.close_windows(window, cx);
@@ -4096,6 +4160,12 @@ impl AppWindow {
         self.open_overlay("rename".into(), spec, window, cx);
     }
 
+    fn is_drag_sibling(&self, id: &str) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|d| d.pre_drag.iter().any(|(child_id, _)| child_id == id))
+    }
+
     fn dispatch(&mut self, name: &str, a: &Value, person: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active_ctx = self.model.active_tab().map(|c| c.id.clone());
         match name {
@@ -4622,30 +4692,125 @@ impl AppWindow {
                 Err(e) => return self.fail(format!("layout: {e}")),
             },
             "layout.toggle" | "layout.show" | "layout.hide" => {
-                let id = Self::arg(a, "id").unwrap_or_default();
-                if let Some(mod_name) = self.option_projection.as_ref().and_then(|p| p.missing_mod(id)) {
+                let id = Self::arg(a, "id").unwrap_or_default().to_owned();
+                if self.is_drag_sibling(&id) {
+                    return;
+                }
+                let animate = a.get("animate").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(mod_name) = self.option_projection.as_ref().and_then(|p| p.missing_mod(&id)) {
                     return self.fail(format!("{id:?} needs the mod {mod_name}"));
                 }
-                if self.option_binds(id, "hidden") {
+                if self.option_binds(&id, "hidden") {
                     return self.fail(format!("{id:?} visibility is set by a layout option in Settings → Look"));
                 }
-                let Some(n) = self.chrome_mut().find_mut(id) else { return self.fail(format!("no node {id:?} in the shown layout")) };
-                n.hidden = match name {
-                    "layout.toggle" => !n.hidden,
+                let Some(existing) = self.chrome.find(&id) else {
+                    return self.fail(format!("no node {id:?} in the shown layout"));
+                };
+                let was_hidden = existing.hidden;
+                let target_px = match existing.size {
+                    Some(Span::Px { px }) => px,
+                    _ => existing.default_size.unwrap_or(240.0),
+                };
+                let will_hide = match name {
+                    "layout.toggle" => {
+                        if let Some(anim) = self.col_anims.get(&id) {
+                            !anim.hide_on_finish
+                        } else {
+                            !was_hidden
+                        }
+                    }
                     "layout.show" => false,
                     _ => true,
                 };
+                if animate && matches!(existing.size, Some(Span::Px { .. })) {
+                    let zoom = settings::zoom();
+                    let measured = self.bounds.borrow().get(&id).map(|b| f32::from(b.size.width) / zoom);
+                    let in_flight = self.col_anims.get(&id).map(ColAnim::current);
+                    if !will_hide {
+                        let from = in_flight.unwrap_or(if was_hidden { 0.0 } else { measured.unwrap_or(target_px) });
+                        if let Some(n) = self.chrome_mut().find_mut(&id) {
+                            n.hidden = false;
+                        }
+                        if was_hidden || (from - target_px).abs() > 0.5 {
+                            self.col_anims.insert(id, ColAnim {
+                                from,
+                                to: target_px,
+                                target_px,
+                                start: Instant::now(),
+                                duration_ms: COL_ANIM_MS,
+                                hide_on_finish: false,
+                            });
+                        } else {
+                            self.col_anims.remove(&id);
+                        }
+                    } else if !was_hidden || in_flight.is_some() {
+                        let from = in_flight.unwrap_or_else(|| measured.unwrap_or(target_px));
+                        if let Some(n) = self.chrome_mut().find_mut(&id) {
+                            n.hidden = false;
+                        }
+                        self.col_anims.insert(id, ColAnim {
+                            from,
+                            to: 0.0,
+                            target_px,
+                            start: Instant::now(),
+                            duration_ms: COL_ANIM_MS,
+                            hide_on_finish: true,
+                        });
+                    }
+                    // Do not call window.request_animation_frame() here: dispatch runs
+                    // outside GPUI's draw phase (where it panics). self.sync() notifies
+                    // the view so tick_col_anims schedules frames inside render().
+                } else {
+                    self.col_anims.remove(&id);
+                    if let Some(n) = self.chrome_mut().find_mut(&id) {
+                        n.hidden = will_hide;
+                    }
+                }
             }
             "layout.resize" => {
-                let id = Self::arg(a, "id").unwrap_or_default();
-                if self.option_binds(id, "size") {
+                let id = Self::arg(a, "id").unwrap_or_default().to_owned();
+                if self.is_drag_sibling(&id) {
+                    return;
+                }
+                let animate = a.get("animate").and_then(Value::as_bool).unwrap_or(false);
+                if self.option_binds(&id, "size") {
                     return self.fail(format!("{id:?} size is set by a layout option in Settings → Look"));
                 }
-                let Some(n) = self.find_node_mut(id) else { return self.fail(format!("no node {id:?}")) };
-                if let Some(px) = a.get("px").and_then(Value::as_f64) {
-                    n.size = Some(Span::Px { px: px as f32 });
+                let in_chrome = self.chrome.find(&id).is_some();
+                let old_px = self.shown_chrome().find(&id).and_then(|n| match n.size {
+                    Some(Span::Px { px }) => Some(px),
+                    _ => None,
+                });
+                let Some(n) = self.find_node_mut(&id) else { return self.fail(format!("no node {id:?}")) };
+                if let Some(px_val) = a.get("px").and_then(Value::as_f64) {
+                    let target_px = px_val as f32;
+                    n.size = Some(Span::Px { px: target_px });
+                    if in_chrome && animate {
+                        let zoom = settings::zoom();
+                        let from = self.col_anims.get(&id).map(ColAnim::current)
+                            .or_else(|| self.bounds.borrow().get(&id).map(|b| f32::from(b.size.width) / zoom))
+                            .or(old_px)
+                            .unwrap_or(target_px);
+                        if (from - target_px).abs() > 0.5 {
+                            self.col_anims.insert(id, ColAnim {
+                                from,
+                                to: target_px,
+                                target_px,
+                                start: Instant::now(),
+                                duration_ms: COL_ANIM_MS,
+                                hide_on_finish: false,
+                            });
+                        } else {
+                            self.col_anims.remove(&id);
+                        }
+                    } else if in_chrome {
+                        self.col_anims.remove(&id);
+                    }
                 } else if let Some(w) = a.get("weight").and_then(Value::as_f64) {
                     n.size = Some(Span::Weight { weight: w as f32 });
+                    if in_chrome {
+                        self.col_anims.remove(&id);
+                    }
                 }
             }
             "layout.reset" => {
@@ -4980,6 +5145,8 @@ impl AppWindow {
             axis,
             is_split_hud: false,
             hud: None,
+            collapsing: None,
+            pre_drag: Vec::new(),
         });
         self.drag_to(pos, false);
         self.drag = None;
@@ -6012,7 +6179,7 @@ impl AppWindow {
 
     /// `frame`: how panes are wrapped here (inside a framed tab), else None.
     fn render_node(&self, n: &Node, focused: &HashSet<String>, frame: Option<pane_size::TabFrame<'_>>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
-        let own_cover = corners::Cover::new(n, scope);
+        let own_cover = corners::Cover::new_with_focus(n, scope, focused.contains(&n.id));
         let scope = own_cover.as_ref().map_or_else(|| scope.below(n), corners::Scope::Active);
         let mut el = div().relative().overflow_hidden().size_full().flex();
         let bounds_map = self.bounds.clone();
@@ -6061,7 +6228,10 @@ impl AppWindow {
                     }
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
-                    slot = sized(slot, child, axis, total);
+                    let anim_size = self.col_anims.get(&child.id).map(ColAnim::current);
+                    let allow_below_min = self.drag.as_ref().is_some_and(|d| d.container == n.id)
+                        && child.collapse_below.is_some();
+                    slot = sized_with_anim(slot, child, axis, total, anim_size, allow_below_min);
                     // Append the resize handle after the child so it stays above right/bottom native views.
                     el = el.child(
                         slot.child(self.render_node(child, focused, frame, scope, rendered_dividers, cx))
@@ -6096,7 +6266,9 @@ impl AppWindow {
             .and_then(|f| f.style.header.as_ref())
             .filter(|h| !h.bottom() && !h.overlay())
             .map(pane_size::header_height);
-        let el = el.children(self.render_floats(n, cx)).children(self.pane_grip(&n.id, row, cx));
+        let el = el
+            .children(self.render_floats(n, cx))
+            .children(self.pane_grip(&n.id, row, cx));
         match own_cover {
             Some(cover) => cover.wrap(el),
             None => el.into_any_element(),
@@ -6359,6 +6531,134 @@ impl AppWindow {
         row.into_any_element()
     }
 
+    fn tick_col_anims(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.col_anims.is_empty() {
+            return;
+        }
+        let finished: Vec<(String, f32, bool)> = self
+            .col_anims
+            .iter()
+            .filter(|(_, a)| a.finished())
+            .map(|(id, a)| (id.clone(), a.target_px, a.hide_on_finish))
+            .collect();
+        if !finished.is_empty() {
+            for (id, target_px, hide_on_finish) in finished {
+                self.col_anims.remove(&id);
+                if let Some(n) = self.chrome.find_mut(&id) {
+                    n.size = Some(Span::Px { px: target_px });
+                    if hide_on_finish {
+                        n.hidden = true;
+                    }
+                }
+                if let Some(n) = self.option_projection.as_mut().and_then(|p| p.tree.find_mut(&id)) {
+                    n.size = Some(Span::Px { px: target_px });
+                    if hide_on_finish {
+                        n.hidden = true;
+                    }
+                }
+            }
+            self.save();
+            self.publish(cx);
+        }
+        if !self.col_anims.is_empty() {
+            window.request_animation_frame();
+        }
+    }
+
+    fn render_edge_reveals(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        for child in self.shown_chrome().children() {
+            if !child.hidden {
+                continue;
+            }
+            let Some(reveal) = &child.edge_reveal else {
+                continue;
+            };
+            let is_left = reveal.edge == crate::layout::Edge::Left;
+            let is_right = reveal.edge == crate::layout::Edge::Right;
+            if !is_left && !is_right {
+                continue;
+            }
+            let id = child.id.clone();
+            let edge = reveal.edge;
+            let command = reveal.command.clone();
+            let command_move = command.clone();
+            let command_up = command.clone();
+            let strip_w = settings::z(reveal.width.unwrap_or(6.0));
+            let hovered = self.edge_hover.contains(&id);
+            let hover_id = id.clone();
+            let drag_id = id.clone();
+            let move_id = id.clone();
+            let up_id = id.clone();
+            let el = div()
+                .id(SharedString::from(format!("edge-reveal-{}", child.id)))
+                .absolute()
+                .top(settings::z(46.0))
+                .bottom(settings::z(8.0))
+                .when(is_left, |d| d.left_0())
+                .when(is_right, |d| d.right_0())
+                .w(strip_w)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(if is_left { CursorStyle::ResizeRight } else { CursorStyle::ResizeLeft })
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let changed = if *over {
+                        this.edge_hover.insert(hover_id.clone())
+                    } else {
+                        this.edge_hover.remove(&hover_id)
+                    };
+                    if changed {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.edge_drag = Some((drag_id.clone(), edge, ev.position.x, command.clone()));
+                    cx.stop_propagation();
+                }))
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                    let Some((active_id, active_edge, start_x, cmd)) = this.edge_drag.clone() else {
+                        return;
+                    };
+                    if active_id != move_id || ev.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    let delta = f32::from(ev.position.x - start_x) / settings::zoom();
+                    let triggered = match active_edge {
+                        crate::layout::Edge::Left => delta >= EDGE_REVEAL_DRAG_PX,
+                        crate::layout::Edge::Right => -delta >= EDGE_REVEAL_DRAG_PX,
+                        _ => false,
+                    };
+                    if triggered {
+                        this.edge_drag = None;
+                        let _ = command_move;
+                        this.run(&cmd, json!({}), window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    if let Some((active_id, _, _, cmd)) = this.edge_drag.clone() && active_id == up_id {
+                        this.edge_drag = None;
+                        let _ = command_up;
+                        this.run(&cmd, json!({}), window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .when(hovered, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w(settings::z(4.0))
+                            .h(settings::z(44.0))
+                            .rounded_full()
+                            .bg(c("accent").opacity(0.85)),
+                    )
+                });
+            out.push(el.into_any_element());
+        }
+        out
+    }
+
     fn separator_visual(&self, n: &Node, axis: Axis, gap: f32, index: usize) -> AnyElement {
         let row = axis == Axis::Row;
         let zoom = settings::zoom();
@@ -6368,7 +6668,9 @@ impl AppWindow {
         let hovered = self.divider_window_hovered && self.drag.is_none()
             && hover_key.as_ref().is_some_and(|key| self.divider_hover.contains(key));
         let dragging = resizable && self.drag.as_ref().is_some_and(|d| d.container == n.id && d.index == index && d.axis == axis);
-        let line = n.divider.as_ref().map(|d| (d.width * zoom, c(d.color_for(hovered, dragging))));
+        let div_spec = n.divider.as_ref();
+        let line = div_spec.map(|d| (d.width * zoom, c(d.color_for(hovered, dragging))));
+        let grip = div_spec.is_some_and(|d| d.grip == Some(true)) && (hovered || dragging);
         let width = pane_size::separator_width(n, gap) * zoom;
         let mut sep = div().flex_none().relative().flex().items_center().justify_center();
         sep = if row { sep.w(px(width)).h_full() } else { sep.h(px(width)).w_full() };
@@ -6380,7 +6682,19 @@ impl AppWindow {
             {
                 sep = sep.bg(c(background));
             }
-            sep = sep.child(separator_line(row, w, color, top, end_inset));
+            if w > 0.0 {
+                sep = sep.child(separator_line(row, w, color, top, end_inset));
+            }
+            if grip {
+                let (gw, gh) = if dragging { (4.0 * zoom, 48.0 * zoom) } else { (3.0 * zoom, 32.0 * zoom) };
+                let pill = div()
+                    .flex_none()
+                    .rounded_full()
+                    .bg(color)
+                    .when(row, |d| d.w(px(gw)).h(px(gh)))
+                    .when(!row, |d| d.w(px(gh)).h(px(gw)));
+                sep = sep.child(pill);
+            }
         }
         sep.into_any_element()
     }
@@ -6390,16 +6704,55 @@ impl AppWindow {
         let row = axis == Axis::Row;
         let zoom = settings::zoom();
         let width = pane_size::separator_width(n, gap) * zoom;
-        let hit = HANDLE.max(width);
+        let hit = n
+            .divider
+            .as_ref()
+            .and_then(|d| d.handle_width)
+            .map(|w| w * zoom)
+            .unwrap_or(HANDLE)
+            .max(width);
         let hover_key = n.divider.as_ref().is_some_and(|d| d.hover.is_some())
             .then(|| (n.id.clone(), index));
         let container = n.id.clone();
-        let on_down = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+        let on_down = cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
             if let Some(space) = this.model.space_of(&container)
                 && this.require_document(space.machine.as_deref()).is_err()
             {
                 return;
             }
+            if ev.click_count == 2 {
+                if ev.modifiers.alt {
+                    if let Some(cmd) = this.shown_chrome().find(&container).and_then(|node| node.reset_command.clone()) {
+                        this.run(&cmd, json!({}), window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                let target_reset = this.shown_chrome().find(&container).and_then(|node| {
+                    let (visible, resize) = this.resizable_divider(node, index)?;
+                    let target = match resize {
+                        DividerResize::Before => visible[index],
+                        DividerResize::After | DividerResize::BothPx => visible[index + 1],
+                        DividerResize::Both => return None,
+                    };
+                    Some((target.id.clone(), target.default_size?))
+                });
+                if let Some((target_id, default_size)) = target_reset {
+                    this.run("layout.resize", json!({ "id": target_id, "px": default_size, "animate": true }), window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            let pre_drag = this.shown_chrome().find(&container)
+                .or_else(|| this.model.tabs().find_map(|tab| tab.root.find(&container)))
+                .map(|node| {
+                    node.children()
+                        .iter()
+                        .filter(|child| !child.hidden)
+                        .map(|child| (child.id.clone(), child.size))
+                        .collect()
+                })
+                .unwrap_or_default();
             this.drag = Some(Drag {
                 container: container.clone(),
                 index,
@@ -6407,6 +6760,8 @@ impl AppWindow {
                 is_split_hud: this.chrome.find(&container).is_none()
                     && this.pane_style().is_some_and(|frame| frame.split_hud),
                 hud: None,
+                collapsing: None,
+                pre_drag,
             });
             cx.stop_propagation();
             cx.notify();
@@ -6455,7 +6810,7 @@ impl AppWindow {
             .children(
                 self.drag
                     .as_ref()
-                    .and_then(|drag| drag.hud)
+                    .and_then(|drag| drag.hud.clone())
                     .map(render_split_hud),
             )
             .child(
@@ -6467,6 +6822,24 @@ impl AppWindow {
                             if phase == DispatchPhase::Capture {
                                 let handled = t
                                     .update(cx, |this, cx| {
+                                        if let Some((_, active_edge, start_x, cmd)) = this.edge_drag.clone() {
+                                            if ev.pressed_button != Some(MouseButton::Left) {
+                                                this.edge_drag = None;
+                                                return true;
+                                            }
+                                            let delta = f32::from(ev.position.x - start_x) / settings::zoom();
+                                            let triggered = match active_edge {
+                                                crate::layout::Edge::Left => delta >= EDGE_REVEAL_DRAG_PX,
+                                                crate::layout::Edge::Right => -delta >= EDGE_REVEAL_DRAG_PX,
+                                                _ => false,
+                                            };
+                                            if triggered {
+                                                this.edge_drag = None;
+                                                this.run(&cmd, json!({}), window, cx);
+                                                cx.notify();
+                                            }
+                                            return true;
+                                        }
                                         if this.drag.is_none() {
                                             return false;
                                         }
@@ -6489,6 +6862,11 @@ impl AppWindow {
                             if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
                                 let handled = t
                                     .update(cx, |this, cx| {
+                                        if let Some((_, _, _, cmd)) = this.edge_drag.take() {
+                                            this.run(&cmd, json!({}), window, cx);
+                                            cx.notify();
+                                            return true;
+                                        }
                                         if this.drag.is_none() {
                                             return false;
                                         }
@@ -6510,13 +6888,76 @@ impl AppWindow {
     }
 
     fn finish_divider_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
-            self.save();
-            // Mods see the new sizes (the sidebar picks its rail by width).
-            self.publish(cx);
-            self.flush_documents(false, window, cx);
-            cx.notify();
+        let Some(drag) = self.drag.take() else { return };
+        if let Some(collapse_id) = drag.collapsing {
+            let collapse_cmd = self
+                .shown_chrome()
+                .find(&collapse_id)
+                .and_then(|n| n.collapse_command.clone());
+            // Restore pre-drag sizes so re-expanding restores the previous width.
+            for (id, size) in drag.pre_drag {
+                if let Some(n) = self.chrome.find_mut(&id) {
+                    n.size = size;
+                }
+                if let Some(n) = self.option_projection.as_mut().and_then(|p| p.tree.find_mut(&id)) {
+                    n.size = size;
+                }
+            }
+            if let Some(n) = self.chrome.find_mut(&collapse_id) {
+                n.hidden = true;
+            }
+            if let Some(n) = self.option_projection.as_mut().and_then(|p| p.tree.find_mut(&collapse_id)) {
+                n.hidden = true;
+            }
+            if let Some(cmd) = collapse_cmd {
+                self.run(&cmd, json!({}), window, cx);
+            }
+        } else if let (Some((a_id, _)), Some((b_id, _))) = (drag.pre_drag.get(drag.index), drag.pre_drag.get(drag.index + 1)) {
+            let adjustments: Vec<(String, f32)> = self
+                .shown_chrome()
+                .find(&drag.container)
+                .map(|parent| {
+                    let children = parent.children();
+                    let find = |id: &str| children.iter().find(|c| c.id == id);
+                    let (Some(a), Some(b)) = (find(a_id), find(b_id)) else {
+                        return Vec::new();
+                    };
+                    let mut out = Vec::new();
+                    for (node, other) in [(a, b), (b, a)] {
+                        if node.collapse_below.is_none() {
+                            continue;
+                        }
+                        let Some(Span::Px { px }) = node.size else {
+                            continue;
+                        };
+                        let min = node.min.unwrap_or(24.0).max(24.0);
+                        if px < min {
+                            out.push((node.id.clone(), min));
+                            if let Some(Span::Px { px: other_px }) = other.size {
+                                let o_min = other.min.unwrap_or(24.0).max(24.0);
+                                let o_max = other.max.unwrap_or(f32::INFINITY);
+                                out.push((other.id.clone(), (other_px - (min - px)).clamp(o_min, o_max)));
+                            }
+                            break;
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default();
+            for (id, px) in adjustments {
+                if let Some(n) = self.chrome.find_mut(&id) {
+                    n.size = Some(Span::Px { px });
+                }
+                if let Some(n) = self.option_projection.as_mut().and_then(|p| p.tree.find_mut(&id)) {
+                    n.size = Some(Span::Px { px });
+                }
+            }
         }
+        self.save();
+        // Mods see the new sizes after drag completion.
+        self.publish(cx);
+        self.flush_documents(false, window, cx);
+        cx.notify();
     }
 
     fn resizable_divider<'a>(
@@ -6619,8 +7060,30 @@ impl AppWindow {
         let (lo, hi) = resize.limits(&visible, index, (la, lb), |child| {
             bounds.get(&child.id).copied().map(len)
         });
+        let main_spare = if matches!(resize, DividerResize::BothPx) {
+            visible[..index]
+                .iter()
+                .filter(|child| !matches!(child.size, Some(Span::Px { .. })))
+                .map(|child| {
+                    let min_c = child.min.unwrap_or(24.0).max(24.0);
+                    bounds.get(&child.id).copied().map(len).map_or(0.0, |l| (l - min_c).max(0.0))
+                })
+                .sum::<f32>()
+        } else {
+            0.0
+        };
+        let has_left_flex = matches!(resize, DividerResize::BothPx)
+            && visible[..index]
+                .iter()
+                .any(|child| !matches!(child.size, Some(Span::Px { .. })));
+        let (a_min, a_max) = (a.min.unwrap_or(24.0).max(24.0), a.max.unwrap_or(f32::INFINITY));
+        let (b_min, b_max) = (b.min.unwrap_or(24.0).max(24.0), b.max.unwrap_or(f32::INFINITY));
+        let a_collapse = a.collapse_below;
+        let b_collapse = b.collapse_below;
+        let div_snap_px = node.divider.as_ref().map(|d| d.snap_px.clone()).unwrap_or_default();
+        let div_hud = node.divider.as_ref().is_some_and(|d| d.hud == Some(true));
         drop(bounds);
-        if lo > hi {
+        if lo > hi && !has_left_flex {
             return;
         }
         let offset = f32::from(match axis {
@@ -6633,26 +7096,125 @@ impl AppWindow {
             DividerResize::After => (total - offset).round(),
             DividerResize::Both => offset,
         };
-        let mut new_len = desired.clamp(lo, hi);
+        let mut new_len = desired.clamp(lo.min(hi), hi.max(lo));
+        let mut cascade_b: Option<f32> = None;
+        let mut collapsing: Option<String> = None;
         let mut hud = None;
-        if d.is_split_hud && matches!(resize, DividerResize::Both) {
+        let mut snapped_any = false;
+        let mut danger = false;
+        let mut hud_label: Option<String> = None;
+
+        if has_left_flex {
+            let raw_a = offset.round();
+            let raw_b = (total - raw_a).round();
+            if let Some(thresh) = b_collapse && raw_b < b_min {
+                let preview_b = collapse_drag_width(raw_b);
+                new_len = (total - preview_b).clamp(a_min, a_max);
+                cascade_b = Some(preview_b);
+                if raw_b < thresh {
+                    collapsing = Some(b.id.clone());
+                    danger = true;
+                    hud_label = Some("松手收起".into());
+                } else if div_hud {
+                    hud_label = Some(format!("{}px", preview_b.round() as i32));
+                }
+            } else if let Some(thresh) = a_collapse && raw_a < a_min {
+                let preview_a = collapse_drag_width(raw_a);
+                new_len = preview_a;
+                cascade_b = Some((total - preview_a).clamp(b_min, b_max));
+                if raw_a < thresh {
+                    collapsing = Some(a.id.clone());
+                    danger = true;
+                    hud_label = Some("松手收起".into());
+                } else if div_hud {
+                    hud_label = Some(format!("{}px", preview_a.round() as i32));
+                }
+            } else if raw_a < a_min {
+                new_len = a_min;
+                let max_b = b_max.min(total - a_min + main_spare).max(b_min);
+                let (sb, snapped) = snap_px_detent(raw_b.clamp(b_min, max_b), &div_snap_px, b_min, max_b, alt_held);
+                cascade_b = Some(sb);
+                snapped_any = snapped;
+                if div_hud {
+                    hud_label = Some(format!("{}px", sb.round() as i32));
+                }
+            } else {
+                let clamped_a = raw_a.clamp(a_min, a_max.min(total - b_min).max(a_min));
+                let target_b = (total - clamped_a).clamp(b_min, b_max);
+                let (sb, snapped) = snap_px_detent(target_b, &div_snap_px, b_min, b_max.min(total - a_min).max(b_min), alt_held);
+                cascade_b = Some(sb);
+                new_len = (total - sb).max(a_min);
+                snapped_any = snapped;
+                if div_hud {
+                    hud_label = Some(format!("{}px", sb.round() as i32));
+                }
+            }
+        } else if d.is_split_hud && matches!(resize, DividerResize::Both) {
             let (snapped_a, ratio, snapped) = snap_split_ratio(new_len, total, lo, hi, alt_held);
             new_len = snapped_a;
             hud = self
                 .split_hud_position(&container, axis, ba, bb, px(new_len * zoom))
                 .map(|position| SplitHud {
+                    label: format_split_hud_ratio(ratio),
                     ratio,
                     snapped,
+                    danger: false,
+                    position,
+                });
+        } else if matches!(resize, DividerResize::Before | DividerResize::After) {
+            let (target, target_min, thresh) = match resize {
+                DividerResize::Before => (a, a_min, a_collapse),
+                _ => (b, b_min, b_collapse),
+            };
+            if let Some(thresh) = thresh && desired < target_min {
+                new_len = collapse_drag_width(desired);
+                if desired < thresh {
+                    collapsing = Some(target.id.clone());
+                    danger = true;
+                    hud_label = Some("松手收起".into());
+                } else if div_hud {
+                    hud_label = Some(format!("{}px", new_len.round() as i32));
+                }
+            } else if !div_snap_px.is_empty() || div_hud {
+                let (snapped_v, snapped) = snap_px_detent(new_len, &div_snap_px, lo, hi, alt_held);
+                new_len = snapped_v;
+                snapped_any = snapped;
+                if matches!(resize, DividerResize::After) && !alt_held && !snapped_any {
+                    let mid = total * 0.5;
+                    if (new_len - mid).abs() <= PX_SNAP_THRESHOLD && mid >= lo && mid <= hi {
+                        new_len = mid.round();
+                        snapped_any = true;
+                    }
+                }
+                if div_hud {
+                    hud_label = Some(format!("{}px", new_len.round() as i32));
+                }
+            }
+        }
+
+        if hud.is_none() && let Some(label) = hud_label {
+            let live_a = match resize {
+                DividerResize::After => (total - new_len).max(0.0),
+                _ => new_len,
+            };
+            hud = self
+                .split_hud_position(&container, axis, ba, bb, px(live_a * zoom))
+                .map(|position| SplitHud {
+                    label,
+                    ratio: if total > 0.0 { (live_a / total).clamp(0.0, 1.0) } else { 0.5 },
+                    snapped: snapped_any,
+                    danger,
                     position,
                 });
         }
+
         let (a_size, b_size) = match resize {
             DividerResize::Before => (Some(Span::Px { px: new_len }), None),
             DividerResize::After => (None, Some(Span::Px { px: new_len })),
             DividerResize::BothPx => (
                 Some(Span::Px { px: new_len }),
                 Some(Span::Px {
-                    px: (total - new_len).max(0.0),
+                    px: cascade_b.unwrap_or_else(|| (total - new_len).max(0.0)),
                 }),
             ),
             DividerResize::Both => {
@@ -6670,6 +7232,7 @@ impl AppWindow {
         let (a_id, b_id) = (a.id.clone(), b.id.clone());
         if let Some(drag) = &mut self.drag {
             drag.hud = hud;
+            drag.collapsing = collapsing;
         }
         let resize = |parent: &mut Node| {
             if let Some(children) = parent.children_mut() {
@@ -7289,13 +7852,29 @@ fn dock(root: &mut Node, block: Node, place: &str, wrapper_id: String) {
     wrapper.toast = toast;
     wrapper.terminal_menu = terminal_menu;
     wrapper.link_handlers = link_handlers;
-    wrapper.divider = Some(Divider { width: 1.0, color: "border".into(), hover: None, active: None });
+    wrapper.divider = Some(Divider { width: 1.0, color: "border".into(), hover: None, active: None, handle_width: None, grip: None, snap_px: Vec::new(), hud: None });
     *root = wrapper;
 }
 
-fn sized(slot: Div, n: &Node, axis: Axis, total_weight: f32) -> Div {
+fn sized_with_anim(
+    slot: Div,
+    n: &Node,
+    axis: Axis,
+    total_weight: f32,
+    anim_size: Option<f32>,
+    allow_below_min: bool,
+) -> Div {
     let mut slot = slot;
     let row = axis == Axis::Row;
+    if let Some(v) = anim_size {
+        slot = slot.flex_none();
+        slot = if row {
+            slot.w(settings::z(v)).min_w(px(0.0)).h_full()
+        } else {
+            slot.h(settings::z(v)).min_h(px(0.0)).w_full()
+        };
+        return slot;
+    }
     match n.size {
         Some(Span::Px { px: v }) => {
             slot = slot.flex_none();
@@ -7310,10 +7889,12 @@ fn sized(slot: Div, n: &Node, axis: Axis, total_weight: f32) -> Div {
             slot = if row { slot.h_full() } else { slot.w_full() };
         }
     }
-    if let Some(min) = n.min {
+    if allow_below_min {
+        slot = if row { slot.min_w(px(0.0)) } else { slot.min_h(px(0.0)) };
+    } else if let Some(min) = n.min {
         slot = if row { slot.min_w(settings::z(min)) } else { slot.min_h(settings::z(min)) };
     }
-    if let Some(max) = n.max {
+    if let Some(max) = n.max.filter(|_| !matches!(n.size, Some(Span::Weight { .. }))) {
         slot = if row { slot.max_w(settings::z(max)) } else { slot.max_h(settings::z(max)) };
     }
     slot
@@ -7641,6 +8222,7 @@ impl Render for AppWindow {
         }
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
+        self.tick_col_anims(window, cx);
         self.apply_titlebar(window);
         self.apply_blur(window);
         if mods::publish_window(self.window_json(window)) {
@@ -7746,6 +8328,7 @@ impl Render for AppWindow {
             }))
             .child(tree)
             .child(self.divider_drag_layer(cx))
+            .children(self.render_edge_reveals(cx))
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
@@ -8390,7 +8973,7 @@ mod tests {
         let mut right = Node::block("right", Content::Terminal { terminal: "t2".into() });
         right.corners = Some(Corners { radii: [10.0, 10.0, 10.0, 10.0], outside: "canvas".into() });
         let mut row = Node::container("row", Axis::Row, vec![left, right]);
-        row.divider = Some(Divider { width: 2.0, color: "#00000000".into(), hover: Some("accent".into()), active: Some("accent".into()) });
+        row.divider = Some(Divider { width: 2.0, color: "#00000000".into(), hover: Some("accent".into()), active: Some("accent".into()), handle_width: None, grip: None, snap_px: Vec::new(), hud: None });
 
         assert_eq!(super::divider_end_inset(&row, 0.0, 0, 1.0), 0.0);
         assert_eq!(super::divider_end_inset(&row, 6.0, 0, 1.0), 10.0);

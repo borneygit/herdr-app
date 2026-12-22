@@ -95,6 +95,15 @@ pub struct Line {
     pub color: String,
 }
 
+/// A hidden sibling's edge hot-zone that reveals or expands it on click or inward drag.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EdgeReveal {
+    pub edge: Edge,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+}
+
 /// `hover` shows while the pointer is over a resizable edge, `active` while dragging it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Divider {
@@ -106,6 +115,14 @@ pub struct Divider {
     pub hover: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grip: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snap_px: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud: Option<bool>,
 }
 
 impl Divider {
@@ -541,6 +558,14 @@ pub struct Node {
     pub min: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapse_below: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapse_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_command: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
     /// A name for people: tab captions use it.
@@ -554,6 +579,10 @@ pub struct Node {
     pub radius: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corners: Option<Corners>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_ring: Option<Line>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_reveal: Option<EdgeReveal>,
     /// `sm`, `md` or `lg`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow: Option<String>,
@@ -643,12 +672,18 @@ impl Node {
             size: None,
             min: None,
             max: None,
+            default_size: None,
+            collapse_below: None,
+            collapse_command: None,
+            reset_command: None,
             hidden: false,
             title: None,
             background: None,
             border: None,
             radius: None,
             corners: None,
+            focus_ring: None,
+            edge_reveal: None,
             shadow: None,
             padding: None,
             focus: None,

@@ -87,6 +87,7 @@ impl Cut {
 
 pub(super) struct Cover {
     cut: Cut,
+    ring: Option<(f32, Hsla)>,
     paint: RefCell<Contents>,
 }
 
@@ -131,17 +132,34 @@ fn matching_focus_background(node: &Node, outside: Hsla) -> bool {
 }
 
 impl Cover {
+    #[cfg(test)]
     pub(super) fn new(node: &Node, scope: Scope<'_>) -> Option<Rc<Self>> {
+        Self::new_with_focus(node, scope, false)
+    }
+
+    pub(super) fn new_with_focus(node: &Node, scope: Scope<'_>, focused: bool) -> Option<Rc<Self>> {
         let corners = node.corners.as_ref()?;
         if !matches!(scope, Scope::Available(_)) || conflicting_look(node) {
             return None;
         }
-        Cut::new(corners).map(Self::from_cut)
+        let ring = if focused {
+            node.focus_ring
+                .as_ref()
+                .and_then(|line| visible_color(line).map(|color| (line.width, color)))
+        } else {
+            None
+        };
+        Cut::new(corners).map(|cut| Self::from_cut_with_ring(cut, ring))
     }
 
     fn from_cut(cut: Cut) -> Rc<Self> {
+        Self::from_cut_with_ring(cut, None)
+    }
+
+    fn from_cut_with_ring(cut: Cut, ring: Option<(f32, Hsla)>) -> Rc<Self> {
         Rc::new(Self {
             cut,
+            ring,
             paint: RefCell::default(),
         })
     }
@@ -250,6 +268,27 @@ impl Cover {
                     self.cut.outside,
                 );
             });
+        }
+        if let Some((width, color)) = self.ring {
+            let ring_radii = radii.map(|r| px(r / scale));
+            let ring_bounds = Bounds::new(
+                point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
+                size(px(bounds.size.width.0 / scale), px(bounds.size.height.0 / scale)),
+            );
+            let ring_width = px(stroke_pixels(settings::z(width), scale) / scale);
+            window.paint_quad(quad(
+                ring_bounds,
+                gpui::Corners {
+                    top_left: ring_radii[0],
+                    top_right: ring_radii[1],
+                    bottom_right: ring_radii[2],
+                    bottom_left: ring_radii[3],
+                },
+                color.opacity(0.),
+                ring_width,
+                color,
+                BorderStyle::default(),
+            ));
         }
     }
 }
@@ -645,6 +684,20 @@ mod tests {
             super::frame_outline(&resting, None),
             super::Outline::Conflict
         );
+    }
+
+    #[test]
+    fn focus_ring_coexists_with_corners() {
+        let node = node(json!({
+            "corners": { "radii": [10, 10, 10, 10], "outside": "#15181e" },
+            "focus_ring": { "width": 1, "color": "#58a6ff" }
+        }));
+        let scope = Scope::root(false, c("#15181e"));
+        assert!(!super::conflicting_look(&node));
+        let unfocused = Cover::new_with_focus(&node, scope, false).expect("cover enabled unfocused");
+        assert!(unfocused.ring.is_none());
+        let focused = Cover::new_with_focus(&node, scope, true).expect("cover enabled focused");
+        assert!(focused.ring.is_some());
     }
 
     #[test]
