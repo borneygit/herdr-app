@@ -528,7 +528,7 @@ impl Core {
     /// Starts a program in a new core terminal and returns its address (`tN`).
     /// Starts a terminal, here or on another machine (`on`: its name in `hc machine ls`).
     pub fn run(&self, argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>, size: Option<(u16, u16)>, display: Value) -> Result<String> {
-        let env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr"});
+        let env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "orbit"});
         let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display});
         // Released cores ignore unknown parameters, including when forwarding to another machine.
         if let Some((cols, rows)) = size {
@@ -875,9 +875,75 @@ mod tests {
             lost,
         };
         let start = std::time::Instant::now();
-        assert!(core.call("doc.get", json!({"name":"herdr-app"})).unwrap_err().to_string().contains("lost the core"));
+        assert!(core.call("doc.get", json!({"name":"orbit"})).unwrap_err().to_string().contains("lost the core"));
         assert!(start.elapsed() < Duration::from_secs(1));
         assert!(core.routes.lock().unwrap().replies.is_empty());
+    }
+
+    #[test]
+    fn workspace_layout_sync_uses_the_orbit_document() {
+        use crate::mirror::Document;
+        use crate::mirror_sync::{Outcome, Work, round_timeout};
+
+        let (core, frames) = offline_recording();
+        let routes = core.routes.clone();
+        let remote_layout = json!({"spaces": [{"id": "remote", "name": "Remote"}]});
+        let expected_layout: Document = serde_json::from_value(remote_layout.clone()).unwrap();
+        let peer = std::thread::spawn(move || {
+            [
+                Ok(json!({"version": 1, "value": null})),
+                Ok(json!({"version": 2})),
+                Err(json!({"message": "version conflict", "data": {"kind": "conflict"}})),
+                Ok(json!({"version": 3, "value": remote_layout})),
+            ]
+            .into_iter()
+            .map(|reply| {
+                let frame = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+                let (channel, kind, payload) = read_frame(&mut frame.as_slice()).unwrap();
+                assert_eq!((channel, kind), (0, DATA));
+                let request: Value = serde_json::from_slice(&payload).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                routes
+                    .lock()
+                    .unwrap()
+                    .replies
+                    .remove(&id)
+                    .unwrap()
+                    .send(reply)
+                    .unwrap();
+                request
+            })
+            .collect::<Vec<_>>()
+        });
+
+        let sync = |version, write| {
+            let work = Work {
+                machine: "alpha".into(),
+                version,
+                write,
+            };
+            let (machine, outcome) = round_timeout(&core, work, Duration::from_secs(5));
+            assert_eq!(machine, "alpha");
+            outcome
+        };
+        let document = Document::default();
+        assert!(matches!(sync(0, None), Outcome::Read(layout, 1) if layout == document));
+        assert!(
+            matches!(sync(1, Some(document.clone())), Outcome::Written(layout, 2) if layout == document)
+        );
+        assert!(
+            matches!(sync(2, Some(document)), Outcome::Conflict(layout, 3) if layout == expected_layout)
+        );
+
+        assert_eq!(
+            peer.join().unwrap(),
+            [
+                json!({"jsonrpc": "2.0", "id": 1, "method": "doc.get", "params": {"name": "orbit", "on": "alpha"}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "doc.set", "params": {"name": "orbit", "on": "alpha", "version": 1, "value": {"spaces": []}}}),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "doc.set", "params": {"name": "orbit", "on": "alpha", "version": 2, "value": {"spaces": []}}}),
+                json!({"jsonrpc": "2.0", "id": 4, "method": "doc.get", "params": {"name": "orbit", "on": "alpha"}}),
+            ]
+        );
     }
 
     #[test]
@@ -900,9 +966,13 @@ mod tests {
             assert_eq!(request["params"]["display"], expected);
             routes.lock().unwrap().replies.remove(&request["id"].as_u64().unwrap()).unwrap()
                 .send(Ok(json!({"address": "t1"}))).unwrap();
+            request
         });
         assert_eq!(core.run(vec![], None, json!({}), None, Some((80, 24)), display).unwrap(), "t1");
-        peer.join().unwrap();
+        let request = peer.join().unwrap();
+        assert_eq!(request["params"]["env"]["TERM_PROGRAM"], "orbit");
+        assert_eq!(request["params"]["env"]["TERM"], "xterm-256color");
+        assert_eq!(request["params"]["env"]["COLORTERM"], "truecolor");
     }
 
     #[test]
