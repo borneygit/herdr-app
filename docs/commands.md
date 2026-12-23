@@ -2,14 +2,14 @@
 
 # Commands
 
-Inspect the window with `herdr-app ls` and `herdr-app status`.
-`herdr-app commands` lists the app actions below, even without an open window.
+Inspect the window with `orbit ls` and `orbit status`.
+`orbit commands` lists the app actions below, even without an open window.
 
-Run an action in the open window with `herdr-app do`:
+Run an action in the open window with `orbit do`:
 
 ```sh
-herdr-app do pane.split --direction right
-herdr-app do pane.split '{"direction":"right"}'
+orbit do pane.split --direction right
+orbit do pane.split '{"direction":"right"}'
 ```
 
 Arguments can be named flags or one JSON object. Required arguments are marked below.
@@ -278,6 +278,14 @@ Move the border of a pane (default: the focused one) "left", "right", "up" or "d
 | `pane` | no |
 | `px` | no |
 
+## `pane.equalize`
+
+Reset split panes in a tab (default: the active one) to equal shares.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
 ## `pane.swap`
 
 Swap a pane (default: the focused one) with its neighbor in a direction, or with another pane of its tab (target). Give exactly one of direction or target.
@@ -287,6 +295,17 @@ Swap a pane (default: the focused one) with its neighbor in a direction, or with
 | `direction` | no |
 | `pane` | no |
 | `target` | no |
+
+## `pane.view`
+
+Show a view mod in place of a terminal pane (mode: "chat" or "terminal"; omit mode to toggle; default mod: "orbit-chat").
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `mode` | no |
+| `mod` | no |
+| `props` | no |
 
 ## `terminal.peek`
 
@@ -308,6 +327,14 @@ Show a terminal in a pane for now, in place of its own (no terminal: back).
 ## `terminal.select_all`
 
 Select a terminal's whole screen and scrollback (default: the focused one), ready to copy. On the alternate screen, select only that screen.
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+
+## `terminal.clear`
+
+Clear a terminal's scrollback and, at an idle shell, reset the screen via Ctrl+L so core and viewer stay synchronized (default: the focused one). Does nothing on the alternate screen.
 
 | Argument | Required |
 |---|---|
@@ -454,6 +481,7 @@ Hide or show a layout node.
 | Argument | Required |
 |---|---|
 | `id` | yes |
+| `animate` | no |
 
 ## `layout.show`
 
@@ -462,6 +490,7 @@ Show a layout node.
 | Argument | Required |
 |---|---|
 | `id` | yes |
+| `animate` | no |
 
 ## `layout.hide`
 
@@ -470,6 +499,7 @@ Hide a layout node.
 | Argument | Required |
 |---|---|
 | `id` | yes |
+| `animate` | no |
 
 ## `layout.resize`
 
@@ -480,6 +510,7 @@ Size a layout node.
 | `id` | yes |
 | `px` | no |
 | `weight` | no |
+| `animate` | no |
 
 ## `layout.select`
 
@@ -549,7 +580,7 @@ No arguments.
 
 ## `app.settings`
 
-Open Settings. Sections are look, machines, alerts, updates, privacy, and keyboard (macOS only).
+Open Settings. Sections are look, machines, hooks, alerts, updates, privacy, and keyboard (macOS only).
 
 | Argument | Required |
 |---|---|
@@ -665,4 +696,99 @@ Maximize the window, or back.
 
 No arguments.
 
-[Back to Herdr](../README.md)
+## `browser.attach`
+
+Create or rebind a browser to a layout slot (url defaults to about:blank; insets are {top,right,bottom,left}; hidden detaches it from the slot without destroying it).
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+| `slot` | yes |
+| `url` | no |
+| `insets` | no |
+| `hidden` | no |
+
+## `browser.navigate`
+
+Navigate an attached browser to a URL.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+| `url` | yes |
+
+## `browser.back`
+
+Go back in an attached browser.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+
+## `browser.forward`
+
+Go forward in an attached browser.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+
+## `browser.reload`
+
+Reload an attached browser.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+
+## `browser.stop`
+
+Stop an attached browser load.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+
+## `browser.focus`
+
+Focus an attached browser.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+
+## `browser.destroy`
+
+Destroy an attached browser.
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+
+## `browser.list`
+
+List active attached browsers and their state (control socket only).
+
+No arguments.
+
+## `browser.eval`
+
+Evaluate an async JavaScript function body in an attached browser's main frame (use `return`; world: "isolated" default or "page"; timeout_ms up to 25000; control socket only).
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+| `script` | yes |
+| `timeout_ms` | no |
+| `world` | no |
+
+## `browser.screenshot`
+
+Save a PNG screenshot of a visible attached browser's viewport to path (control socket only).
+
+| Argument | Required |
+|---|---|
+| `id` | yes |
+| `path` | yes |
+
+[Back to Orbit](../README.md)

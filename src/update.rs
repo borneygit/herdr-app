@@ -39,9 +39,13 @@ fn find_root() -> Option<PathBuf> {
         let bundle = dir.parent()?.parent()?;
         (bundle.extension()? == "app").then(|| bundle.to_path_buf())
     } else {
-        // The release folder holds the binary and its icon; cargo's target/ doesn't.
-        dir.join("herdr-app.svg").is_file().then(|| dir.to_path_buf())
+        install_root_with_icon(dir)
     }
+}
+
+fn install_root_with_icon(dir: &Path) -> Option<PathBuf> {
+    // The release folder holds the binary and its icon; cargo's target/ doesn't.
+    dir.join("orbit.svg").is_file().then(|| dir.to_path_buf())
 }
 
 /// The folder or bundle name inside a release tarball.
@@ -944,6 +948,39 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_root_requires_the_orbit_icon() {
+        struct RemoveDirGuard(PathBuf);
+
+        impl Drop for RemoveDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("orbit-update-icon-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = RemoveDirGuard(dir.clone());
+        let orbit_icon = dir.join("orbit.svg");
+        std::fs::write(&orbit_icon, "<svg/>").unwrap();
+        let orbit_root = install_root_with_icon(&dir);
+        std::fs::remove_file(orbit_icon).unwrap();
+        std::fs::write(dir.join("herdr-app.svg"), "<svg/>").unwrap();
+        let herdr_root = install_root_with_icon(&dir);
+
+        assert_eq!(
+            orbit_root,
+            Some(dir),
+            "Orbit icon must identify the install root"
+        );
+        assert_eq!(herdr_root, None, "Herdr icon must be ignored");
+    }
 
     #[test]
     fn release_paths_use_orbit_names() {

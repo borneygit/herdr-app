@@ -1,6 +1,6 @@
 #!/bin/bash
-# Points ~/.local/bin/herdr-app at this checkout's release build and adds the
-# launcher entry with the Herdr icon. Re-run after moving the checkout.
+# Points ~/.local/bin/orbit at this checkout's release build and adds the
+# launcher entry with the Orbit icon. Re-run after moving the checkout.
 set -euo pipefail
 
 [[ $(uname -s) == Linux ]] || { echo 'This installer is for Linux.' >&2; exit 1; }
@@ -9,18 +9,18 @@ cargo build --release --locked
 
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 mkdir -p "$HOME/.local/bin" "$data/applications" "$data/icons/hicolor/scalable/apps"
-ln -sfn "$PWD/target/release/herdr-app" "$HOME/.local/bin/herdr-app"
-cp assets/icons/orbit-ui-icon-clean.svg "$data/icons/hicolor/scalable/apps/herdr-app.svg"
-cat > "$data/applications/herdr-app.desktop" <<EOF
+ln -sfn "$PWD/target/release/orbit" "$HOME/.local/bin/orbit"
+cp assets/icons/orbit-ui-icon-clean.svg "$data/icons/hicolor/scalable/apps/orbit.svg"
+cat > "$data/applications/orbit.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Herdr
+Name=Orbit
 Comment=Terminals and coding agents that keep running
-Exec=$HOME/.local/bin/herdr-app
-Icon=herdr-app
+Exec=$HOME/.local/bin/orbit
+Icon=orbit
 Terminal=false
 Categories=Development;
-StartupWMClass=herdr-app
+StartupWMClass=orbit
 EOF
 update-desktop-database "$data/applications" 2>/dev/null || true
 # A stale icon cache hides new icons until it's rebuilt.
@@ -29,4 +29,4 @@ update-desktop-database "$data/applications" 2>/dev/null || true
 # so a fresh install shows an empty page in the taskbar.
 command -v dbus-send >/dev/null 2>&1 &&
   dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0 2>/dev/null || true
-echo "Installed herdr-app. Quit and reopen Herdr to use the new build."
+echo "Installed orbit. Quit and reopen Orbit to use the new build."

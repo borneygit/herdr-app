@@ -17,7 +17,7 @@ out=${2:?usage: mac-dmg signed-Orbit.app output.dmg}
 for tool in create-dmg jq tiffutil xcrun; do command -v "$tool" >/dev/null; done
 root=$(cd "$(dirname "$0")/.." && pwd)
 umask 077
-work=$(mktemp -d "${TMPDIR:-/tmp}/herdr-dmg.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/orbit-dmg.XXXXXX")
 # hdiutil reports physical paths (e.g. /private/tmp instead of /tmp).
 work=$(cd "$work" && pwd -P)
 start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -79,5 +79,5 @@ xcrun stapler staple "$work/Orbit.dmg"
 xcrun stapler validate "$work/Orbit.dmg"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$work/Orbit.dmg"
 mkdir -p "$(dirname "$out")"
-mv "$work/Herdr.dmg" "$out"
+mv "$work/Orbit.dmg" "$out"
 echo "mac-dmg: $out"

@@ -5,6 +5,7 @@ Run: uv run --no-project python -m unittest discover -s scripts -p test_distribu
 
 import hashlib
 import os
+import plistlib
 import shutil
 import tarfile
 from pathlib import Path
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 class DistributionTests(unittest.TestCase):
     def setUp(self):
-        self.work = tempfile.TemporaryDirectory(prefix="herdr-distribution-")
+        self.work = tempfile.TemporaryDirectory(prefix="orbit-distribution-")
         self.addCleanup(self.work.cleanup)
         self.bin = Path(self.work.name)
         self.stub("uname", 'case "$1" in -s) echo "$TEST_OS";; -m) echo "$TEST_ARCH";; esac')
@@ -30,13 +31,24 @@ class DistributionTests(unittest.TestCase):
         path = self.bin / name
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
+        return path
 
-    def run_script(self, script, os_name, arch, *args):
+    def run_script(self, script, os_name, arch, *args, **overrides):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS=os_name, TEST_ARCH=arch)
+        env.update(overrides)
         return subprocess.run(
             [str(ROOT / script), *args], cwd=ROOT, env=env,
             capture_output=True, text=True, check=False,
         )
+
+    def isolated_installer(self):
+        script = (ROOT / "distribution/install.sh").read_text()
+        # Keep the test independent of any Orbit.app installed on the host.
+        script = script.replace(
+            " /Applications/Orbit.app; do",
+            f' "{self.bin}/system/Applications/Orbit.app"; do',
+        )
+        return script
 
     def test_intel_mac_installer_selects_macos_x86_64(self):
         for arch in ("x86_64", "amd64"):
@@ -52,7 +64,7 @@ done
 exit 97''')
                 result = self.run_script("distribution/install.sh", "Darwin", arch)
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("Installing Herdr test for macos-x86_64", result.stdout)
+                self.assertIn("Installing Orbit test for macos-x86_64", result.stdout)
                 self.assertIn("download is damaged", result.stderr)
 
     def test_windows_shells_are_pointed_at_the_powershell_installer(self):
@@ -83,7 +95,7 @@ done
 exit 97''')
                 result = self.run_script("distribution/install.sh", "Darwin", "x86_64")
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("Installing Herdr test for macos-aarch64", result.stdout)
+                self.assertIn("Installing Orbit test for macos-aarch64", result.stdout)
                 self.assertIn("download is damaged", result.stderr)
                 self.assertNotIn("Intel Macs", result.stderr)
 
@@ -91,8 +103,8 @@ exit 97''')
         """The URL install.sh downloads the app from, for a manifest giving `url`."""
         home = Path(self.work.name) / "home"
         data = home / ".local/share"
-        shutil.rmtree(data / "herdr-app", ignore_errors=True)
-        (data / "herdr-app" if installed else data).mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(data / "orbit", ignore_errors=True)
+        (data / "orbit" if installed else data).mkdir(parents=True, exist_ok=True)
         log = Path(self.work.name) / "urls"
         log.unlink(missing_ok=True)
         manifest = Path(self.work.name) / "latest.json"
@@ -106,38 +118,86 @@ echo "$url" >> "{log}"
 case $url in */latest.json) cp "{manifest}" "$out"; exit 0 ;; esac
 exit 22''')
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS="Linux", TEST_ARCH="x86_64",
-                   HOME=str(home), XDG_DATA_HOME=str(data), HERDR_RELEASES_URL=releases)
-        result = subprocess.run([str(ROOT / "distribution/install.sh")], cwd=ROOT, env=env,
+                   HOME=str(home), XDG_DATA_HOME=str(data), ORBIT_RELEASES_URL=releases)
+        installer = self.bin / "install.sh"
+        installer.write_text(self.isolated_installer())
+        result = subprocess.run(["sh", str(installer)], cwd=ROOT, env=env,
                                 capture_output=True, text=True, check=False)
         self.assertIn("download failed", result.stderr)
         return log.read_text().splitlines()[-1]
 
     def test_installer_marks_plain_release_downloads_for_the_counter(self):
         r = "https://releases.example"
-        tarball = f"{r}/app/1.0.0/herdr-app-linux-x86_64.tar.gz"
+        tarball = f"{r}/app/1.0.0/orbit-linux-x86_64.tar.gz"
         self.assertEqual(self.download_url(tarball), f"{tarball}?src=install")
         self.assertEqual(self.download_url(tarball, installed=True), f"{tarball}?src=reinstall")
         # A mirror's query (a signed URL) or fragment, or another host: exactly as given.
         for url in (f"{tarball}?sig=a%2Fb&exp=1", f"{tarball}?src=update", f"{tarball}#x",
-                    "https://mirror.example/app/1.0.0/herdr-app-linux-x86_64.tar.gz",
-                    "https://releases.example.evil/app/1.0.0/herdr-app-linux-x86_64.tar.gz"):
+                    "https://mirror.example/app/1.0.0/orbit-linux-x86_64.tar.gz",
+                    "https://releases.example.evil/app/1.0.0/orbit-linux-x86_64.tar.gz"):
             with self.subTest(url=url):
                 self.assertEqual(self.download_url(url), url)
         # A test server elsewhere marks its own URLs.
         local = "http://127.0.0.1:8000/e2e"
         self.assertEqual(self.download_url(f"{local}/app/1.0.0/a.tar.gz", releases=local), f"{local}/app/1.0.0/a.tar.gz?src=install")
 
+    def test_linux_installer_installs_orbit_and_passes_release_url_to_core(self):
+        home = self.bin / "home"
+        data = home / "data"
+        source = self.bin / "source/orbit"
+        source.mkdir(parents=True)
+        (source / "orbit").write_bytes(b"test binary")
+        (source / "orbit.svg").write_text("<svg/>")
+        archive = self.bin / "orbit-linux-x86_64.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(source, arcname="orbit")
+        releases = "https://releases.example"
+        sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+        manifest = self.bin / "manifest.json"
+        manifest.write_text(
+            f'{{"version":"1.0.0","targets":{{"linux-x86_64":{{"url":"{releases}/{archive.name}","sha256":"{sha}"}}}}}}'
+        )
+        core_log = self.bin / "core.log"
+        core_installer = self.bin / "core-install.sh"
+        core_installer.write_text(f'printf "%s\\n" "$HERDR_RELEASES_URL" "$HC_INSTALL_DIR" > "{core_log}"\n')
+        self.stub("curl", f'''case "$2" in
+  "{releases}/app/latest.json") cp "{manifest}" "$4" ;;
+  "{releases}/{archive.name}?src=install") cp "{archive}" "$4" ;;
+  "{releases}/core/install.sh") cat "{core_installer}" ;;
+  *) exit 97 ;;
+esac''')
+        # Limit PATH so a core installed on the test host cannot skip the fixture.
+        for tool in ("sh", "tar", "mktemp", "tr", "sed", "cut", "rm", "mkdir", "mv", "ln", "cp", "cat"):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        checksum = "sha256sum" if shutil.which("sha256sum") else "shasum"
+        (self.bin / checksum).symlink_to(shutil.which(checksum))
+        installer = self.stub("install.sh", self.isolated_installer())
+        result = self.run_script(
+            installer, "Linux", "x86_64",
+            PATH=str(self.bin), HOME=str(home), XDG_DATA_HOME=str(data),
+            ORBIT_RELEASES_URL=releases, HERDR_RELEASES_URL="https://old.example",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Orbit is installed", result.stdout)
+        self.assertEqual((home / ".local/bin/orbit").readlink(), data / "orbit/orbit")
+        self.assertEqual((data / "icons/hicolor/scalable/apps/orbit.svg").read_text(), "<svg/>")
+        desktop = (data / "applications/orbit.desktop").read_text().splitlines()
+        for line in ("Name=Orbit", f"Exec={home}/.local/bin/orbit", "Icon=orbit", "StartupWMClass=orbit"):
+            self.assertIn(line, desktop)
+        self.assertEqual(core_log.read_text().splitlines(), [releases, str(home / ".local/bin")])
+
     def mac_installer(self, signature, status, verify_status=0):
         home = self.bin / "home"
         (home / ".local/bin").mkdir(parents=True)
         (home / ".local/bin/herdr-core").touch()
-        source = self.bin / "source/Herdr.app/Contents"
-        source.mkdir(parents=True)
-        plist = b"signed release plist must stay unchanged"
+        source = self.bin / "source/Orbit.app/Contents"
+        (source / "MacOS").mkdir(parents=True)
+        (source / "MacOS/Orbit").write_bytes(b"test binary")
+        plist = plistlib.dumps({"CFBundleIdentifier": "xyz.orbit.app", "CFBundleExecutable": "Orbit"})
         (source / "Info.plist").write_bytes(plist)
         archive = self.bin / "release.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
-            tar.add(source.parent, arcname="Herdr.app")
+            tar.add(source.parent, arcname="Orbit.app")
         sha = hashlib.sha256(archive.read_bytes()).hexdigest()
         manifest = self.bin / "manifest.json"
         manifest.write_text('{"version":"1.0.0","targets":{"macos-aarch64":{"url":"release","sha256":"%s"}}}' % sha)
@@ -147,7 +207,7 @@ for a; do
   prev=$a
 done
 case $url in */latest.json) cp "{manifest}" "$out" ;; release) cp "{archive}" "$out" ;; *) exit 97 ;; esac''')
-        installed = home / "Applications/Herdr.app/Contents/Info.plist"
+        installed = home / "Applications/Orbit.app/Contents/Info.plist"
         installed.parent.mkdir(parents=True)
         installed.write_bytes(b"previous installed app")
         fixture = self.bin / "signature.txt"
@@ -164,16 +224,24 @@ esac''')
         self.stub("PlistBuddy", f'''echo "$*" >> "{plist_log}"
 printf 'dev PATH added' >> "$3"''')
         # Remap only the system tools in a scratch copy; production uses absolute paths.
-        script = (ROOT / "distribution/install.sh").read_text()
+        script = self.isolated_installer()
         self.assertNotIn("\n    codesign ", script)
         script = script.replace("/usr/bin/codesign", str(self.bin / "codesign"))
         script = script.replace("/usr/libexec/PlistBuddy", str(self.bin / "PlistBuddy"))
+        script = script.replace(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            "/usr/bin/true",
+        )
         installer = self.bin / "install.sh"
         installer.write_text(script)
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS="Darwin",
                    TEST_ARCH="arm64", HOME=str(home))
         result = subprocess.run(["sh", str(installer)], cwd=ROOT, env=env,
                                 capture_output=True, text=True, check=False)
+        if result.returncode == 0:
+            cli = home / ".local/bin/orbit"
+            self.assertEqual(cli.readlink(), installed.parent / "MacOS/Orbit")
+            self.assertEqual(cli.read_bytes(), b"test binary")
         return result, installed.read_bytes(), log.read_text().splitlines(), plist_log.exists(), plist
 
     def test_mac_installer_preserves_certificate_signed_bundle(self):
@@ -250,18 +318,31 @@ printf 'dev PATH added' >> "$3"''')
         sign.chmod(0o755)
         release = checkout / "target/release"
         release.mkdir(parents=True)
-        for name in ("herdr-app", "herdr-app.exe"):
+        for name in ("orbit", "orbit.exe"):
             (release / name).write_bytes(b"test binary")
-        self.stub("cargo", "exit 0")
+        self.stub("cargo", '[ "$ORBIT_RELEASE" = 1 ] && [ "$ORBIT_SEALED" = 1 ]')
         for os_name, arch, target, prefix in (
-            ("Linux", "x86_64", "linux-x86_64", "herdr-app"),
+            ("Linux", "x86_64", "linux-x86_64", "orbit"),
             ("Darwin", "arm64", "macos-aarch64", "Orbit.app/Contents/Resources"),
-            ("MINGW64_NT", "x86_64", "windows-x86_64", "herdr-app"),
+            ("MINGW64_NT", "x86_64", "windows-x86_64", "orbit"),
         ):
             with self.subTest(target=target):
-                result = self.run_script(checkout / "scripts/package", os_name, arch)
+                result = self.run_script(checkout / "scripts/package", os_name, arch, ORBIT_SEALED="1", ORBIT_RELEASE="0")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                with tarfile.open(checkout / f"dist/herdr-app-{target}.tar.gz") as archive:
+                with tarfile.open(checkout / f"dist/orbit-{target}.tar.gz") as archive:
+                    if os_name == "Darwin":
+                        plist = plistlib.load(archive.extractfile("Orbit.app/Contents/Info.plist"))
+                        self.assertEqual(plist["CFBundleIdentifier"], "xyz.orbit.app")
+                        for key in ("CFBundleExecutable", "CFBundleName", "CFBundleDisplayName"):
+                            self.assertEqual(plist[key], "Orbit")
+                        self.assertEqual(archive.extractfile("Orbit.app/Contents/MacOS/Orbit").read(), b"test binary")
+                    else:
+                        binary = "orbit.exe" if os_name.startswith("MINGW") else "orbit"
+                        self.assertEqual(archive.extractfile(f"orbit/{binary}").read(), b"test binary")
+                        self.assertEqual(
+                            archive.extractfile("orbit/orbit.svg").read(),
+                            (ROOT / "assets/icons/orbit-ui-icon-clean.svg").read_bytes(),
+                        )
                     for name in ("LICENSE", "THIRD-PARTY-NOTICES"):
                         self.assertEqual(
                             archive.extractfile(f"{prefix}/{name}").read(),

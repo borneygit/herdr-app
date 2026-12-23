@@ -4,3 +4,4 @@
 /AGENTS.local.md
 /node_modules
 /.scratch/
+__pycache__/
