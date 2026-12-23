@@ -1,14 +1,13 @@
-//! The app's own updates. An installed app (Linux: `~/.local/share/herdr-app`,
-//! macOS: `Herdr.app`) checks `releases.herdr.dev/app/latest.json` a little
-//! after it opens and every hour, downloads a newer build for this
-//! machine, checks its sha256 and unpacks it next to itself (`<install>.new`).
+//! The app's own updates. With `ORBIT_RELEASES_URL` set, an installed app
+//! (Linux: `~/.local/share/herdr-app`, macOS: `Herdr.app`) checks the
+//! configured server's `app/latest.json` a little after it opens and every hour.
+//! It downloads a newer build for this machine, checks its sha256 and unpacks
+//! it next to itself (`<install>.new`).
 //! The frame then shows "Restart"; the swap happens on restart or the next
 //! quit, or before opening the next window after a crash. The first start
 //! after a swap runs `hc update` for the core.
 //!
-//! A build from source never updates: only `scripts/package` (the release
-//! builds) sets `HERDR_APP_RELEASE`. `scripts/install-macos` makes a
-//! Herdr.app too, so the install's shape alone can't tell.
+//! `ORBIT_NO_UPDATE` disables in-app updates even with a server configured.
 //!
 //! The core is checked on the same clock (`core/latest.json`): a newer core
 //! of the same generation is offered (also applied after an app update), unless
@@ -70,20 +69,12 @@ fn target() -> String {
     format!("{os}-{}", std::env::consts::ARCH)
 }
 
-fn releases() -> String {
-    std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| "https://releases.herdr.dev".into())
+fn releases() -> Option<String> {
+    releases_from(std::env::var("ORBIT_RELEASES_URL").ok(), disabled_by_env())
 }
 
-fn upstream_update_disabled_from(flag: Option<&str>) -> bool {
-    flag.map(str::trim) == Some("1")
-}
-
-fn upstream_update_disabled() -> bool {
-    upstream_update_disabled_from(option_env!("HERDR_DISABLE_UPSTREAM_UPDATE"))
-}
-
-fn should_check_updates(disabled: bool, release: bool, releases_url: bool) -> bool {
-    !disabled && (release || releases_url)
+fn releases_from(url: Option<String>, disabled: bool) -> Option<String> {
+    url.filter(|url| !disabled && !url.trim().is_empty())
 }
 
 /// The core the app runs, from its `server.status`, and a newer release waiting.
@@ -118,15 +109,6 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
     }
 }
 
-fn checks_app() -> Option<PathBuf> {
-    should_check_updates(upstream_update_disabled(), option_env!("HERDR_APP_RELEASE").is_some(), std::env::var_os("HERDR_RELEASES_URL").is_some()).then(root).flatten()
-}
-
-/// A release build checks the core; a source build only when pointed at a test release server.
-fn checks_core() -> bool {
-    should_check_updates(upstream_update_disabled(), option_env!("HERDR_APP_RELEASE").is_some(), std::env::var_os("HERDR_RELEASES_URL").is_some())
-}
-
 #[derive(Default)]
 struct State {
     mode: UpdateMode,
@@ -152,9 +134,8 @@ struct Updater {
 
 static UPDATER: LazyLock<Updater> = LazyLock::new(Updater::default);
 
-static OFF_BY_ENV: LazyLock<bool> = LazyLock::new(|| {
-    env_disables_updates(std::env::var_os("HERDR_APP_NO_UPDATE").as_deref())
-});
+static OFF_BY_ENV: LazyLock<bool> =
+    LazyLock::new(|| env_disables_updates(std::env::var_os("ORBIT_NO_UPDATE").as_deref()));
 
 fn env_disables_updates(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| {
@@ -167,12 +148,12 @@ pub fn disabled_by_env() -> bool {
     *OFF_BY_ENV
 }
 
-pub fn automatic_updates() -> bool {
-    allows_apply(UPDATER.state.lock().unwrap().mode, disabled_by_env(), Apply::Automatic)
+fn automatic_updates() -> bool {
+    releases().is_some() && UPDATER.state.lock().unwrap().mode == UpdateMode::Auto
 }
 
 pub fn background_updates_allowed() -> bool {
-    !disabled_by_env() && UPDATER.state.lock().unwrap().mode != UpdateMode::Off
+    releases().is_some() && UPDATER.state.lock().unwrap().mode != UpdateMode::Off
 }
 
 pub fn set_mode(mode: UpdateMode) {
@@ -371,10 +352,6 @@ impl Updater {
 
 /// For the settings screen: both programs, what's waiting, when we last looked.
 pub fn status() -> serde_json::Value {
-    status_with(upstream_update_disabled())
-}
-
-fn status_with(disabled: bool) -> serde_json::Value {
     let (app, mode, ready, checked, failed, checks, checking) = {
         let state = UPDATER.state.lock().unwrap();
         let app = serde_json::json!({
@@ -383,7 +360,7 @@ fn status_with(disabled: bool) -> serde_json::Value {
             "available": state.available(),
             "downloading": state.downloading,
             "error": state.error,
-            "updates": !disabled && checks_app().is_some() && !disabled_by_env(),
+            "updates": releases().is_some() && root().is_some(),
         });
         (app, state.mode, state.ready.clone(), state.checked, state.check_failed, state.checks, state.checking || state.manual_check)
     };
@@ -392,11 +369,11 @@ fn status_with(disabled: bool) -> serde_json::Value {
         "notes": crate::update_notes::notes(ready.as_deref()),
         "core": core(),
         "mode": mode,
-        "off_because": disabled_by_env().then_some("HERDR_APP_NO_UPDATE"),
+        "off_because": disabled_by_env().then_some("ORBIT_NO_UPDATE"),
         "checked": checked,
         "check_failed": failed,
-        "checks": !disabled && checks,
-        "checking": !disabled && checking,
+        "checks": checks,
+        "checking": checking,
     })
 }
 
@@ -408,22 +385,13 @@ pub fn download() -> Result<(), &'static str> {
     UPDATER.download()
 }
 
-/// Release builds start the worker even in Off, where it waits for a manual check or a mode change.
+/// With a release server configured, the worker starts even in Off for manual checks.
 pub fn start() {
-    start_with(upstream_update_disabled());
-}
-
-fn start_with(disabled: bool) {
-    if disabled || disabled_by_env() {
-        tracing::info!("upstream updates disabled");
+    let Some(releases) = releases() else {
+        tracing::info!("in-app updates disabled");
         return;
-    }
-    let app = checks_app();
-    let core = checks_core();
-    if app.is_none() && !core {
-        tracing::info!("a build from source: no updates");
-        return;
-    }
+    };
+    let app = root();
     {
         let mut state = UPDATER.state.lock().unwrap();
         state.checks = true;
@@ -431,12 +399,11 @@ fn start_with(disabled: bool) {
         state.ready = app.as_deref().and_then(verified_stage);
     }
     std::thread::spawn(move || {
-        let releases = releases();
         let mut deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match UPDATER.next_action(deadline) {
                 Action::Check { manual } => {
-                    let wait = UPDATER.check(app.as_deref(), core, &releases, manual);
+                    let wait = UPDATER.check(app.as_deref(), true, &releases, manual);
                     deadline = Instant::now() + wait;
                 }
                 Action::Download(release) => {
@@ -487,7 +454,7 @@ fn after_update_target<'a>(have: &str, latest: Option<&'a CoreRelease>, generati
 
 /// `hc update` (terminals keep running; the app reconnects when the core restarts).
 pub fn update_core() {
-    if disabled_by_env() {
+    if releases().is_none() {
         return;
     }
     {
@@ -695,18 +662,11 @@ pub fn leave_install_folder() {
 /// Recover a staged hotfix even when the previous window never quit cleanly.
 /// The inherited expected version allows only one automatic relaunch.
 pub fn apply_on_startup() -> bool {
-    apply_on_startup_with(upstream_update_disabled())
-}
-
-fn apply_on_startup_with(disabled: bool) -> bool {
-    if disabled {
-        return false;
-    }
-    let expected = std::env::var("HERDR_APP_UPDATE_EXPECTED").ok();
+    let expected = std::env::var("ORBIT_UPDATE_EXPECTED").ok();
     if let Some(expected) = &expected {
         // SAFETY: startup runs before any app threads. Do not leak the guard
         // into the core's environment and every terminal it later starts.
-        unsafe { std::env::remove_var("HERDR_APP_UPDATE_EXPECTED") };
+        unsafe { std::env::remove_var("ORBIT_UPDATE_EXPECTED") };
         if expected != env!("CARGO_PKG_VERSION") {
             tracing::warn!("update: relaunched as {}, expected {expected}; not retrying", env!("CARGO_PKG_VERSION"));
         }
@@ -715,7 +675,7 @@ fn apply_on_startup_with(disabled: bool) -> bool {
     if !automatic_updates() {
         return false;
     }
-    let Some(root) = checks_app() else { return false };
+    let Some(root) = root() else { return false };
     let staged = staged_version(&root);
     let Some(version) = startup_target(env!("CARGO_PKG_VERSION"), staged.as_deref(), expected.as_deref()) else { return false };
     if swap(&root).is_err() {
@@ -740,12 +700,10 @@ fn allows_apply(mode: UpdateMode, env_disabled: bool, apply: Apply) -> bool {
 }
 
 pub fn apply(apply: Apply) -> std::io::Result<bool> {
-    apply_with(upstream_update_disabled(), apply)
-}
-
-fn apply_with(disabled: bool, apply: Apply) -> std::io::Result<bool> {
-    if disabled { return Ok(false); }
-    let Some(root) = checks_app() else { return Ok(false) };
+    if releases().is_none() {
+        return Ok(false);
+    }
+    let Some(root) = root() else { return Ok(false) };
     let mut state = UPDATER.state.lock().unwrap();
     let swapped = apply_ready(&root, &mut state, disabled_by_env(), apply)?;
     if swapped {
@@ -830,7 +788,7 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
     let script = format!("Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process '{exe}'", std::process::id());
     let mut command = crate::spawn::command("powershell");
     if let Some(expected) = expected {
-        command.env("HERDR_APP_UPDATE_EXPECTED", expected);
+        command.env("ORBIT_UPDATE_EXPECTED", expected);
     }
     let spawned = command
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -860,16 +818,21 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
         use std::os::unix::process::CommandExt;
         let mut command = Command::new("sh");
         if let Some(expected) = expected {
-            command.env("HERDR_APP_UPDATE_EXPECTED", expected);
+            command.env("ORBIT_UPDATE_EXPECTED", expected);
         }
         command
             .arg("-c")
             .arg(script)
             .arg(std::process::id().to_string());
-        if bundle && let Some(value) = std::env::var_os("HERDR_APP_NO_UPDATE") {
-            let mut assignment = std::ffi::OsString::from("HERDR_APP_NO_UPDATE=");
-            assignment.push(value);
-            command.arg("--env").arg(assignment);
+        if bundle {
+            for key in ["ORBIT_NO_UPDATE", "ORBIT_RELEASES_URL"] {
+                if let Some(value) = std::env::var_os(key) {
+                    let mut assignment = std::ffi::OsString::from(key);
+                    assignment.push("=");
+                    assignment.push(value);
+                    command.arg("--env").arg(assignment);
+                }
+            }
         }
         command.arg(target)
             .stdin(Stdio::null())
@@ -907,10 +870,10 @@ fn take_update_marker(path: &Path, automatic: bool) -> Option<bool> {
 /// Cores before 0.1.5 lack `--version`: they keep their same-generation update
 /// path. A core a package manager owns is left alone.
 pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
-    if !after_update_allowed(upstream_update_disabled()) {
+    let Some(releases) = releases() else {
         let _ = std::fs::remove_file(marker());
         return;
-    }
+    };
     let Some(update_core) = take_update_marker(&marker(), automatic_updates()) else { return };
     #[cfg(windows)]
     if let Some(root) = root() {
@@ -936,7 +899,9 @@ pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
             }
             core.updating = true;
         }
-        let latest = latest_core(&releases()).map_err(|e| tracing::warn!("core release check after app update: {e}")).ok();
+        let latest = latest_core(&releases)
+            .map_err(|e| tracing::warn!("core release check after app update: {e}"))
+            .ok();
         if !automatic_updates() {
             CORE.lock().unwrap().updating = false;
             return;
@@ -960,10 +925,6 @@ pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
             }
         }
     });
-}
-
-fn after_update_allowed(disabled: bool) -> bool {
-    !disabled
 }
 
 fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
@@ -1183,54 +1144,80 @@ mod tests {
     }
 
     #[test]
-    fn update_checks_require_an_enabled_release_source() {
-        for disabled in [false, true] {
-            for release in [false, true] {
-                for releases_url in [false, true] {
-                    let expected = !disabled && (release || releases_url);
-                    assert_eq!(should_check_updates(disabled, release, releases_url), expected);
-                }
+    fn app_update_requires_orbit_release_url() {
+        const CASE: &str = "ORBIT_TEST_UPDATE_POLICY";
+        const URL: &str = "file:///nonexistent/orbit-test-releases";
+        if let Ok(case) = std::env::var(CASE) {
+            let enabled = matches!(case.as_str(), "opt_in" | "legacy_opt_out");
+            let off = (case == "opt_out").then_some("ORBIT_NO_UPDATE");
+            start();
+            let status = status();
+            assert_eq!(status["off_because"], serde_json::json!(off));
+            assert_eq!(status["checks"], enabled);
+            assert_eq!(status["checking"], false);
+            assert_eq!(background_updates_allowed(), enabled);
+            if !enabled {
+                assert_eq!(status["app"]["updates"], false);
+                assert!(check_now().is_err());
+                assert!(download().is_err());
+                assert!(!apply_on_startup());
+                assert!(!apply(Apply::Automatic).unwrap());
+                assert!(!apply(Apply::Explicit).unwrap());
             }
-        }
-    }
-
-    #[test]
-    fn upstream_update_flag_only_disables_for_trimmed_one() {
-        for flag in [None, Some(""), Some("0"), Some(" 0 "), Some("true"), Some(" 1 ")] {
-            assert_eq!(upstream_update_disabled_from(flag), flag == Some(" 1 "));
-        }
-        assert!(upstream_update_disabled_from(Some("1")));
-    }
-
-    #[test]
-    fn disabled_build_does_not_start_or_apply_updates() {
-        start_with(true);
-        assert!(after_update_allowed(false));
-        assert!(!after_update_allowed(true));
-        assert!(!UPDATER.state.lock().unwrap().checks);
-        assert!(!UPDATER.state.lock().unwrap().checking);
-        assert!(!apply_on_startup_with(true));
-        for apply in [Apply::Automatic, Apply::Explicit] { assert!(!apply_with(true, apply).unwrap()); }
-        let status = status_with(true);
-        assert_eq!(status["app"]["updates"], false);
-        assert_eq!(status["checks"], false);
-        assert_eq!(status["checking"], false);
-    }
-
-    #[test]
-    fn compile_time_disabled_build_does_not_start_or_apply_updates() {
-        if !upstream_update_disabled() {
             return;
         }
-        start();
-        assert!(!UPDATER.state.lock().unwrap().checks);
-        assert!(!UPDATER.state.lock().unwrap().checking);
-        assert!(!apply_on_startup());
-        for mode in [Apply::Automatic, Apply::Explicit] { assert!(!apply(mode).unwrap()); }
-        let status = status();
-        assert_eq!(status["app"]["updates"], false);
-        assert_eq!(status["checks"], false);
-        assert_eq!(status["checking"], false);
+
+        let work = std::env::temp_dir().join(format!("orbit-update-policy-{}", std::process::id()));
+        std::fs::create_dir(&work).unwrap();
+        let mut failures = Vec::new();
+        for (case, vars) in [
+            ("source", vec![]),
+            (
+                "release",
+                vec![("ORBIT_RELEASE", "1"), ("HERDR_APP_RELEASE", "1")],
+            ),
+            ("empty", vec![("ORBIT_RELEASES_URL", "")]),
+            ("legacy_url", vec![("HERDR_RELEASES_URL", URL)]),
+            ("opt_in", vec![("ORBIT_RELEASES_URL", URL)]),
+            (
+                "opt_out",
+                vec![("ORBIT_RELEASES_URL", URL), ("ORBIT_NO_UPDATE", "1")],
+            ),
+            (
+                "legacy_opt_out",
+                vec![("ORBIT_RELEASES_URL", URL), ("HERDR_APP_NO_UPDATE", "1")],
+            ),
+        ] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update::tests::app_update_requires_orbit_release_url",
+                ])
+                .env_clear()
+                .env("ORBIT_HOME", &work)
+                .env(CASE, case)
+                .envs(vars)
+                .output()
+                .unwrap();
+            if !output.status.success() {
+                failures.push(format!(
+                    "{case}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                ));
+            }
+        }
+        std::fs::remove_dir(&work).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn update_checks_require_an_enabled_release_source() {
+        for url in [None, Some(""), Some("  ")] {
+            assert_eq!(releases_from(url.map(String::from), false), None);
+        }
+        let url = Some("file:///tmp/orbit-releases".to_owned());
+        assert_eq!(releases_from(url.clone(), false), url);
+        assert_eq!(releases_from(url, true), None);
     }
 
     #[test]
@@ -1252,7 +1239,8 @@ mod tests {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "update::tests::managed_cores_report_new_releases_without_running_updates", "--nocapture"])
                 .env(CHILD, "1")
-                .env("HERDR_RELEASES_URL", format!("file://{}", root.display()))
+                .env("ORBIT_RELEASES_URL", format!("file://{}", root.display()))
+                .env_remove("ORBIT_NO_UPDATE")
                 .output().unwrap();
             std::fs::remove_dir_all(root).unwrap();
             assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -1262,7 +1250,7 @@ mod tests {
         for manager in ["nix", "homebrew", "mise", "system package manager"] {
             CORE.lock().unwrap().error = Some("an earlier update failed".into());
             set_core(Some("0.1.18".into()), Some(manager.into()));
-            check_core_from(&releases()).unwrap();
+            check_core_from(&releases().unwrap()).unwrap();
             assert_eq!(core().ready.as_deref(), Some("0.1.20"));
             update_core();
             let state = core();
@@ -1426,7 +1414,10 @@ mod tests {
     #[ignore = "downloads the current release; runs real codesign on isolated bundles"]
     fn macos_unpack_preserves_release_signature_and_prepares_dev_builds() {
         let version = env!("CARGO_PKG_VERSION");
-        let manifest: serde_json::Value = serde_json::from_str(&curl_text(&format!("{}/app/{version}/manifest.json", releases())).unwrap()).unwrap();
+        let releases =
+            releases().expect("set ORBIT_RELEASES_URL to the server hosting the signed release");
+        let metadata = curl_text(&format!("{releases}/app/{version}/manifest.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&metadata).unwrap();
         let work = std::env::temp_dir().join(format!("herdr-signature-test-{}", std::process::id()));
         let signed = work.join("signed");
         let reference = work.join("reference");

@@ -4984,7 +4984,7 @@ impl AppWindow {
             }
             "app.check_updates" | "app.download_update" => {
                 if crate::update::disabled_by_env() {
-                    return self.fail("updates are disabled by HERDR_APP_NO_UPDATE");
+                    return self.fail("updates are disabled by ORBIT_NO_UPDATE");
                 }
                 let result = if name == "app.check_updates" { crate::update::check_now() } else { crate::update::download() };
                 if let Err(error) = result {
@@ -4994,7 +4994,7 @@ impl AppWindow {
             "app.test_notification" => cx.show_system_notification(crate::alert::test_notification()),
             "app.update_core" => {
                 if crate::update::disabled_by_env() {
-                    return self.fail("updates are disabled by HERDR_APP_NO_UPDATE");
+                    return self.fail("updates are disabled by ORBIT_NO_UPDATE");
                 }
                 if crate::update::core().ready.is_none() && crate::update::core().error.is_none() {
                     return self.fail("herdr-core is up to date");
@@ -5040,7 +5040,7 @@ impl AppWindow {
                 let updating = name == "app.update";
                 if updating {
                     if crate::update::disabled_by_env() {
-                        return self.fail("updates are disabled by HERDR_APP_NO_UPDATE");
+                        return self.fail("updates are disabled by ORBIT_NO_UPDATE");
                     }
                     match crate::update::apply(crate::update::Apply::Explicit) {
                         Ok(true) => {}

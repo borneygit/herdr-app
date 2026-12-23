@@ -45,7 +45,7 @@ export const updatesPage = {
           this.followUpdateCheck(cx);
           cx.notify();
         });
-    const disabled = "Updates are turned off by HERDR_APP_NO_UPDATE.";
+    const disabled = "Updates are turned off by ORBIT_NO_UPDATE.";
     const ready = !u.off_because && a.updates && a.ready;
     const staged = !ready ? null : u.mode === "auto"
       ? `${ready} is ready. It installs when you quit or restart.`
@@ -58,7 +58,7 @@ export const updatesPage = {
     if (u.off_because) {
       app = [disabled, null];
     } else if (!a.updates) {
-      app = ["This build updates with git.", null];
+      app = [checks ? "In-app updates require an installed app." : "In-app updates require ORBIT_RELEASES_URL.", null];
     } else if (a.downloading) {
       app = [a.available ? `Downloading ${a.available}…` : "Downloading…", null];
     } else if (a.available || a.error) {

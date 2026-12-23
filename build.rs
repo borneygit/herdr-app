@@ -97,7 +97,6 @@ fn embed_assets(base: &Path) {
 
 fn main() {
     let base = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    println!("cargo:rerun-if-env-changed=HERDR_DISABLE_UPSTREAM_UPDATE");
     println!("cargo:rerun-if-env-changed=ORBIT_SEALED");
     embed(&base, "defaults/mods", "DEFAULT_MODS", "default_mods.rs");
     embed(&base, "defaults/icons", "DEFAULT_ICONS", "default_icons.rs");

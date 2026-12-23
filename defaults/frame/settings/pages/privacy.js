@@ -51,7 +51,9 @@ export const privacyPage = {
       this.row(
           t,
           "What we send",
-          s && !s.sends ? "This build never sends: it's built from source. You can still see what a release would send." : "Exactly what leaves your computer, word for word.",
+          s && !s.enabled ? "Usage data sharing is off." : s && !s.sends
+            ? "Sending requires ORBIT_TELEMETRY_URL. You can still preview reports collected on this device."
+            : "Exactly what leaves your computer, word for word.",
           this.button(t, "st-telemetry-show", this.showData ? "Hide" : "Show", (_e, cx) => {
             this.showData = !this.showData;
             cx.notify();

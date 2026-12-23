@@ -10,10 +10,8 @@
 //! never waits on anything, and every error just loses data.
 //!
 //! On unless settings.json says `"telemetry": false` (that also deletes the
-//! id and anything not sent yet). `DO_NOT_TRACK`, `HERDR_TELEMETRY=0` and CI
-//! turn it off for one run. Only release builds (`HERDR_APP_RELEASE`) send,
-//! or a build pointed at a test server with `HERDR_TELEMETRY_URL`: a build
-//! from source and the sandbox collect and show, but never send.
+//! id and anything not sent yet). `DO_NOT_TRACK`, `ORBIT_TELEMETRY=0` and CI
+//! turn it off for one run. Uploading requires an explicit `ORBIT_TELEMETRY_URL`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,7 +23,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const VERSION: u32 = 1;
-const ENDPOINT: &str = "https://telemetry.herdr.dev/v1/report";
 /// Frozen reports older than this are dropped unsent.
 const KEEP_DAYS: i64 = 7;
 const TICK: Duration = Duration::from_secs(30);
@@ -85,24 +82,50 @@ fn env_off() -> Option<&'static str> {
 }
 
 fn read_env_off() -> Option<&'static str> {
-    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let truthy = |v: String| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
-    if set("DO_NOT_TRACK").is_some_and(truthy) {
-        return Some("DO_NOT_TRACK");
-    }
-    if set("HERDR_TELEMETRY").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")) {
-        return Some("HERDR_TELEMETRY");
-    }
-    const CI: &[&str] = &["CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "BUILDKITE", "JENKINS_URL", "TEAMCITY_VERSION"];
-    CI.iter().any(|k| set(k).is_some()).then_some("CI")
+    env_off_from(|key| std::env::var(key).ok())
 }
 
-/// Where reports go, if this build sends at all.
-fn endpoint() -> Option<String> {
-    match std::env::var("HERDR_TELEMETRY_URL").ok().filter(|u| !u.is_empty()) {
-        Some(url) => Some(url),
-        None => option_env!("HERDR_APP_RELEASE").map(|_| ENDPOINT.to_owned()),
+fn env_off_from(get: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    const CI: &[&str] = &[
+        "CI",
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "CIRCLECI",
+        "BUILDKITE",
+        "JENKINS_URL",
+        "TEAMCITY_VERSION",
+    ];
+    privacy_opt_out_from(&get).or_else(|| {
+        CI.iter()
+            .any(|k| get(k).is_some_and(|v| !v.trim().is_empty()))
+            .then_some("CI")
+    })
+}
+
+/// Explicit privacy opt-outs also apply to feedback, which is sent on demand.
+pub(crate) fn privacy_opt_out_from(get: &impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    if get("DO_NOT_TRACK")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return Some("DO_NOT_TRACK");
     }
+    get("ORBIT_TELEMETRY")
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .then_some("ORBIT_TELEMETRY")
+}
+
+/// Where reports go when an endpoint is configured and uploads are allowed.
+fn endpoint() -> Option<String> {
+    endpoint_from(|key| std::env::var(key).ok())
+}
+
+fn endpoint_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get("ORBIT_TELEMETRY_URL").filter(|url| !url.trim().is_empty() && env_off_from(get).is_none())
 }
 
 pub fn collecting() -> bool {
@@ -616,12 +639,13 @@ impl Worker {
             Vec::new()
         };
         let last = on.then(|| std::fs::read_to_string(dir().join("last-sent.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())).flatten();
+        let endpoint = if on { endpoint() } else { None };
         let status = json!({
             "enabled": on,
             "setting": SETTING.load(Ordering::Relaxed),
             "off_because": env_off(),
-            "sends": endpoint().is_some(),
-            "endpoint": endpoint().unwrap_or_else(|| ENDPOINT.to_owned()),
+            "sends": endpoint.is_some(),
+            "endpoint": endpoint.unwrap_or_default(),
             "draft": self.install.as_ref().filter(|_| on).map(|i| self.day.report(i)),
             "queued": queued,
             "last_sent": last,
@@ -699,6 +723,110 @@ fn post(url: &str, body: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_endpoint_is_always_a_string() {
+        const CASE: &str = "ORBIT_TEST_TELEMETRY_STATUS";
+        const URL: &str = "http://127.0.0.1:9/report";
+        if let Ok(case) = std::env::var(CASE) {
+            set_setting(case != "settings_off");
+            Worker::new().publish();
+
+            let status = status();
+            let sends = case == "enabled";
+            assert_eq!(
+                status["enabled"],
+                !matches!(case.as_str(), "settings_off" | "env_off")
+            );
+            assert_eq!(status["sends"], sends);
+            assert_eq!(
+                status["endpoint"].as_str(),
+                Some(if sends { URL } else { "" }),
+                "{case}: {status}"
+            );
+            return;
+        }
+
+        let home =
+            std::env::temp_dir().join(format!("orbit-telemetry-status-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let mut failures = Vec::new();
+        for case in ["unset", "settings_off", "env_off", "enabled"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "telemetry::tests::published_endpoint_is_always_a_string",
+                ])
+                .env_clear()
+                .env("ORBIT_HOME", &home)
+                .env(CASE, case);
+            if case != "unset" {
+                command.env("ORBIT_TELEMETRY_URL", URL);
+            }
+            if case == "env_off" {
+                command.env("ORBIT_TELEMETRY", "0");
+            }
+            let output = command.output().unwrap();
+            if !output.status.success() {
+                failures.push(format!(
+                    "{case}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+        std::fs::remove_dir(&home).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn upload_requires_orbit_telemetry_url_and_respects_opt_outs() {
+        const URL: &str = "http://127.0.0.1:9/report";
+        let mut failures = Vec::new();
+        for (vars, reason, target) in [
+            (vec![], None, None),
+            (
+                vec![("ORBIT_RELEASE", "1"), ("HERDR_APP_RELEASE", "1")],
+                None,
+                None,
+            ),
+            (vec![("ORBIT_TELEMETRY_URL", "")], None, None),
+            (vec![("HERDR_TELEMETRY_URL", URL)], None, None),
+            (
+                vec![("ORBIT_TELEMETRY_URL", URL), ("HERDR_TELEMETRY", "0")],
+                None,
+                Some(URL),
+            ),
+            (
+                vec![("ORBIT_TELEMETRY_URL", URL), ("ORBIT_TELEMETRY", "0")],
+                Some("ORBIT_TELEMETRY"),
+                None,
+            ),
+            (
+                vec![("ORBIT_TELEMETRY_URL", URL), ("DO_NOT_TRACK", "1")],
+                Some("DO_NOT_TRACK"),
+                None,
+            ),
+            (
+                vec![("ORBIT_TELEMETRY_URL", URL), ("GITHUB_ACTIONS", "true")],
+                Some("CI"),
+                None,
+            ),
+        ] {
+            let get = |key: &str| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).into())
+            };
+            let actual_reason = env_off_from(get);
+            let actual_endpoint = endpoint_from(get);
+            if (actual_reason, actual_endpoint.as_deref()) != (reason, target) {
+                failures.push(format!("{vars:?}: expected {reason:?}, {target:?}, got {actual_reason:?}, {actual_endpoint:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 
     #[test]
     fn dates_are_utc_calendar_days() {

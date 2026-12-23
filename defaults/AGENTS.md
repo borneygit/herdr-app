@@ -1107,13 +1107,15 @@ What's about the user, never a look:
   precedence as fonts.
 - `appearance`: `"light"` or `"dark"` always; absent, the system's. A layout
   with a light and a dark theme shows the matching one.
-- `updates`: `"auto"` (default) checks hourly, downloads and stages app updates,
-  and installs them on quit, on Restart to update, or on the next launch after
-  a crash. The first launch after the swap updates herdr-core within the same
+- `updates`: In-app release checks require `ORBIT_RELEASES_URL` in the app's
+  launch environment. With a server configured, `"auto"` (default) checks hourly,
+  downloads and stages app updates, and installs them on quit, on Restart to
+  update, or on the next launch after a crash. The first launch after the swap
+  updates herdr-core within the same
   generation and keeps its terminals running. `"notify"` checks hourly and
   offers Download when an app update is available. `"off"` checks only on
   Check now or `app.check_updates`. In both modes, choose Download and then Restart
-  to update. Core updates are manual. A nonempty `HERDR_APP_NO_UPDATE` value
+  to update. Core updates are manual. A nonempty `ORBIT_NO_UPDATE` value
   other than `0` or `false` overrides the setting and disables in-app updates.
   On macOS, Finder and Dock launches don’t inherit shell environment variables.
   Set `"updates": "off"` in `settings.json` for GUI installs, including Homebrew casks.
@@ -1183,13 +1185,16 @@ What's about the user, never a look:
   scrollback — never on the alternate screen (editors, pagers) — and
   drags to move through it.
 - `telemetry`: `false` stops anonymous usage data and deletes what wasn't
-  sent (on when absent; Settings → Privacy shows each report word for
-  word, and `telemetry()` in mods). Once a day the app sends counts:
+  sent. When absent, local collection is on, and Settings → Privacy and
+  `telemetry()` show each report. The app sends daily reports only with an
+  explicit `ORBIT_TELEMETRY_URL`. Reports contain counts:
   version, OS, which known agents ran, how many spaces, tabs and
   terminals, which layouts, shipped mods and commands were used. Never
   terminal content, names of files, folders, spaces or the person's own
-  mods; nothing from herdr-core. `DO_NOT_TRACK=1` or `HERDR_TELEMETRY=0`
-  turns it off for one run. A build from source never sends.
+  mods; nothing from herdr-core. `DO_NOT_TRACK=1` or `ORBIT_TELEMETRY=0`
+  turns it off for one run, as does running in CI.
+  Person-reviewed feedback requires `ORBIT_FEEDBACK_URL` and also honors
+  `DO_NOT_TRACK` and `ORBIT_TELEMETRY=0`.
 
 ## Programs: `programs.json`
 

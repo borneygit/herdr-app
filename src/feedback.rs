@@ -6,11 +6,14 @@ use std::path::PathBuf;
 pub const MAX_IMAGES: usize = 3;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
-const ENDPOINT: &str = "https://telemetry.herdr.dev/v1/feedback";
-
 fn endpoint() -> Option<String> {
-    std::env::var("HERDR_FEEDBACK_URL").ok().filter(|u| !u.is_empty())
-        .or_else(|| option_env!("HERDR_APP_RELEASE").map(|_| ENDPOINT.to_owned()))
+    endpoint_from(|key| std::env::var(key).ok())
+}
+
+fn endpoint_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get("ORBIT_FEEDBACK_URL").filter(|url| {
+        !url.trim().is_empty() && crate::telemetry::privacy_opt_out_from(&get).is_none()
+    })
 }
 
 pub fn draft(message: &str, email: &str, images: usize, from: &str, layout: &str) -> Value {
@@ -116,7 +119,9 @@ pub async fn send(body: Value, shots: Vec<String>) -> Result<(), String> {
         return Err("Up to 3 screenshots.".into());
     }
     let files = shots.iter().map(|s| shot_file(s)).collect::<Result<Vec<_>, _>>()?;
-    let url = endpoint().ok_or("This build was made from source and doesn't send feedback. Use a release build.")?;
+    let url = endpoint().ok_or(
+        "Feedback requires ORBIT_FEEDBACK_URL and uploads must be allowed by the launch environment.",
+    )?;
     let (tx, rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
         let result = post(&url, &body.to_string(), &files);
@@ -167,6 +172,42 @@ fn post(url: &str, body: &str, files: &[PathBuf]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_requires_orbit_feedback_url_and_respects_opt_outs() {
+        const URL: &str = "http://127.0.0.1:9/feedback";
+        let mut failures = Vec::new();
+        for (vars, expected) in [
+            (vec![], None),
+            (
+                vec![("ORBIT_RELEASE", "1"), ("HERDR_APP_RELEASE", "1")],
+                None,
+            ),
+            (vec![("ORBIT_FEEDBACK_URL", "")], None),
+            (vec![("HERDR_FEEDBACK_URL", URL)], None),
+            (vec![("ORBIT_FEEDBACK_URL", URL)], Some(URL)),
+            (
+                vec![("ORBIT_FEEDBACK_URL", URL), ("ORBIT_TELEMETRY", "0")],
+                None,
+            ),
+            (
+                vec![("ORBIT_FEEDBACK_URL", URL), ("DO_NOT_TRACK", "1")],
+                None,
+            ),
+        ] {
+            let get = |key: &str| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).into())
+            };
+            let actual = endpoint_from(get);
+            if actual.as_deref() != expected {
+                failures.push(format!("{vars:?}: expected {expected:?}, got {actual:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn payload_is_text_only_and_custom_layouts_are_hidden() {
         let body = draft("  broken  ", "  ", 2, "agent", "private-layout");

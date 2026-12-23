@@ -2039,17 +2039,29 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         ("notify", "downloading", false, "Downloading 0.1.1…"),
         ("notify", "failed", false, "Try again"),
         ("notify", "ready", false, "Restart to update"),
-        ("off", "source", true, "Updates are turned off by HERDR_APP_NO_UPDATE."),
+        (
+            "auto",
+            "source",
+            false,
+            "In-app updates require ORBIT_RELEASES_URL.",
+        ),
+        (
+            "off",
+            "source",
+            true,
+            "Updates are turned off by ORBIT_NO_UPDATE.",
+        ),
     ] {
         let mut p = props();
         p["section"] = json!("updates");
         let mut u = updates(app, "current");
         u["mode"] = json!(mode);
         u["checked"] = Value::Null;
-        u["off_because"] = json!(disabled.then_some("HERDR_APP_NO_UPDATE"));
+        u["off_because"] = json!(disabled.then_some("ORBIT_NO_UPDATE"));
         let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap();
         assert!(tree.contains(expected), "updates/{mode}/{app}: {tree}");
-        assert_eq!(tree.contains("st-check-updates"), !disabled, "{tree}");
+        assert_eq!(tree.contains("st-check-updates"), app != "source", "{tree}");
+        assert_eq!(tree.contains("st-updates"), app != "source", "{tree}");
         assert!(!tree.contains("Check your connection"), "no metadata check failed: {tree}");
     }
     eprintln!("settings cases: {:?}", start.elapsed());
