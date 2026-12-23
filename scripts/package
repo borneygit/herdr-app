@@ -50,7 +50,7 @@ for notice in LICENSE THIRD-PARTY-NOTICES; do
   [[ -s $notice ]] || { echo "package: $notice is missing or empty" >&2; exit 1; }
 done
 # Keep any caller-supplied ORBIT_SEALED in the build environment.
-ORBIT_RELEASE=1 cargo build --release --locked ${triple:+--target "$triple"}
+cargo build --release --locked ${triple:+--target "$triple"}
 
 if [[ $os == linux ]]; then export TMPDIR=${TMPDIR:-/var/tmp}; fi
 work=$(mktemp -d)

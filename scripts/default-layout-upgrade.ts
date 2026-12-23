@@ -15,6 +15,7 @@ delete baseEnv.HERDR_APP_HOME;
 delete baseEnv.HERDR_APP_SANDBOX;
 delete baseEnv.HERDR_APP_BIN;
 let binary = released;
+let running: string | null = null;
 
 function sandboxEnv() {
   // Herdr 0.1.18 reads HERDR_APP_HOME. The sandbox tracks both binaries by ORBIT_HOME.
@@ -67,9 +68,80 @@ async function until(check: () => Promise<void>) {
     }
   }
 }
-function start(next: string) {
+function hcReader(stdout: ReadableStream<Uint8Array>) {
+  const reader = stdout.getReader();
+  let pending = Buffer.alloc(0);
+  return async (end: (buffer: Buffer) => number) => {
+    let length = end(pending);
+    while (length === 0 || pending.length < length) {
+      const { done, value } = await reader.read();
+      assert(!done, "hc connect closed before a complete reply");
+      pending = Buffer.concat([pending, value]);
+      length = end(pending);
+    }
+    const reply = pending.subarray(0, length);
+    pending = pending.subarray(length);
+    return reply;
+  };
+}
+
+async function mirrorHcDoc(from: string, to: string) {
+  const hc = Bun.spawn(["scripts/sandbox", "hc", "connect"], {
+    env: sandboxEnv(), stdin: "pipe", stdout: "pipe", stderr: "inherit",
+    signal: AbortSignal.timeout(10_000),
+  });
+  const readReply = hcReader(hc.stdout);
+  let id = 0;
+  async function call(method: string, params: object) {
+    const requestId = id++;
+    const payload = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }));
+    let reply: Buffer;
+    if (method === "hello") {
+      hc.stdin.write(Buffer.concat([payload, Buffer.from("\n")]));
+      await hc.stdin.flush();
+      reply = await readReply(buffer => buffer.indexOf(0x0a) + 1);
+    } else {
+      // Channel 0, kind 0, then the little-endian payload length.
+      const header = Buffer.alloc(9);
+      header.writeUInt32LE(payload.length, 5);
+      hc.stdin.write(Buffer.concat([header, payload]));
+      await hc.stdin.flush();
+      const response = await readReply(() => 9);
+      assert(response.readUInt32LE(0) === 0 && response[4] === 0, "expected an hc JSON-RPC frame");
+      const length = response.readUInt32LE(5);
+      assert(length > 0, "empty hc JSON-RPC frame");
+      reply = await readReply(() => length);
+    }
+    const message = JSON.parse(reply.toString());
+    assert.equal(message.id, requestId, method + " reply ID");
+    assert(!message.error, method + ": " + JSON.stringify(message.error));
+    return message.result;
+  }
+
+  try {
+    await call("hello", { framed: true });
+    const source = await call("doc.get", { name: from });
+    const target = await call("doc.get", { name: to });
+    assert(Object.hasOwn(source, "value"), "missing value for " + from);
+    assert(Number.isSafeInteger(target.version), "missing or invalid version for " + to);
+    if (source.value !== null) {
+      await call("doc.set", { name: to, version: target.version, value: source.value });
+    }
+  } finally {
+    hc.stdin.end();
+    hc.kill();
+    await hc.exited;
+  }
+}
+
+async function start(next: string) {
+  if (running !== null && running !== next) {
+    if (isRunning()) await stop();
+    await mirrorHcDoc(running === released ? "herdr-app" : "orbit", next === released ? "herdr-app" : "orbit");
+  }
   binary = next;
   sandbox("restart");
+  running = next;
 }
 function shown() {
   const status = JSON.parse(sandbox("status"));
@@ -86,17 +158,20 @@ function assertPinned(address: string) {
   const record = JSON.parse(sandbox("hc", "get", address, "--json"));
   assert.equal(record.labels["herdr.pinned"], "1");
 }
+function isRunning() {
+  return Bun.spawnSync([binary, "status"], {
+    env: sandboxEnv(), stdout: "ignore", stderr: "ignore",
+  }).exitCode === 0;
+}
 async function stop() {
   run("window.close");
-  await until(async () => assert.notEqual(Bun.spawnSync([binary, "status"], {
-    env: sandboxEnv(), stdout: "ignore", stderr: "ignore",
-  }).exitCode, 0));
+  await until(async () => assert(!isRunning()));
 }
 
 try {
   await mkdir(home, { recursive: true });
   await write("shared.json", { "frame.welcomed": "skipped" });
-  start(released);
+  await start(released);
   const argv = ["sh", "-c", "printf '\\033]7501;state=working:app=codex\\033\\\\'; exec sleep 10000"];
   const first = run("space.new", { name: "Files", argv });
   await until(async () => assert.equal(shown().space, first.space));
@@ -140,7 +215,7 @@ try {
   shared["space.colors"][second.space] = "#8b5cf6";
   await write("shared.json", shared);
 
-  start(candidate);
+  await start(candidate);
   await until(async () => {
     assert.equal(shown().space, second.space);
     await hasPanel("changes");
@@ -170,7 +245,7 @@ try {
   run("terminal.pin", { terminal: pendingPin, pinned: false });
   const pinLabel = () => JSON.parse(sandbox("hc", "get", pendingPin, "--json")).labels?.["herdr.pinned"];
   await until(async () => assert(!pinLabel()));
-  start(candidate);
+  await start(candidate);
   await until(async () => assert.equal(shown().space, second.space));
   assert.deepEqual(await pendingPins(), []);
   assert(!pinLabel());
@@ -186,7 +261,7 @@ try {
   });
   const newTabs = await panelChoices();
 
-  start(released);
+  await start(released);
   await until(() => hasPanel("files"));
   assert.equal((await read("layouts/main.json")).preview, undefined);
   assert.equal(await file("layouts/main-edited.json").exists(), false);
@@ -199,7 +274,7 @@ try {
   sandbox("hc", "machine", "add", "--name", "offline", "--via", "sh -c", "--session", offlineSession);
 
   for (let restart = 0; restart < 3; restart++) {
-    start(candidate);
+    await start(candidate);
     await until(async () => {
       assert.equal(shown().space, first.space);
       await hasPanel("files");
@@ -218,7 +293,7 @@ try {
     assert.equal((await clicks().catch(() => ({}))).sidebar, undefined);
     assert.deepEqual(await panelChoices(), { ...newTabs, [first.space]: null });
   });
-  start(candidate);
+  await start(candidate);
   await until(async () => assert.equal(shown().space, first.space));
   assert.deepEqual(await panelChoices(), { ...newTabs, [first.space]: null });
   assert.deepEqual(await store("tabs"), oldTabs);
@@ -229,7 +304,7 @@ try {
   await stop();
   const editedCandidate = { ...await read("layouts/main.json"), padding: 31 };
   await write("layouts/main.json", editedCandidate);
-  start(released);
+  await start(released);
   await until(async () => {
     shown();
     assert.deepEqual(await read("layouts/main-edited.json"), editedCandidate);
@@ -238,7 +313,7 @@ try {
   await stop();
   const editedRelease = { ...await read("layouts/main.json"), padding: 37 };
   await write("layouts/main.json", editedRelease);
-  start(candidate);
+  await start(candidate);
   await until(async () => {
     shown();
     assert.deepEqual(await read("layouts/main-edited-2.json"), editedRelease);
@@ -250,7 +325,7 @@ try {
   const reordered = await read("layouts/main.json");
   reordered.options = Object.fromEntries(Object.entries(reordered.options).reverse());
   await write("layouts/main.json", reordered);
-  start(candidate);
+  await start(candidate);
   await until(async () => {
     shown();
     const editedOptions = (await read("layouts/main-edited-3.json")).options;
@@ -296,7 +371,7 @@ try {
   await write("settings.json", prefs);
   await write("shared.json", { ...await read("shared.json"), layout: "personal", "startup.seed": "saved" });
 
-  start(candidate);
+  await start(candidate);
   await until(async () => {
     assert.equal(JSON.parse(sandbox("status")).layout, "personal");
     assert.deepEqual((await read("shared.json"))["startup.probe"], {

@@ -1,13 +1,10 @@
-# Installs the Orbit app on Windows, and herdr-core if there's none yet:
+# Installs the Orbit app on Windows from the required ORBIT_RELEASES_URL.
+# HERDR_RELEASES_URL optionally overrides the herdr-core release server.
 #
-#   powershell -c "irm https://releases.herdr.dev/app/install.ps1 | iex"
-#
-# The app into %LOCALAPPDATA%\Programs\orbit (added to your PATH for
-# `orbit`), Orbit in the Start menu. The core, with its own installer,
-# only if none is there yet. Orbit can update the core if you configure a
-# release server. Running this installer again updates the app (an open one
-# keeps running until it quits). No admin needed. ORBIT_RELEASES_URL overrides
-# the installer download source.
+# The app goes into %LOCALAPPDATA%\Programs\orbit (added to your PATH for
+# `orbit`) and appears in the Start menu. The core uses its own installer
+# if none is there yet. Running this installer again updates Orbit (an open
+# instance keeps running until it quits). No admin needed.
 
 # Its own scope: under `irm | iex` it would otherwise set the caller's variables.
 & {
@@ -17,8 +14,6 @@ $ProgressPreference = "SilentlyContinue"
 # throw, not exit: under `irm | iex`, exit would close the person's window.
 function Fail($why) { throw "orbit: $why" }
 
-$releases = if ($env:ORBIT_RELEASES_URL) { $env:ORBIT_RELEASES_URL.TrimEnd("/") } else { "https://releases.herdr.dev" }
-$dir = Join-Path $env:LOCALAPPDATA "Programs\orbit"
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($arch -ne "AMD64") { Fail "no build for $arch Windows yet (x64 only)" }
 $target = "windows-x86_64"
@@ -28,6 +23,10 @@ if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue) -or -not (Test-Pat
     Fail "needs curl.exe and tar.exe (Windows 10 1803 or newer)"
 }
 
+$releases = if ($env:ORBIT_RELEASES_URL) { $env:ORBIT_RELEASES_URL.TrimEnd("/") } else { "" }
+if (-not $releases) { Fail "set ORBIT_RELEASES_URL to your Orbit release server URL" }
+
+$dir = Join-Path $env:LOCALAPPDATA "Programs\orbit"
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "orbit-install-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
@@ -95,13 +94,13 @@ try {
     $key.Close()
     if (($env:Path -split ";") -notcontains $dir) { $env:Path += ";$dir" }
 
-    # The core: installed only if there's none yet. One that's already there
-    # is left alone; the app updates it.
+    # Install herdr-core from its own release server only if it is missing.
     $core = Join-Path $env:LOCALAPPDATA "Programs\herdr-core\herdr-core.exe"
     if (-not (Test-Path $core) -and -not (Get-Command herdr-core -ErrorAction SilentlyContinue)) {
         try {
-            $env:HERDR_RELEASES_URL = $releases
-            Invoke-RestMethod "$releases/core/install.ps1" | Invoke-Expression
+            $coreReleases = if ($env:HERDR_RELEASES_URL) { $env:HERDR_RELEASES_URL.TrimEnd("/") } else { "https://releases.herdr.dev" }
+            $env:HERDR_RELEASES_URL = $coreReleases
+            Invoke-RestMethod "$coreReleases/core/install.ps1" | Invoke-Expression
         } catch {
             Write-Host "herdr-core didn't install; Orbit will offer it when it opens."
         }

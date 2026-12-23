@@ -35,7 +35,11 @@ class DistributionTests(unittest.TestCase):
 
     def run_script(self, script, os_name, arch, *args, **overrides):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS=os_name, TEST_ARCH=arch)
-        env.update(overrides)
+        for name, value in overrides.items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = value
         return subprocess.run(
             [str(ROOT / script), *args], cwd=ROOT, env=env,
             capture_output=True, text=True, check=False,
@@ -62,7 +66,9 @@ class DistributionTests(unittest.TestCase):
   shift
 done
 exit 97''')
-                result = self.run_script("distribution/install.sh", "Darwin", arch)
+                result = self.run_script(
+                    "distribution/install.sh", "Darwin", arch, ORBIT_RELEASES_URL="https://releases.example",
+                )
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Installing Orbit test for macos-x86_64", result.stdout)
                 self.assertIn("download is damaged", result.stderr)
@@ -72,7 +78,7 @@ exit 97''')
             with self.subTest(os_name=os_name):
                 result = self.run_script("distribution/install.sh", os_name, "x86_64")
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("/app/install.ps1 | iex", result.stderr)
+                self.assertIn('irm "$env:ORBIT_RELEASES_URL/app/install.ps1" | iex', result.stderr)
                 self.assertNotIn("unexpected download", result.stderr)
 
     def test_unknown_os_installer_names_it(self):
@@ -93,7 +99,9 @@ exit 97''')
   shift
 done
 exit 97''')
-                result = self.run_script("distribution/install.sh", "Darwin", "x86_64")
+                result = self.run_script(
+                    "distribution/install.sh", "Darwin", "x86_64", ORBIT_RELEASES_URL="https://releases.example",
+                )
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Installing Orbit test for macos-aarch64", result.stdout)
                 self.assertIn("download is damaged", result.stderr)
@@ -157,34 +165,41 @@ exit 22''')
         manifest.write_text(
             f'{{"version":"1.0.0","targets":{{"linux-x86_64":{{"url":"{releases}/{archive.name}","sha256":"{sha}"}}}}}}'
         )
-        core_log = self.bin / "core.log"
         core_installer = self.bin / "core-install.sh"
-        core_installer.write_text(f'printf "%s\\n" "$HERDR_RELEASES_URL" "$HC_INSTALL_DIR" > "{core_log}"\n')
-        self.stub("curl", f'''case "$2" in
-  "{releases}/app/latest.json") cp "{manifest}" "$4" ;;
-  "{releases}/{archive.name}?src=install") cp "{archive}" "$4" ;;
-  "{releases}/core/install.sh") cat "{core_installer}" ;;
-  *) exit 97 ;;
-esac''')
+        core_installer.write_text('printf "%s\\n" "$HERDR_RELEASES_URL" "$HC_INSTALL_DIR" > "$HOME/core.log"\n')
         # Limit PATH so a core installed on the test host cannot skip the fixture.
         for tool in ("sh", "tar", "mktemp", "tr", "sed", "cut", "rm", "mkdir", "mv", "ln", "cp", "cat"):
             (self.bin / tool).symlink_to(shutil.which(tool))
         checksum = "sha256sum" if shutil.which("sha256sum") else "shasum"
         (self.bin / checksum).symlink_to(shutil.which(checksum))
         installer = self.stub("install.sh", self.isolated_installer())
-        result = self.run_script(
-            installer, "Linux", "x86_64",
-            PATH=str(self.bin), HOME=str(home), XDG_DATA_HOME=str(data),
-            ORBIT_RELEASES_URL=releases, HERDR_RELEASES_URL="https://old.example",
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Orbit is installed", result.stdout)
-        self.assertEqual((home / ".local/bin/orbit").readlink(), data / "orbit/orbit")
-        self.assertEqual((data / "icons/hicolor/scalable/apps/orbit.svg").read_text(), "<svg/>")
-        desktop = (data / "applications/orbit.desktop").read_text().splitlines()
-        for line in ("Name=Orbit", f"Exec={home}/.local/bin/orbit", "Icon=orbit", "StartupWMClass=orbit"):
-            self.assertIn(line, desktop)
-        self.assertEqual(core_log.read_text().splitlines(), [releases, str(home / ".local/bin")])
+        for override, core_releases in (
+            (None, "https://releases.herdr.dev"),
+            ("https://core.example/", "https://core.example"),
+        ):
+            with self.subTest(core_releases=core_releases):
+                shutil.rmtree(home, ignore_errors=True)
+                self.stub("curl", f'''case "$2" in
+  "{releases}/app/latest.json") cp "{manifest}" "$4" ;;
+  "{releases}/{archive.name}?src=install") cp "{archive}" "$4" ;;
+  "{core_releases}/core/install.sh") cat "{core_installer}" ;;
+  *) exit 97 ;;
+esac''')
+                result = self.run_script(
+                    installer, "Linux", "x86_64",
+                    PATH=str(self.bin), HOME=str(home), XDG_DATA_HOME=str(data),
+                    ORBIT_RELEASES_URL=releases, HERDR_RELEASES_URL=override,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Orbit is installed", result.stdout)
+                self.assertEqual((home / ".local/bin/orbit").readlink(), data / "orbit/orbit")
+                self.assertEqual((data / "icons/hicolor/scalable/apps/orbit.svg").read_text(), "<svg/>")
+                desktop = (data / "applications/orbit.desktop").read_text().splitlines()
+                for line in ("Name=Orbit", f"Exec={home}/.local/bin/orbit", "Icon=orbit", "StartupWMClass=orbit"):
+                    self.assertIn(line, desktop)
+                self.assertEqual(
+                    (home / "core.log").read_text().splitlines(), [core_releases, str(home / ".local/bin")],
+                )
 
     def mac_installer(self, signature, status, verify_status=0):
         home = self.bin / "home"
@@ -235,7 +250,7 @@ printf 'dev PATH added' >> "$3"''')
         installer = self.bin / "install.sh"
         installer.write_text(script)
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS="Darwin",
-                   TEST_ARCH="arm64", HOME=str(home))
+                   TEST_ARCH="arm64", HOME=str(home), ORBIT_RELEASES_URL="https://releases.example")
         result = subprocess.run(["sh", str(installer)], cwd=ROOT, env=env,
                                 capture_output=True, text=True, check=False)
         if result.returncode == 0:
@@ -298,10 +313,22 @@ printf 'dev PATH added' >> "$3"''')
     def test_supported_installers_still_try_download(self):
         for os_name, arch in (("Darwin", "arm64"), ("Darwin", "x86_64"), ("Linux", "x86_64"), ("Linux", "aarch64")):
             with self.subTest(os=os_name, arch=arch):
-                result = self.run_script("distribution/install.sh", os_name, arch)
+                result = self.run_script(
+                    "distribution/install.sh", os_name, arch, ORBIT_RELEASES_URL="https://releases.example",
+                )
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("unexpected download", result.stderr)
                 self.assertNotIn("Intel Macs", result.stderr)
+
+    def test_installer_requires_orbit_releases_url(self) -> None:
+        curl_log = self.bin / "curl.log"
+        self.stub("curl", f'touch "{curl_log}"; exit 97')
+        for releases in (None, ""):
+            with self.subTest(releases=releases):
+                result = self.run_script("distribution/install.sh", "Linux", "x86_64", ORBIT_RELEASES_URL=releases)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("ORBIT_RELEASES_URL", result.stderr)
+                self.assertFalse(curl_log.exists())
 
     def test_packages_keep_full_notices_on_every_platform(self):
         checkout = self.bin / "checkout"
@@ -320,14 +347,14 @@ printf 'dev PATH added' >> "$3"''')
         release.mkdir(parents=True)
         for name in ("orbit", "orbit.exe"):
             (release / name).write_bytes(b"test binary")
-        self.stub("cargo", '[ "$ORBIT_RELEASE" = 1 ] && [ "$ORBIT_SEALED" = 1 ]')
+        self.stub("cargo", '[ -z "${ORBIT_RELEASE+x}" ] && [ "$ORBIT_SEALED" = 1 ]')
         for os_name, arch, target, prefix in (
             ("Linux", "x86_64", "linux-x86_64", "orbit"),
             ("Darwin", "arm64", "macos-aarch64", "Orbit.app/Contents/Resources"),
             ("MINGW64_NT", "x86_64", "windows-x86_64", "orbit"),
         ):
             with self.subTest(target=target):
-                result = self.run_script(checkout / "scripts/package", os_name, arch, ORBIT_SEALED="1", ORBIT_RELEASE="0")
+                result = self.run_script(checkout / "scripts/package", os_name, arch, ORBIT_SEALED="1", ORBIT_RELEASE=None)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 with tarfile.open(checkout / f"dist/orbit-{target}.tar.gz") as archive:
                     if os_name == "Darwin":

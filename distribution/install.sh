@@ -1,17 +1,14 @@
 #!/bin/sh
-# Installs the Orbit app, and herdr-core if there's none yet:
-#
-#   curl -fsSL https://releases.herdr.dev/app/install.sh | sh
+# Installs the Orbit app from the required ORBIT_RELEASES_URL.
+# HERDR_RELEASES_URL optionally overrides the herdr-core release server.
 #
 # Linux: the app into ~/.local/share/orbit, `orbit` in ~/.local/bin,
 # a launcher entry and icon. macOS: Orbit.app into ~/Applications, keeping
 # its release signature intact (ad hoc for unsigned/dev builds). The core, with its
-# own installer, into ~/.local/bin/herdr-core (and `hc`) only if none is
-# there yet; the app
-# keeps it current after that. Running it again updates the app.
+# own installer, goes into ~/.local/bin/herdr-core (and `hc`) only if
+# none is there yet. Running this installer again updates Orbit.
 set -eu
 
-releases=${ORBIT_RELEASES_URL:-https://releases.herdr.dev}
 bin="$HOME/.local/bin"
 
 say() { printf '%s\n' "$*"; }
@@ -23,7 +20,7 @@ need tar
 case "$(uname -s)" in
   Linux) os=linux ;;
   Darwin) os=macos ;;
-  MINGW* | MSYS* | CYGWIN*) fail "this installer is for Linux and macOS; on Windows, run this in PowerShell: irm $releases/app/install.ps1 | iex" ;;
+  MINGW* | MSYS* | CYGWIN*) fail 'this installer is for Linux and macOS; on Windows, run this in PowerShell: irm "$env:ORBIT_RELEASES_URL/app/install.ps1" | iex' ;;
   *) fail "no build for $(uname -s)" ;;
 esac
 case "$(uname -m)" in
@@ -39,6 +36,10 @@ if [ "$os" = macos ] && [ "$arch" = x86_64 ]; then
   fi
 fi
 target="$os-$arch"
+
+releases=${ORBIT_RELEASES_URL:-}
+releases=${releases%/}
+[ -n "$releases" ] || fail "set ORBIT_RELEASES_URL to your Orbit release server URL"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -134,10 +135,11 @@ else
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" 2>/dev/null || true
 fi
 
-# The core: installed only if there's none yet. One that's already there
-# (yours, or from a package manager) is left alone; the app updates it.
+# Install herdr-core from its own release server only if it is missing.
 if [ ! -e "$bin/herdr-core" ] && ! command -v herdr-core >/dev/null 2>&1; then
-  curl -fsSL "$releases/core/install.sh" | HC_INSTALL_DIR="$bin" HERDR_RELEASES_URL="$releases" sh || say "herdr-core didn't install; Orbit will offer it when it opens."
+  core_releases=${HERDR_RELEASES_URL:-https://releases.herdr.dev}
+  core_releases=${core_releases%/}
+  curl -fsSL "$core_releases/core/install.sh" | HC_INSTALL_DIR="$bin" HERDR_RELEASES_URL="$core_releases" sh || say "herdr-core didn't install; Orbit will offer it when it opens."
 fi
 
 say "Orbit is installed. Open it from your apps, or run: orbit"
