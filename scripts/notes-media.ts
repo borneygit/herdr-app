@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 
 const root = resolve(import.meta.dir, "..");
-const mediaDir = process.env.HERDR_NOTES_MEDIA_DIR || "/var/tmp/herdr-notes-media";
+const mediaDir = process.env.ORBIT_NOTES_MEDIA_DIR || "/var/tmp/orbit-notes-media";
 const limit = 1_500_000;
 export function version(value: string) {
   if (!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(value)) throw new Error("expected a version such as 0.1.7 (without v)");
@@ -80,23 +80,33 @@ async function clip(scene: string, v: string) {
   const script = join(root, "scripts/notes-clips", scene + ".sh");
   if (!await Bun.file(script).exists()) throw new Error(`unknown scene: ${scene}`);
   const name = `notes-clip-${scene}-${process.pid}`;
-  const sandboxRoot = `/var/tmp/herdr-app-${name}`;
-  const env = { ...process.env, HERDR_APP_SANDBOX: name, HERDR_APP_HOME: join(sandboxRoot, "home"), HERDR_APP_SANDBOX_USER_HOME: join(sandboxRoot, "user") };
-  const frames = await mkdtemp("/var/tmp/herdr-notes-frames-");
+  const sandboxRoot = `/var/tmp/orbit-${name}`;
+  const env: typeof process.env = {
+    ...process.env,
+    ORBIT_SANDBOX: name,
+    ORBIT_HOME: join(sandboxRoot, "home"),
+    ORBIT_SANDBOX_USER_HOME: join(sandboxRoot, "user"),
+  };
+  delete env.HERDR_APP_HOME;
+  delete env.HERDR_APP_SANDBOX;
+  delete env.HERDR_APP_SANDBOX_USER_HOME;
+  delete env.HERDR_NOTES_POINTER_FILE;
+  const frames = await mkdtemp("/var/tmp/orbit-notes-frames-");
   const pointerFile = join(frames, "pointer.json");
-  const crop = (await Bun.$`bash ${script} crop`.cwd(root).quiet().text()).trim();
+  const crop = (await Bun.$`bash ${script} crop`.cwd(root).env(env).quiet().text()).trim();
   if (!/^\d+:\d+:\d+:\d+$/.test(crop)) throw new Error("scene crop must be width:height:x:y");
   const pointers: { x: number; y: number; cursor: string }[] = [];
   const sandbox = join(root, "scripts/sandbox");
+  const orbit = env.ORBIT_BIN || join(root, "target/debug/orbit");
   let action: ReturnType<typeof Bun.spawn> | undefined;
   try {
     await run(["bash", sandbox, "up"], env);
     await run(["bash", script, "setup"], env);
-    action = Bun.spawn(["bash", script, "play"], { cwd: root, env: { ...env, HERDR_NOTES_POINTER_FILE: pointerFile }, stdout: "inherit", stderr: "inherit" });
+    action = Bun.spawn(["bash", script, "play"], { cwd: root, env: { ...env, ORBIT_NOTES_POINTER_FILE: pointerFile }, stdout: "inherit", stderr: "inherit" });
     const start = performance.now();
     for (let i = 0; i < 60; i++) {
       await Bun.sleep(Math.max(0, start + i * 1000 / 12 - performance.now()));
-      await run([join(root, "target/debug/herdr-app"), "shot", join(frames, `${String(i).padStart(3, "0")}.png`)], env);
+      await run([orbit, "shot", join(frames, `${String(i).padStart(3, "0")}.png`)], env);
       pointers.push(await Bun.file(pointerFile).exists() ? await Bun.file(pointerFile).json() : { x: 650, y: 400, cursor: "arrow" });
     }
     if (performance.now() - start > 5500) throw new Error("capture fell behind 12 fps; close other workloads and retry");

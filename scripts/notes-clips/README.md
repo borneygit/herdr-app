@@ -22,8 +22,8 @@ click, hold/release keys, press/lift mouse); one XTest connection preserves
 modifiers and smooth pointer movement. Coordinates are relative to the
 1280×820 app window. Inspect the generated clip before uploading.
 
-Output: `/var/tmp/herdr-notes-media/<version>/<scene>.webp`.
-Override the base with `HERDR_NOTES_MEDIA_DIR`. Launch the app with that
+Output: `/var/tmp/orbit-notes-media/<version>/<scene>.webp`.
+Override the base with `ORBIT_NOTES_MEDIA_DIR`. Launch the app with that
 same variable to preview CHANGELOG images pointing at the final URLs:
 `https://media.herdr.dev/<version>/<scene>.webp`. No CHANGELOG rewrite needed.
 

@@ -4,7 +4,7 @@ sandbox() { bash scripts/sandbox "$@"; }
 case ${1:?setup, play or crop} in
   crop) echo '960:488:320:0' ;;
   setup)
-    scene_home="$HERDR_APP_SANDBOX_USER_HOME"
+    scene_home="$ORBIT_SANDBOX_USER_HOME"
     project="$scene_home/projects/website"
     bun -e '
       import { mkdir } from "node:fs/promises";

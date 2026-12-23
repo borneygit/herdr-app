@@ -168,7 +168,7 @@ fn all() -> Vec<Note> {
 }
 
 fn media_path(url: &str) -> std::path::PathBuf {
-    let preview = std::env::var_os("HERDR_NOTES_MEDIA_DIR").is_some()
+    let preview = std::env::var_os("ORBIT_NOTES_MEDIA_DIR").is_some()
         && local_media_path(url, std::path::Path::new("")).is_some();
     path(if preview { "update-notes-preview" } else { "update-notes-media" }).join(crate::update::sha256(url.as_bytes()))
 }
@@ -183,7 +183,7 @@ fn local_media_path(url: &str, dir: &std::path::Path) -> Option<std::path::PathB
 }
 
 fn preview_media(url: &str) -> bool {
-    let Some(dir) = std::env::var_os("HERDR_NOTES_MEDIA_DIR") else { return false };
+    let Some(dir) = std::env::var_os("ORBIT_NOTES_MEDIA_DIR") else { return false };
     let Some(local) = local_media_path(url, std::path::Path::new(&dir)) else { return false };
     let file = media_path(url);
     let _ = std::fs::create_dir_all(path("update-notes-preview"));
@@ -391,6 +391,42 @@ mod tests {
         assert_eq!(local_media_path("https://media.herdr.dev/0.1.4/peek.webp", dir), Some(dir.join("0.1.4/peek.webp")));
         for url in ["https://example.com/0.1.4/peek.webp", "https://media.herdr.dev/../peek.webp", "https://media.herdr.dev/0.1.4/a/b.webp", "https://media.herdr.dev/0.1.4/%2e%2e", "https://media.herdr.dev/0.1.4/a.webp?query"] {
             assert!(local_media_path(url, dir).is_none());
+        }
+    }
+    #[test]
+    fn media_path_uses_only_orbit_notes_media_dir() {
+        const PROBE: &str = "ORBIT_TEST_NOTES_MEDIA_PATH";
+        const URL: &str = "https://media.herdr.dev/0.1.4/peek.webp";
+
+        if let Ok(expected) = std::env::var(PROBE) {
+            assert_eq!(media_path(URL).parent(), Some(path(&expected).as_path()));
+            println!("checked notes media path");
+            return;
+        }
+
+        // Subprocesses keep environment overrides isolated from parallel tests.
+        for (key, expected) in [
+            ("ORBIT_NOTES_MEDIA_DIR", "update-notes-preview"),
+            ("HERDR_NOTES_MEDIA_DIR", "update-notes-media"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update_notes::tests::media_path_uses_only_orbit_notes_media_dir",
+                    "--nocapture",
+                ])
+                .env_remove("ORBIT_NOTES_MEDIA_DIR")
+                .env_remove("HERDR_NOTES_MEDIA_DIR")
+                .env(key, "/var/tmp/media")
+                .env(PROBE, expected)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("checked notes media path"),
+                "{key}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
     #[test]

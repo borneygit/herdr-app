@@ -8,14 +8,25 @@ const [released, candidate] = process.argv.slice(2).map(path => resolve(path));
 assert(released && candidate, "Pass the 0.1.18 release binary and the candidate binary.");
 assert(process.platform === "linux", "This test needs the Linux sandbox.");
 const name = "default-upgrade-" + process.pid;
-const home = "/var/tmp/herdr-app-" + name + "/home";
+const home = "/var/tmp/orbit-" + name + "/home";
 const offlineSession = name + "-offline";
-const env = { ...process.env, HERDR_APP_SANDBOX: name, HERDR_APP_HOME: home };
+const baseEnv: typeof process.env = { ...process.env, ORBIT_SANDBOX: name, ORBIT_HOME: home };
+delete baseEnv.HERDR_APP_HOME;
+delete baseEnv.HERDR_APP_SANDBOX;
+delete baseEnv.HERDR_APP_BIN;
 let binary = released;
 
+function sandboxEnv() {
+  // Herdr 0.1.18 reads HERDR_APP_HOME. The sandbox tracks both binaries by ORBIT_HOME.
+  return {
+    ...baseEnv,
+    ORBIT_BIN: binary,
+    ...(binary === released ? { HERDR_APP_HOME: home } : {}),
+  };
+}
 function sandbox(...args: string[]) {
   const out = Bun.spawnSync(["scripts/sandbox", ...args], {
-    env: { ...env, HERDR_APP_BIN: binary }, stderr: "inherit",
+    env: sandboxEnv(), stderr: "inherit",
     stdout: args[0] === "restart" || args[0] === "down" ? "inherit" : "pipe",
   });
   const stdout = out.stdout?.toString() ?? "";
@@ -24,7 +35,7 @@ function sandbox(...args: string[]) {
 }
 function offlineHc(...args: string[]) {
   const out = Bun.spawnSync(["hc", ...args], {
-    env: { ...env, HC_SESSION: offlineSession, XDG_STATE_HOME: resolve(home, "../state") },
+    env: { ...baseEnv, HC_SESSION: offlineSession, XDG_STATE_HOME: resolve(home, "../state") },
     stderr: "inherit",
     stdout: "pipe",
   });
@@ -78,7 +89,7 @@ function assertPinned(address: string) {
 async function stop() {
   run("window.close");
   await until(async () => assert.notEqual(Bun.spawnSync([binary, "status"], {
-    env, stdout: "ignore", stderr: "ignore",
+    env: sandboxEnv(), stdout: "ignore", stderr: "ignore",
   }).exitCode, 0));
 }
 
