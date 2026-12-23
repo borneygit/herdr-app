@@ -17,7 +17,7 @@ fn run_notch_island_test(name: &str, env: &[(&str, &str)], clear_no_island: bool
         "--nocapture",
         "--test-threads=1",
     ])
-    .env("HERDR_APP_HOME", &home)
+    .env("ORBIT_HOME", &home)
     .env("HERDR_TEST_WINDOW", name);
     if clear_no_island {
         cmd.env_remove("HERDR_APP_NO_ISLAND");

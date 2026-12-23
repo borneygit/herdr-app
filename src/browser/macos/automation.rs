@@ -223,12 +223,16 @@ fn encode_and_write_png(tiff_bytes: &[u8], path: &Path) -> Result<(), String> {
     write_atomic_bytes(path, &png_bytes)
 }
 
+fn screenshot_scratch_path(path: &Path, seq: u64) -> PathBuf {
+    path.with_file_name(format!(
+        ".orbit-browser-shot-{}-{seq}.png",
+        std::process::id()
+    ))
+}
+
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(
-        ".herdr-browser-shot-{}-{seq}.png",
-        std::process::id()
-    ));
+    let temporary = screenshot_scratch_path(path, seq);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -277,8 +281,18 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_scratch_file_uses_an_orbit_prefix_beside_the_target() {
+        let target = Path::new("screenshots/shot.png");
+        let scratch = screenshot_scratch_path(target, 42);
+        assert_eq!(
+            scratch,
+            target.with_file_name(format!(".orbit-browser-shot-{}-42.png", std::process::id()))
+        );
+    }
+
+    #[test]
     fn write_atomic_bytes_overwrites_existing_and_fails_on_missing_parent() {
-        let dir = std::env::temp_dir().join(format!("herdr-shot-atomic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orbit-shot-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("shot.png");

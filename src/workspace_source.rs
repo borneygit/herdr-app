@@ -75,7 +75,7 @@ impl WorkspaceSource {
     }
 
     pub fn is_build_sealed() -> bool {
-        sealed_from(option_env!("HERDR_SEALED"))
+        sealed_from(option_env!("ORBIT_SEALED"))
     }
 
     pub fn root(&self) -> &Path {
@@ -374,15 +374,32 @@ mod tests {
         std::fs::create_dir_all(root.join("mods/edited")).unwrap();
         std::fs::create_dir_all(root.join("documents")).unwrap();
         let source = WorkspaceSource::sealed(root.clone());
-        let embedded = DEFAULT_MODS[0].0;
-        assert_eq!(
-            source
-                .load(&format!("mods/{embedded}"))
-                .unwrap()
-                .unwrap()
-                .as_ref(),
-            DEFAULT_MODS[0].1
-        );
+        for (path, embedded) in [
+            (format!("mods/{}", DEFAULT_MODS[0].0), DEFAULT_MODS[0].1),
+            (format!("frame/{}", FRAME_MODS[0].0), FRAME_MODS[0].1),
+            (format!("icons/{}", DEFAULT_ICONS[0].0), DEFAULT_ICONS[0].1),
+            (
+                format!("layouts/{}.json", LAYOUTS[0].0),
+                LAYOUTS[0].1.as_bytes(),
+            ),
+            (
+                format!("themes/{}.json", THEMES[0].0),
+                THEMES[0].1.as_bytes(),
+            ),
+        ] {
+            let shadow = root.join(&path);
+            std::fs::create_dir_all(shadow.parent().unwrap()).unwrap();
+            std::fs::write(shadow, b"edited").unwrap();
+            assert_eq!(
+                source.load(&path).unwrap().unwrap().as_ref(),
+                embedded,
+                "{path}"
+            );
+        }
+        for path in ["settings.json", "keys.json"] {
+            crate::persist::write_atomic(&root.join(path), "{}\n").unwrap();
+            assert_eq!(source.read_text(path).unwrap().as_deref(), Some("{}\n"));
+        }
         assert!(
             !source
                 .list("mods")
@@ -463,6 +480,20 @@ mod tests {
             assert!(!WorkspaceSource::is_locked_root(Path::new(path)));
             assert!(!sealed.is_path_locked(Path::new(path)));
             assert!(!disk.is_path_locked(Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn current_workspace_follows_the_compiled_orbit_sealed_mode() {
+        let sealed = matches!(option_env!("ORBIT_SEALED"), Some(value) if value.trim() == "1");
+        let source = WorkspaceSource::current();
+        assert_eq!(source.is_sealed(), sealed);
+        assert_eq!(source.root(), crate::mods::app_dir());
+        for path in ["mods", "layouts", "themes", "icons", "frame"] {
+            assert_eq!(source.is_path_locked(Path::new(path)), sealed, "{path}");
+        }
+        for path in ["settings.json", "keys.json"] {
+            assert!(!source.is_path_locked(Path::new(path)), "{path}");
         }
     }
 

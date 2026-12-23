@@ -38,7 +38,7 @@ pub fn configured_default_layout(value: Option<&str>, names: &[String]) -> Resul
             Ok(name.into())
         }
         Some(name) => Err(format!(
-            "HERDR_DEFAULT_LAYOUT={name:?} does not match an embedded layout. Available layouts: {}",
+            "ORBIT_DEFAULT_LAYOUT={name:?} does not match an embedded layout. Available layouts: {}",
             available_layouts(names)
         )),
     }
@@ -181,7 +181,7 @@ mod tests {
     fn reports_missing_main_without_blaming_environment() {
         let error = configured_default_layout(None, &["win98".into()]).unwrap_err();
         assert!(error.contains("default layout \"main\" is not present"));
-        assert!(!error.contains("HERDR_DEFAULT_LAYOUT"));
+        assert!(!error.contains("ORBIT_DEFAULT_LAYOUT"));
         assert!(error.contains("Available layouts: win98"));
     }
 
@@ -199,7 +199,7 @@ mod tests {
         let names = ["main".into(), "win98".into()];
         for value in ["missing", "", "  "] {
             let error = configured_default_layout(Some(value), &names).unwrap_err();
-            assert!(error.contains("HERDR_DEFAULT_LAYOUT="));
+            assert!(error.contains("ORBIT_DEFAULT_LAYOUT="));
             assert!(error.contains("Available layouts: main, win98"));
         }
     }

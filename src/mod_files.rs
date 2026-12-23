@@ -2,7 +2,7 @@
 use herdr_shell::{HostError, HostValue};
 use std::collections::{HashMap, hash_map::Entry};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 pub const LIMIT: u64 = 1024 * 1024;
@@ -68,13 +68,7 @@ pub(crate) fn write(path: &Path, text: &str, expected: Option<&str>) -> Result<(
     }
     // Resolve symlinks so replacing the file does not replace the link itself.
     let target = crate::persist::resolve_target(path).map_err(|e| e.to_string())?;
-    let temp = target.with_file_name(format!(
-        ".herdr-app-write-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let temp = write_scratch_path(&target);
     let result = (|| {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -95,6 +89,16 @@ pub(crate) fn write(path: &Path, text: &str, expected: Option<&str>) -> Result<(
     })();
     let _ = std::fs::remove_file(temp);
     result
+}
+
+fn write_scratch_path(target: &Path) -> PathBuf {
+    target.with_file_name(format!(
+        ".orbit-write-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
 }
 
 /// Reads off the UI thread: the text, or null when absent.
@@ -155,6 +159,16 @@ pub fn write_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_scratch_file_uses_an_orbit_prefix_beside_the_target() {
+        let target = Path::new("notes/todo.md");
+        let scratch = write_scratch_path(target);
+        assert_eq!(scratch.parent(), target.parent());
+        let name = scratch.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(".orbit-write-"), "{name}");
+    }
+
     #[test]
     fn guest_write_paths_preserve_linux_names_and_leave_host_files_native() {
         let host = Path::new(r"C:\Herdr\settings.json");

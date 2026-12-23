@@ -1,6 +1,6 @@
 //! `herdr-app do <command> [--arg value ... | json]`, `herdr-app ls`, `herdr-app commands`
 //! and `herdr-app status`: drive a running window from a shell (agents, tests)
-//! over `$HERDR_APP_HOME/herdr-app.sock`, one JSON line each way.
+//! over `$ORBIT_HOME/orbit.sock`, one JSON line each way.
 
 use crate::{
     commands,
@@ -31,7 +31,7 @@ fn reply_timeout(cmd: &Value) -> Duration {
 }
 
 fn socket() -> PathBuf {
-    mods::app_dir().join("herdr-app.sock")
+    mods::app_dir().join("orbit.sock")
 }
 
 /// Serves the socket for this window. A live socket means another window owns this home.
@@ -53,12 +53,14 @@ pub fn listen(tx: async_channel::Sender<Request>) {
             tracing::warn!("cannot set 0600 permissions on {}: {e}", path.display());
         }
     }
-    let _ = std::thread::Builder::new().name("herdr-app-control".into()).spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let tx = tx.clone();
-            std::thread::spawn(move || serve(stream, tx));
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("orbit-control".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tx = tx.clone();
+                std::thread::spawn(move || serve(stream, tx));
+            }
+        });
 }
 
 fn control_timeout(cmd: &Value) -> Duration {
@@ -120,7 +122,7 @@ pub fn client(args: &[String]) -> i32 {
     }
     let cmd = match args {
         [verb, rest @ ..] if verb == "shot" && rest.len() <= 1 => {
-            let path = PathBuf::from(rest.first().map(String::as_str).unwrap_or("herdr-shot.png"));
+            let path = PathBuf::from(rest.first().map(String::as_str).unwrap_or("orbit-shot.png"));
             let path = match std::path::absolute(path) {
                 Ok(path) => path,
                 Err(e) => return fail(&format!("cannot resolve screenshot path: {e}")),
@@ -219,11 +221,18 @@ pub fn save_shot<C: gpui::AppContext>(
         encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         encoder.write_header()?.write_image_data(image.as_raw())?;
     }
+    publish_shot(path, &bytes)
+}
+
+fn publish_shot(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     // A sibling temporary file keeps publication on the same filesystem.
-    let temporary = path.with_file_name(format!(".herdr-shot-{}.png", std::process::id()));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let temporary = path.with_file_name(format!(".orbit-shot-{}.png", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
     let result = (|| -> anyhow::Result<()> {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temporary, path)?;
@@ -343,10 +352,81 @@ mod tests {
     }
 
     #[test]
+    fn orbit_socket_serves_the_control_client() {
+        const CHILD_HOME: &str = "ORBIT_TEST_CONTROL_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            let home = crate::test_tmp().join(format!("orbit-control-{}", std::process::id()));
+            std::fs::create_dir(&home).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "control::tests::orbit_socket_serves_the_control_client",
+                ])
+                .current_dir(&home)
+                .env(CHILD_HOME, &home)
+                .env("ORBIT_HOME", &home)
+                .output();
+            std::fs::remove_dir_all(home).unwrap();
+            let output = output.unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        };
+
+        let (tx, rx) = async_channel::unbounded();
+        listen(tx);
+        assert!(PathBuf::from(home).join("orbit.sock").exists());
+        let path = std::env::current_dir().unwrap().join("orbit-shot.png");
+        let server = std::thread::spawn(move || {
+            for (expected, response) in [
+                (json!({"status": true}), json!({"ok": true})),
+                (json!({"shot": path}), json!({"path": path})),
+            ] {
+                let Request::Control { cmd, reply } = rx.recv_blocking().unwrap() else {
+                    panic!("expected a control request");
+                };
+                assert_eq!(cmd, expected);
+                reply.send(response).unwrap();
+            }
+        });
+        assert_eq!(client(&["status".into()]), 0);
+        assert_eq!(client(&["shot".into()]), 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn screenshot_publication_reserves_an_orbit_scratch_file() {
+        let root = crate::test_tmp().join(format!("orbit-shot-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("capture.png");
+        let scratch = root.join(format!(".orbit-shot-{}.png", std::process::id()));
+        std::fs::write(&path, b"previous shot").unwrap();
+        std::fs::write(&scratch, b"occupied scratch file").unwrap();
+        let result = publish_shot(&path, b"new shot");
+        let published = std::fs::read(path).unwrap();
+        let occupied = std::fs::read(scratch).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(published, b"previous shot");
+        assert_eq!(occupied, b"occupied scratch file");
+    }
+
+    #[test]
     fn a_second_launch_raises_the_running_window() {
-        let dir = std::env::temp_dir().join(format!("herdr-app-raise-{}", std::process::id()));
+        let dir = crate::test_tmp().join(format!("orbit-raise-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("herdr-app.sock");
+        let path = dir.join("orbit.sock");
         // Nothing running: this launch opens its own window.
         assert!(!raise_running_at(&path));
         // One running: it gets asked to come to the front.

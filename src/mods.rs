@@ -1,4 +1,4 @@
-//! Mods: folders of JavaScript under ~/.config/herdr-app/mods that agents write and
+//! Mods: folders of JavaScript under ~/.config/orbit/mods that agents write and
 //! Herdr runs live (gpui-shell), plus the `herdr` module they import.
 
 use crate::{layout::Node, links};
@@ -55,11 +55,18 @@ pub fn note_fonts(cx: &gpui::App) {
     *FONTS.lock().unwrap() = names;
 }
 
-/// The app's home: `$HERDR_APP_HOME` (tests, experiments), else
-/// `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app`, on every OS.
+/// The app's home: `$ORBIT_HOME`, else `$XDG_CONFIG_HOME/orbit`, else `~/.config/orbit`.
 pub fn app_dir() -> PathBuf {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    env("HERDR_APP_HOME").unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("herdr-app"))
+    let env = |key: &str| {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    env("ORBIT_HOME").unwrap_or_else(|| {
+        env("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| os_home().join(".config"))
+            .join("orbit")
+    })
 }
 
 pub fn mods_dir() -> PathBuf {
@@ -1368,9 +1375,16 @@ fn current_bundle_macos_dir() -> Option<PathBuf> {
     cfg!(target_os = "macos").then(|| std::env::current_exe().ok().and_then(|exe| bundle_macos_dir_from_exe(&exe))).flatten()
 }
 
+const BUNDLE_MACOS_DIR_ENV: &str = "ORBIT_BUNDLE_MACOS_DIR";
+
 fn apply_bundle_macos_dir(command: &mut Command, dir: Option<&Path>) {
-    if let Some(dir) = dir {
-        command.env("HERDR_BUNDLE_MACOS_DIR", dir);
+    command.env_remove("HERDR_BUNDLE_MACOS_DIR");
+    if let Some(dir) = dir
+        && !command
+            .get_envs()
+            .any(|(key, _)| key == BUNDLE_MACOS_DIR_ENV)
+    {
+        command.env(BUNDLE_MACOS_DIR_ENV, dir);
     }
 }
 
@@ -1390,7 +1404,10 @@ pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, 
         c.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home));
         c
     };
-    apply_bundle_macos_dir(&mut cmd, current_bundle_macos_dir().as_deref());
+    let bundle_macos_dir = std::env::var_os(BUNDLE_MACOS_DIR_ENV)
+        .map(PathBuf::from)
+        .or_else(current_bundle_macos_dir);
+    apply_bundle_macos_dir(&mut cmd, bundle_macos_dir.as_deref());
     // Only distro listings use wsl.exe's legacy UTF-16 output. Guest programs
     // return their own bytes, including legitimate UTF-8 NULs and CRLFs.
     let wsl_list = wsl_host && args.first().is_some_and(|a| a == "--list" || a == "-l");
@@ -2250,6 +2267,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn app_home_prefers_orbit_then_xdg_then_the_user_home() {
+        const EXPECTED: &str = "ORBIT_TEST_EXPECTED_APP_HOME";
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            let expected = PathBuf::from(expected);
+            assert_eq!(app_dir(), expected);
+            let host = module(
+                Instance {
+                    name: "probe".into(),
+                    props: Value::Null,
+                    storage_props: None,
+                },
+                0,
+            );
+            let value = host
+                .call("appHome", &herdr_shell::HostArguments::new([]))
+                .unwrap();
+            assert_eq!(value.as_str(), expected.to_str());
+            return;
+        }
+
+        let user = std::env::temp_dir().join("orbit-home-test");
+        let xdg = user.join("xdg");
+        let orbit = user.join("custom");
+        for (orbit_home, xdg_home, expected) in [
+            (Some(&orbit), Some(&xdg), orbit.clone()),
+            (None, Some(&xdg), xdg.join("orbit")),
+            (None, None, user.join(".config/orbit")),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "mods::tests::app_home_prefers_orbit_then_xdg_then_the_user_home",
+                ])
+                .env("HOME", &user)
+                .env("USERPROFILE", &user)
+                .env("HERDR_APP_HOME", user.join("legacy"))
+                .env(EXPECTED, expected);
+            for (key, value) in [("ORBIT_HOME", orbit_home), ("XDG_CONFIG_HOME", xdg_home)] {
+                match value {
+                    Some(path) => child.env(key, path),
+                    None => child.env_remove(key),
+                };
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+
+    #[test]
     fn settings_frame_bridge_keeps_key_helpers_private() {
         use herdr_shell::HostArguments;
         let instance = |name: &str| Instance {
@@ -2366,7 +2437,7 @@ export default class Panel extends View {
     #[cfg(unix)]
     #[test]
     fn bundle_macos_dir_resolves_existing_symlinks() {
-        let root = crate::test_tmp().join(format!("herdr-bundle-path-{}", std::process::id()));
+        let root = crate::test_tmp().join(format!("orbit-bundle-path-{}", std::process::id()));
         let executable = root.join("Real.app/Contents/MacOS/herdr-app");
         std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
         std::fs::write(&executable, "").unwrap();
@@ -2379,23 +2450,37 @@ export default class Panel extends View {
 
     #[cfg(unix)]
     #[test]
-    fn apply_bundle_macos_dir_sets_and_clears_the_child_environment() {
-        let mut command = std::process::Command::new("sh");
-        apply_bundle_macos_dir(&mut command, Some(Path::new("/Applications/Herdr.app/Contents/MacOS")));
-        let output = command.args(["-c", "printf %s \"$HERDR_BUNDLE_MACOS_DIR\""]).output().unwrap();
-        assert_eq!(output.stdout, b"/Applications/Herdr.app/Contents/MacOS");
-
-        let mut command = std::process::Command::new("sh");
-        command.env_remove("HERDR_BUNDLE_MACOS_DIR");
-        apply_bundle_macos_dir(&mut command, None);
-        let output = command.args(["-c", "printf %s \"${HERDR_BUNDLE_MACOS_DIR-unset}\""]).output().unwrap();
-        assert_eq!(output.stdout, b"unset");
-
-        let mut command = std::process::Command::new("sh");
-        command.env("HERDR_BUNDLE_MACOS_DIR", "developer-override");
-        apply_bundle_macos_dir(&mut command, None);
-        let output = command.args(["-c", "printf %s \"$HERDR_BUNDLE_MACOS_DIR\""]).output().unwrap();
-        assert_eq!(output.stdout, b"developer-override");
+    fn child_exec_uses_the_orbit_bundle_dir_and_respects_an_override() {
+        let bundle_dir = Path::new("/Applications/Orbit.app/Contents/MacOS");
+        for (dir, override_dir, expected) in [
+            (
+                Some(bundle_dir),
+                None,
+                "/Applications/Orbit.app/Contents/MacOS|unset",
+            ),
+            (None, None, "unset|unset"),
+            (
+                Some(bundle_dir),
+                Some("developer-override"),
+                "developer-override|unset",
+            ),
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command.env_clear().env("HERDR_BUNDLE_MACOS_DIR", "legacy");
+            if let Some(value) = override_dir {
+                command.env("ORBIT_BUNDLE_MACOS_DIR", value);
+            }
+            apply_bundle_macos_dir(&mut command, dir);
+            let output = command
+                .args([
+                    "-c",
+                    r#"printf '%s|%s' "${ORBIT_BUNDLE_MACOS_DIR-unset}" "${HERDR_BUNDLE_MACOS_DIR-unset}""#,
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -2410,7 +2495,7 @@ export default class Panel extends View {
 
     #[test]
     fn link_check_requires_the_named_export_without_running_the_module() {
-        let dir = crate::test_tmp().join(format!("herdr-link-export-{}", std::process::id()));
+        let dir = crate::test_tmp().join(format!("orbit-link-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let entry = dir.join("link.js");
         std::fs::write(&entry, "export default function handleLink() {}").unwrap();
@@ -2431,7 +2516,7 @@ export default class Panel extends View {
 
     #[test]
     fn scan_and_check_reject_a_broken_manifest_when_the_mod_handles_links() {
-        let root = std::env::temp_dir().join(format!("herdr-link-manifest-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-link-manifest-{}", std::process::id()));
         let dir = root.join("example");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("main.js"), "export default class {}").unwrap();
@@ -2461,7 +2546,7 @@ export default class Panel extends View {
 
     #[test]
     fn a_nonobject_link_manifest_is_rejected_and_keeps_working_rules() {
-        let root = std::env::temp_dir().join(format!("herdr-link-manifest-object-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-link-manifest-object-{}", std::process::id()));
         let dir = root.join("example");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("link.js"), "export function handleLink() {}").unwrap();
@@ -2754,7 +2839,7 @@ export default class Panel extends View {
     #[test]
     fn a_shared_value_redraws_only_the_copies_that_read_it() {
         let root = if cfg!(target_os = "linux") { crate::test_tmp() } else { std::env::temp_dir() };
-        let dir = root.join(format!("herdr-shared-reads-{}", std::process::id()));
+        let dir = root.join(format!("orbit-shared-reads-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(dir.join("shared.json"));
         let shared_path = dir.join("shared.json");
@@ -2986,7 +3071,7 @@ export default class Panel extends View {
     #[test]
     fn shared_bursts_persist_only_complete_snapshots_and_finish_at_final_state() {
         let root = if cfg!(target_os = "linux") { crate::test_tmp() } else { std::env::temp_dir() };
-        let dir = root.join(format!("herdr-shared-stress-{}", std::process::id()));
+        let dir = root.join(format!("orbit-shared-stress-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shared.json");
         let reading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -3027,7 +3112,7 @@ export default class Panel extends View {
     #[test]
     fn corrupt_shared_file_is_kept_before_starting_empty() {
         let root = if cfg!(target_os = "linux") { crate::test_tmp() } else { std::env::temp_dir() };
-        let dir = root.join(format!("herdr-shared-corrupt-{}", std::process::id()));
+        let dir = root.join(format!("orbit-shared-corrupt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shared.json");
         let corrupt = b"{\"kept\":true} old snapshot tail";
@@ -3059,7 +3144,7 @@ export default class Panel extends View {
 
     #[test]
     fn an_added_file_makes_a_shipped_mod_edited() {
-        let dir = std::env::temp_dir().join(format!("herdr-app-shipped-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orbit-shipped-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("icons")).unwrap();
         std::fs::write(dir.join("main.js"), "a").unwrap();
@@ -3080,7 +3165,7 @@ export default class Panel extends View {
 
     #[test]
     fn cloned_mods_rewrite_assets_and_self_overlays_and_reject_nonobject_metadata() {
-        let root = std::env::temp_dir().join(format!("herdr-mod-clone-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-mod-clone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("original")).unwrap();
         std::fs::write(root.join("original/mod.json"), "{}").unwrap();
@@ -3103,7 +3188,7 @@ export default class Panel extends View {
     fn layout_formatting_is_not_an_edit_and_rescued_clicks_still_apply() {
         use crate::layout::{Node, Size};
         use crate::layout_sync::State;
-        let root = std::env::temp_dir().join(format!("herdr-layout-click-rescue-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-layout-click-rescue-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("layouts");
         std::fs::create_dir_all(dir.join(".state")).unwrap();
@@ -3145,7 +3230,7 @@ export default class Panel extends View {
 
     #[test]
     fn oversized_legacy_stores_do_not_create_a_replacement() {
-        let root = std::env::temp_dir().join(format!("herdr-legacy-store-size-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-legacy-store-size-{}", std::process::id()));
         std::fs::create_dir_all(root.join("data/tabs")).unwrap();
         let source = root.join("data/tabs/store.json");
         let destination = Instance { name: "sheet-tabs".into(), props: Value::Null, storage_props: None };
@@ -3170,7 +3255,7 @@ export default class Panel extends View {
 
     #[test]
     fn an_untouched_preview_layout_is_upgraded_without_a_rescue_copy() {
-        let root = std::env::temp_dir().join(format!("herdr-preview-layout-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-preview-layout-{}", std::process::id()));
         let dir = root.join("layouts");
         std::fs::create_dir_all(&dir).unwrap();
         let preview = r#"{"id":"root","type":"block","options":{"z":{"kind":"switch","label":"Z","default":false},"a":{"kind":"switch","label":"A","default":false}}}"#;
@@ -3187,7 +3272,7 @@ export default class Panel extends View {
 
     #[test]
     fn a_0_1_x_layout_is_kept_aside_quietly_not_rescued() {
-        let root = std::env::temp_dir().join(format!("herdr-layout-0-1-x-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-layout-0-1-x-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("layouts");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3205,7 +3290,7 @@ export default class Panel extends View {
 
     #[test]
     fn layouts_restore_preserve_edits_clicks_and_drop_only_untouched() {
-        let root = std::env::temp_dir().join(format!("herdr-layout-sync-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-layout-sync-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("layouts");
         sync_layouts(&root, &[("a", "a1"), ("b", "b1"), ("c", "c1")]).unwrap();
@@ -3231,7 +3316,7 @@ export default class Panel extends View {
 
     #[test]
     fn default_mods_restore_shipped_and_move_edits_to_clones() {
-        let root = std::env::temp_dir().join(format!("herdr-app-sync-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-mod-sync-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (mods, record) = (root.join("mods"), root.join("installed.json"));
         let read = |p: &str| std::fs::read_to_string(mods.join(p)).unwrap_or_default();
@@ -3271,7 +3356,7 @@ export default class Panel extends View {
 
     #[test]
     fn sealed_mods_are_restored_and_external_mods_are_ignored() {
-        let root = std::env::temp_dir().join(format!("herdr-sealed-mods-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-sealed-mods-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let sealed = root.join(".sealed/mods");
         let frame = root.join("frame");
@@ -3381,7 +3466,7 @@ export default class Panel extends View {
 
     #[test]
     fn sealed_read_local_uses_embedded_locked_roots_but_keeps_state_data() {
-        let root = std::env::temp_dir().join(format!("herdr-read-local-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orbit-read-local-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("settings.json"), "settings").unwrap();

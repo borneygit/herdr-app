@@ -27,7 +27,7 @@ fn browser_commands_and_events_in_isolation() {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env("HERDR_APP_HOME", &home)
+        .env("ORBIT_HOME", &home)
         .env("HERDR_TEST_BROWSER", "1")
         .output()
         .unwrap();
@@ -1181,7 +1181,7 @@ fn divider_drag_across_browser_native_view_in_isolation() {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env("HERDR_APP_HOME", &home)
+        .env("ORBIT_HOME", &home)
         .env("HERDR_TEST_BROWSER", "1")
         .output()
         .unwrap();

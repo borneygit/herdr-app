@@ -1,7 +1,7 @@
 //! Embeds default mods (`defaults/mods/**`), program icons (`defaults/icons/*`),
 //! frame mods (`defaults/frame/**`), layouts (`defaults/layouts/*.json` and
 //! `defaults/layouts/*.svg`), and themes (`defaults/themes/*.json`) so Herdr
-//! can install them. `HERDR_DEFAULT_LAYOUT` selects the generated default,
+//! can install them. `ORBIT_DEFAULT_LAYOUT` selects the generated default,
 //! written to `default_layouts.rs` alongside `default_themes.rs` in `OUT_DIR`.
 //!
 //! Worktrees may share one target dir, and with it this script and its output.
@@ -58,7 +58,7 @@ fn embed(base: &Path, folder: &str, name: &str, file: &str) {
 }
 
 fn embed_assets(base: &Path) {
-    println!("cargo:rerun-if-env-changed=HERDR_DEFAULT_LAYOUT");
+    println!("cargo:rerun-if-env-changed=ORBIT_DEFAULT_LAYOUT");
     let layout_json = build_assets::discover(base, "defaults/layouts", "json")
         .unwrap_or_else(|error| panic!("{error}"));
     let layout_svg = build_assets::discover(base, "defaults/layouts", "svg")
@@ -82,7 +82,7 @@ fn embed_assets(base: &Path) {
         .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
         .collect();
     let default_layout = build_assets::configured_default_layout(
-        std::env::var("HERDR_DEFAULT_LAYOUT").ok().as_deref(),
+        std::env::var("ORBIT_DEFAULT_LAYOUT").ok().as_deref(),
         &layout_names,
     )
     .unwrap_or_else(|error| panic!("{error}"));
@@ -98,7 +98,7 @@ fn embed_assets(base: &Path) {
 fn main() {
     let base = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=HERDR_DISABLE_UPSTREAM_UPDATE");
-    println!("cargo:rerun-if-env-changed=HERDR_SEALED");
+    println!("cargo:rerun-if-env-changed=ORBIT_SEALED");
     embed(&base, "defaults/mods", "DEFAULT_MODS", "default_mods.rs");
     embed(&base, "defaults/icons", "DEFAULT_ICONS", "default_icons.rs");
     embed(&base, "defaults/frame", "FRAME_MODS", "frame_mods.rs");
