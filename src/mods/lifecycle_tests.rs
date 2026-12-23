@@ -626,14 +626,22 @@ export default class extends View {
 }"#);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let calls = seen.clone();
-    herdr_shell::policy::set_default(Policy::new()
-        .with_host_module(module(Instance {
-            name: "test".into(), props: Value::Null, storage_props: None,
-        }, 0)).unwrap()
+    herdr_shell::policy::set_default(
+        with_mod_host_modules(
+            Policy::new(),
+            &Instance {
+                name: "test".into(),
+                props: Value::Null,
+                storage_props: None,
+            },
+            0,
+        )
         .with_host_module(HostModule::new("fixture").function("note", move |a| {
             calls.borrow_mut().push(a.string(0)?.to_owned());
             Ok(HostValue::Null)
-        })).unwrap());
+        }))
+        .unwrap(),
+    );
     let runtime = ShellRuntime::new_isolated().unwrap();
     let window = cx.add_window(|_, _| Empty);
     let _root = window.update(cx, |_, window, cx| runtime.try_load(&fixture.0, window, cx).unwrap()).unwrap();
@@ -668,14 +676,22 @@ export default class extends View {
 }"#);
     let notes = Rc::new(RefCell::new(Vec::new()));
     let calls = notes.clone();
-    herdr_shell::policy::set_default(Policy::new()
-        .with_host_module(module(Instance {
-            name: "focus-test".into(), props: Value::Null, storage_props: None,
-        }, 42)).unwrap()
+    herdr_shell::policy::set_default(
+        with_mod_host_modules(
+            Policy::new(),
+            &Instance {
+                name: "focus-test".into(),
+                props: Value::Null,
+                storage_props: None,
+            },
+            42,
+        )
         .with_host_module(HostModule::new("fixture").function("note", move |a| {
             calls.borrow_mut().push(a.string(0)?.to_owned());
             Ok(HostValue::Null)
-        })).unwrap());
+        }))
+        .unwrap(),
+    );
     let runtime = ShellRuntime::new_isolated().unwrap();
     let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
     let mut visual = VisualTestContext::from_window(*window.deref(), cx);
@@ -691,6 +707,87 @@ export default class extends View {
 }
 
 #[gpui::test]
+fn host_imports_receive_commands_and_clicks_once(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    for specifiers in [&["herdr"][..], &["orbit"], &["orbit", "herdr"]] {
+        let imports = specifiers
+            .iter()
+            .map(|name| format!("import * as {name} from '{name}';\n"))
+            .collect::<String>();
+        let source = imports
+            + &r#"
+import { View, div } from 'gpui-kit';
+const hosts = [HOSTS];
+export default class extends View {
+  init(_, cx) {
+    const log = (host, key, value) => host.setShared(key, [...(host.shared(key) ?? []), value]);
+    for (const host of hosts) {
+      cx.spawn(async () => {
+        for (;;) log(host, 'commands', await host.nextCommand());
+      });
+      cx.spawn(async () => {
+        for (;;) log(host, 'clicks', (await host.nextSystemNotificationClick()).tag);
+      });
+    }
+  }
+  render() { return div(); }
+}
+"#
+            .replace("HOSTS", &specifiers.join(", "));
+        let fixture = Fixture::new(&source);
+        let inst = Instance {
+            name: format!("host-events-{}", specifiers.join("-")),
+            props: Value::Null,
+            storage_props: None,
+        };
+        SHARED.with_borrow_mut(|slot| {
+            *slot = Some(SharedStore::load(fixture.0.join("shared.json")));
+            slot.as_mut().unwrap().writable = false;
+        });
+        let (copy, policy) = mod_policy(&inst, &fixture.0);
+        herdr_shell::policy::set_default(policy);
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let window = cx.add_window(|_, _| Empty);
+        let root = window
+            .update(cx, |_, window, cx| runtime.try_load(&fixture.0, window, cx))
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{specifiers:?}: {error:#}"));
+        cx.run_until_parked();
+
+        set_shown_copies([copy].into());
+        assert!(send_command(&inst.name, "broadcast"));
+        assert!(crate::alert::clicked(&crate::alert::system_tag(
+            &inst.name, "one"
+        )));
+        cx.run_until_parked();
+        assert!(send_command_to(copy, "targeted"));
+        assert!(crate::alert::clicked(&crate::alert::system_tag(
+            &inst.name, "two"
+        )));
+        cx.run_until_parked();
+
+        assert_eq!(
+            shared("commands"),
+            Some(json!(["broadcast", "targeted"])),
+            "{specifiers:?}"
+        );
+        assert_eq!(
+            shared("clicks"),
+            Some(json!(["one", "two"])),
+            "{specifiers:?}"
+        );
+        drop(root);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        set_shown_copies(Default::default());
+        herdr_shell::policy::set_default(Policy::new());
+        SHARED.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+#[gpui::test]
 fn herdr_checking_is_false_in_a_live_load(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let fixture = Fixture::new(r#"
@@ -703,14 +800,22 @@ export default class extends View {
 }"#);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let calls = seen.clone();
-    herdr_shell::policy::set_default(Policy::new()
-        .with_host_module(module(Instance {
-            name: "test".into(), props: Value::Null, storage_props: None,
-        }, 0)).unwrap()
+    herdr_shell::policy::set_default(
+        with_mod_host_modules(
+            Policy::new(),
+            &Instance {
+                name: "test".into(),
+                props: Value::Null,
+                storage_props: None,
+            },
+            0,
+        )
         .with_host_module(HostModule::new("fixture").function("note", move |a| {
             calls.borrow_mut().push(a.string(0)?.to_owned());
             Ok(HostValue::Null)
-        })).unwrap());
+        }))
+        .unwrap(),
+    );
     let runtime = ShellRuntime::new_isolated().unwrap();
     let window = cx.add_window(|_, _| Empty);
     let _root = window.update(cx, |_, window, cx| runtime.try_load(&fixture.0, window, cx).unwrap()).unwrap();
@@ -718,14 +823,15 @@ export default class extends View {
 }
 
 #[gpui::test]
-fn herdr_checking_is_true_while_a_check_loads_the_mod(cx: &mut TestAppContext) {
+fn host_imports_report_check_mode(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let fixture = Fixture::new(r#"
 import { View, div } from "gpui-kit";
-import { checking } from "herdr";
+import { checking as herdrChecking } from "herdr";
+import { checking as orbitChecking } from "orbit";
 import { note } from "fixture";
 export default class extends View {
-  init() { note(String(checking())); }
+  init() { note(String(herdrChecking())); note(String(orbitChecking())); }
   render() { return div(); }
 }"#);
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -740,7 +846,7 @@ export default class extends View {
     let runtime = ShellRuntime::new_isolated().unwrap();
     let window = cx.add_window(|_, _| Empty);
     let _root = window.update(cx, |_, window, cx| runtime.try_load(&fixture.0, window, cx).unwrap()).unwrap();
-    assert_eq!(*seen.borrow(), ["true"]);
+    assert_eq!(*seen.borrow(), ["true", "true"]);
 }
 
 #[gpui::test]
@@ -771,14 +877,22 @@ export default class extends View {
     });
     let seen = Rc::new(RefCell::new(Vec::new()));
     let calls = seen.clone();
-    herdr_shell::policy::set_default(Policy::new()
-        .with_host_module(module(Instance {
-            name: "shared-test".into(), props: Value::Null, storage_props: None,
-        }, 0)).unwrap()
+    herdr_shell::policy::set_default(
+        with_mod_host_modules(
+            Policy::new(),
+            &Instance {
+                name: "shared-test".into(),
+                props: Value::Null,
+                storage_props: None,
+            },
+            0,
+        )
         .with_host_module(HostModule::new("fixture").function("note", move |a| {
             calls.borrow_mut().push(a.string(0)?.to_owned());
             Ok(HostValue::Null)
-        })).unwrap());
+        }))
+        .unwrap(),
+    );
     let runtime = ShellRuntime::new_isolated().unwrap();
     let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
     assert_eq!(*seen.borrow(), [
@@ -920,14 +1034,22 @@ export default class extends View {
     let fixture = Fixture::new(&source);
     let reading = Rc::new(Cell::new(false));
     let started = reading.clone();
-    herdr_shell::policy::set_default(Policy::new().with_capabilities(capabilities())
-        .with_host_module(module(Instance {
-            name: "read-test".into(), props: Value::Null, storage_props: None,
-        }, 44)).unwrap()
+    herdr_shell::policy::set_default(
+        with_mod_host_modules(
+            Policy::new().with_capabilities(capabilities()),
+            &Instance {
+                name: "read-test".into(),
+                props: Value::Null,
+                storage_props: None,
+            },
+            44,
+        )
         .with_host_module(HostModule::new("fixture").function("noteRead", move |_| {
             started.set(true);
             Ok(HostValue::Null)
-        })).unwrap());
+        }))
+        .unwrap(),
+    );
     let runtime = ShellRuntime::new_isolated().unwrap();
     let window = cx.add_window(|_, _| Empty);
     let root = window.update(cx, |_, window, cx| runtime.try_load(&fixture.0, window, cx).unwrap()).unwrap();

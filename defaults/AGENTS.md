@@ -55,6 +55,9 @@ https://gpui-kit.com. The Herdr app carries its own copy with additions
 `gpui-kit.d.ts` for elements and `herdr.d.ts` for the app's data and
 commands. They're rewritten on every start to match this version.
 
+Mods can import the host API from `"orbit"` or `"herdr"`. Both imports use
+the same command and notification-click queues for the current mod instance.
+
 ## Changing things safely
 
 - Edits apply at once. If a file is invalid, the app keeps the last good

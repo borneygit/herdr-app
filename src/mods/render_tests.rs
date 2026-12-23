@@ -346,6 +346,75 @@ fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> Hos
 }
 
 #[gpui::test]
+fn host_imports_render_equal_state_and_track_both_aliases(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|_, _| gpui::EmptyView);
+    for (first, second) in [("herdr", "herdr"), ("orbit", "orbit"), ("orbit", "herdr")] {
+        let source = r#"
+import { View, div } from 'gpui-kit';
+import * as first from 'FIRST';
+import * as second from 'SECOND';
+export default class extends View {
+  render() {
+    const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const chord = first.normalizeKeyChord('ctrl-a');
+    if (!equal(Object.keys(first), Object.keys(second)) || !equal(first.props(), second.props())
+        || !equal(first.settings(), second.settings()) || !chord.ok
+        || !equal(chord, second.normalizeKeyChord('ctrl-a'))
+        || first.defaultKeysText() !== second.defaultKeysText()) throw Error('host API parity');
+    return div().child(`host parity ${first.props().label} ${first.layoutOptions().mode} ${second.window().title}`);
+  }
+}
+"#.replace("FIRST", first).replace("SECOND", second);
+        let dir = staged.0.join(format!("{first}-{second}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("main.js"), source).unwrap();
+        let inst = Instance {
+            name: "frame-settings".into(),
+            props: json!({"label": "settings-probe"}),
+            storage_props: None,
+        };
+        let (copy, policy) = mod_policy(&inst, &dir);
+        publish_layout_options(json!({"mode": "initial"}));
+        publish_window(json!({"title": "window-initial"}));
+        window
+            .update(cx, |_, window, cx| {
+                let mut session =
+                    DescriptionSession::load(runtime.clone(), &dir, policy, window, cx)
+                        .unwrap_or_else(|error| panic!("{first}/{second}: {error:#}"));
+                let tree = session.describe(window, cx).unwrap();
+                assert!(
+                    tree.contains("host parity settings-probe initial window-initial"),
+                    "{tree}"
+                );
+
+                publish_layout_options(json!({"mode": "changed"}));
+                assert!(
+                    snapshot_changed(copy),
+                    "{first} layout options must invalidate the copy"
+                );
+                publish_window(json!({"title": "window-changed"}));
+                assert!(
+                    snapshot_changed(copy),
+                    "{second} window state must invalidate the copy"
+                );
+                let tree = session.describe(window, cx).unwrap();
+                assert!(
+                    tree.contains("host parity settings-probe changed window-changed"),
+                    "{tree}"
+                );
+            })
+            .unwrap();
+    }
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
 fn mod_copies_share_code_without_sharing_props_state_or_lifetime(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

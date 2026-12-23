@@ -1,12 +1,15 @@
 //! Mods: folders of JavaScript under ~/.config/orbit/mods that agents write and
-//! Herdr runs live (gpui-shell), plus the `herdr` module they import.
+//! Herdr runs live (gpui-shell), plus the `orbit` and `herdr` modules they import.
 
 use crate::{layout::Node, links};
 use gpui::App;
-use herdr_shell::{Capabilities, ExecuteGrant, HostError, HostModule, HostObject, HostValue, NetworkGrant};
+use herdr_shell::policy::Policy;
+use herdr_shell::{
+    Capabilities, ExecuteGrant, HostError, HostModule, HostObject, HostValue, NetworkGrant,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1737,26 +1740,66 @@ pub(super) fn settings_frame_bridge(module: HostModule, require_app_scope: bool)
         })
 }
 
-fn module(inst: Instance, copy: u64) -> HostModule {
+#[derive(Clone)]
+struct ModHostState {
+    reads: Rc<RefCell<LiveReads>>,
+    commands: async_channel::Receiver<String>,
+    clicks: Rc<OnceCell<async_channel::Receiver<String>>>,
+}
+
+fn host_modules(inst: &Instance, copy: u64) -> [HostModule; 2] {
     let reads = Rc::new(RefCell::new(LiveReads::default()));
     LIVE_READS.with_borrow_mut(|copies| {
         copies.retain(|_, reads| reads.strong_count() > 0);
         copies.insert(copy, Rc::downgrade(&reads));
     });
-    let props = inst.props.clone();
-    let feedback_frame = inst.name == "frame-feedback";
-    let settings_frame = inst.name == "frame-settings";
-    let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
-    let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
     COMMANDS.with_borrow_mut(|commands| {
         commands.retain(|(_, _, tx)| !tx.is_closed());
         commands.push((copy, inst.name.clone(), cmd_tx));
     });
-    let clicks = std::cell::OnceCell::new();
+    // A listening copy has one subscription, initialized by either import.
+    let state = ModHostState {
+        reads,
+        commands,
+        clicks: Rc::new(OnceCell::new()),
+    };
+    ["orbit", "herdr"].map(|specifier| module(specifier, inst, state.clone()))
+}
+
+fn with_mod_host_modules(mut policy: Policy, inst: &Instance, copy: u64) -> Policy {
+    for module in host_modules(inst, copy) {
+        policy = policy
+            .with_host_module(module)
+            .expect("mod host module is valid");
+    }
+    policy
+}
+
+fn module(specifier: &str, inst: &Instance, state: ModHostState) -> HostModule {
+    let ModHostState {
+        reads,
+        commands,
+        clicks,
+    } = state;
+    let props = inst.props.clone();
+    let feedback_frame = inst.name == "frame-feedback";
+    let settings_frame = inst.name == "frame-settings";
+    let feedback_from = inst
+        .props
+        .get("from")
+        .and_then(Value::as_str)
+        .unwrap_or("person")
+        .to_owned();
+    let feedback_layout = inst
+        .props
+        .get("layout")
+        .and_then(Value::as_str)
+        .unwrap_or("other")
+        .to_owned();
     let click_mod = inst.name.clone();
     let (notify_as, withdraw_as) = (inst.name.clone(), inst.name.clone());
-    let module = HostModule::new("herdr")
+    let module = HostModule::new(specifier)
         .async_function("exec", |a| {
             let command = a.string(0)?.to_owned();
             if checking() { tracing::warn!("check: mod exec'd `{command}`; the child runs for real"); }
@@ -2143,7 +2186,7 @@ fn capabilities_at(home: PathBuf, app: PathBuf, read_mods: bool) -> Capabilities
 }
 
 /// Checks exercise shared state in memory, without reading or writing the person's
-/// file. A check still loads the mod for real, so mods are told (`herdr.checking()`)
+/// file. A check still loads the mod for real, so mods are told (`checking()`)
 /// and its exec and write side effects warn.
 pub fn install_check_policy() {
     CHECKING.with(|c| c.set(true));
@@ -2151,46 +2194,52 @@ pub fn install_check_policy() {
     install_policy();
 }
 
-/// What mods may touch, and the `herdr` module they import.
+/// The default mod capabilities and host imports.
 pub fn install_policy() -> async_channel::Receiver<Request> {
     herdr_shell::policy::update_default(|p| {
-        p.with_capabilities(capabilities())
-            .with_host_module(module(Instance {
-                name: String::new(), props: Value::Null, storage_props: None,
-            }, 0))
-            .expect("herdr module is valid")
+        with_mod_host_modules(
+            p.with_capabilities(capabilities()),
+            &Instance {
+                name: String::new(),
+                props: Value::Null,
+                storage_props: None,
+            },
+            0,
+        )
     });
     let (tx, rx) = async_channel::unbounded();
     let _ = REQUESTS.set(tx);
     rx
 }
 
-/// Gives the next mod copy to load a policy of its own: its `herdr` module
+/// Gives the next mod copy to load a policy of its own: its host modules
 /// (its props, its identity) and its localStorage file. The shell hands every
 /// view a copy of the default, so each copy needs a fresh policy for its host
-/// module. Persistent storage is shared by path.
+/// modules. Persistent storage is shared by path.
 /// Readies the next load of `inst`; returns the copy's number (for commands).
 pub fn prepare_load(inst: &Instance) -> u64 {
-    let (copy, policy) = mod_policy(inst);
+    let (copy, policy) = mod_policy(inst, &app_dir());
     herdr_shell::policy::set_default(policy);
     copy
 }
 
-fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
+fn mod_policy(inst: &Instance, app: &Path) -> (u64, Policy) {
     let copy = COPY_SEQ.with(|s| {
         s.set(s.get() + 1);
         s.get()
     });
-    let path = mod_store_path(&app_dir(), inst);
+    let path = mod_store_path(app, inst);
     let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let policy = herdr_shell::policy::Policy::new()
+    let policy = Policy::new()
         .with_application(inst.key())
         // The shipped palette reads manifests even when the app home is outside the login home.
-        .with_capabilities(capabilities_at(home(), app_dir(), inst.name == "frame-palette"))
-        .with_shared_storage_path(path)
-        .with_host_module(module(inst.clone(), copy))
-        .expect("herdr module is valid");
-    (copy, policy)
+        .with_capabilities(capabilities_at(
+            home(),
+            app.to_path_buf(),
+            inst.name == "frame-palette",
+        ))
+        .with_shared_storage_path(path);
+    (copy, with_mod_host_modules(policy, inst, copy))
 }
 
 fn mod_store_path(home: &Path, inst: &Instance) -> PathBuf {
@@ -2215,9 +2264,14 @@ pub fn handle_link(
     cx: &mut App,
 ) -> impl std::future::Future<Output = anyhow::Result<String>> + use<> {
     use std::{future::{Future, poll_fn}, pin::pin, task::Poll};
-    let (_, policy) = mod_policy(&Instance {
-        name: name.to_owned(), props: Value::Null, storage_props: None,
-    });
+    let (_, policy) = mod_policy(
+        &Instance {
+            name: name.to_owned(),
+            props: Value::Null,
+            storage_props: None,
+        },
+        &app_dir(),
+    );
     let sealed_error = crate::workspace_source::WorkspaceSource::is_build_sealed().then(|| ensure_sealed_mod(name).err()).flatten();
     let call = sealed_error.is_none().then(|| {
         herdr_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx)
@@ -2272,18 +2326,20 @@ mod tests {
         if let Some(expected) = std::env::var_os(EXPECTED) {
             let expected = PathBuf::from(expected);
             assert_eq!(app_dir(), expected);
-            let host = module(
-                Instance {
+            let modules = host_modules(
+                &Instance {
                     name: "probe".into(),
                     props: Value::Null,
                     storage_props: None,
                 },
                 0,
             );
-            let value = host
-                .call("appHome", &herdr_shell::HostArguments::new([]))
-                .unwrap();
-            assert_eq!(value.as_str(), expected.to_str());
+            for host in modules {
+                let value = host
+                    .call("appHome", &herdr_shell::HostArguments::new([]))
+                    .unwrap();
+                assert_eq!(value.as_str(), expected.to_str());
+            }
             return;
         }
 
@@ -2328,43 +2384,45 @@ mod tests {
             props: Value::Null,
             storage_props: None,
         };
-        let settings = module(instance("frame-settings"), 1);
-        let regular = module(instance("editor"), 2);
-        for function in ["normalizeKeyChord", "validateKeysText"] {
-            assert!(settings.has(function), "settings must export {function}");
+        let settings_modules = host_modules(&instance("frame-settings"), 1);
+        let regular_modules = host_modules(&instance("editor"), 2);
+        for (settings, regular) in settings_modules.into_iter().zip(regular_modules) {
+            for function in ["normalizeKeyChord", "validateKeysText"] {
+                assert!(settings.has(function), "settings must export {function}");
+                assert!(
+                    !regular.has(function),
+                    "regular mods must not export {function}"
+                );
+                assert!(!regular.declared().unwrap().contains(function));
+            }
             assert!(
-                !regular.has(function),
-                "regular mods must not export {function}"
+                settings
+                    .declared()
+                    .unwrap()
+                    .contains("normalizeKeyChord(keys: string)")
             );
-            assert!(!regular.declared().unwrap().contains(function));
-        }
-        assert!(
-            settings
-                .declared()
-                .unwrap()
-                .contains("normalizeKeyChord(keys: string)")
-        );
 
-        let normalized = settings
-            .call(
-                "normalizeKeyChord",
-                &HostArguments::new([HostValue::Str("ctrl-a".into())]),
-            )
-            .unwrap();
-        assert_eq!(
-            from_host(&normalized),
-            json!({"ok": false, "normalized": null, "label": null, "error": "Herdr app is not ready"})
-        );
-        let validated = settings
-            .call(
-                "validateKeysText",
-                &HostArguments::new([HostValue::Str("{}".into())]),
-            )
-            .unwrap();
-        assert_eq!(
-            from_host(&validated),
-            json!({"ok": false, "loadable": false, "error": "Herdr app is not ready", "entries": []})
-        );
+            let normalized = settings
+                .call(
+                    "normalizeKeyChord",
+                    &HostArguments::new([HostValue::Str("ctrl-a".into())]),
+                )
+                .unwrap();
+            assert_eq!(
+                from_host(&normalized),
+                json!({"ok": false, "normalized": null, "label": null, "error": "Herdr app is not ready"})
+            );
+            let validated = settings
+                .call(
+                    "validateKeysText",
+                    &HostArguments::new([HostValue::Str("{}".into())]),
+                )
+                .unwrap();
+            assert_eq!(
+                from_host(&validated),
+                json!({"ok": false, "loadable": false, "error": "Herdr app is not ready", "entries": []})
+            );
+        }
     }
 
     #[gpui::test]
@@ -2378,7 +2436,7 @@ mod tests {
 
     #[gpui::test]
     fn settings_frame_bridge_returns_native_key_diagnostics(cx: &mut gpui::TestAppContext) {
-        use herdr_shell::{ShellRuntime, plugin::DescriptionSession, policy::Policy};
+        use herdr_shell::{ShellRuntime, plugin::DescriptionSession};
 
         cx.update(herdr_shell::init);
         let root = crate::test_tmp().join(format!("herdr-keys-bridge-{}", std::process::id()));
@@ -2400,8 +2458,12 @@ export default class Panel extends View {
   }
 }
 "#).unwrap();
-        let settings = settings_frame_bridge(HostModule::new("herdr"), true);
-        let policy = Policy::new().with_host_module(settings).unwrap();
+        let inst = Instance {
+            name: "frame-settings".into(),
+            props: Value::Null,
+            storage_props: None,
+        };
+        let (_, policy) = mod_policy(&inst, &root);
         let runtime = ShellRuntime::new_isolated().unwrap();
         let window = cx.add_window(|_, _| gpui::EmptyView);
         let tree = window
@@ -2923,13 +2985,13 @@ export default class Panel extends View {
     fn loading_copies_reclaims_closed_command_channels_without_dispatch() {
         std::thread::spawn(|| {
             let inst = Instance { name: "test".into(), props: Value::Null, storage_props: None };
-            let live = module(inst.clone(), 1);
+            let live = host_modules(&inst, 1);
             for copy in 2..102 {
-                drop(module(inst.clone(), copy));
+                drop(host_modules(&inst, copy));
                 COMMANDS.with_borrow(|commands| assert!(commands.len() <= 2));
             }
             drop(live);
-            let last = module(inst, 102);
+            let last = host_modules(&inst, 102);
             COMMANDS.with_borrow(|commands| assert_eq!(commands.len(), 1));
             drop(last);
         }).join().unwrap();
