@@ -51,26 +51,29 @@ mod wsl;
 
 use gpui::*;
 
+// Keep gpui_shell=info for JS console logs (SCRIPT_TARGET = "gpui_shell::script").
+const DEFAULT_LOG_FILTER: &str = "warn,orbit=info,herdr_shell=info,gpui_shell=info";
+
 const HELP: &str = "\
-herdr-app: the Herdr desktop app. With no arguments it opens the window.
+orbit: the Orbit desktop app. With no arguments it opens the window.
 
 Usage:
-  herdr-app                        open the window
-  herdr-app ls                     spaces, their tabs and terminals, in the open window
-  herdr-app do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
-  herdr-app feedback <text>        draft feedback for the person to review and send
-  herdr-app commands               every command, its arguments, what it does
-  herdr-app status                 what the window shows, and any errors
-  herdr-app shot [file.png]        save the current window frame (default: herdr-shot.png)
-  herdr-app check <mod folder>     load a mod once and report what's wrong
-  herdr-app --skill                Agent Skill: driving the window, and where hc fits
-  herdr-app --version
+  orbit                        open the window
+  orbit ls                     spaces, their tabs and terminals, in the open window
+  orbit do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
+  orbit feedback <text>        draft feedback for the person to review and send
+  orbit commands               every command, its arguments, what it does
+  orbit status                 what the window shows, and any errors
+  orbit shot [file.png]        save the current window frame (default: orbit-shot.png)
+  orbit check <mod folder>     load a mod once and report what's wrong
+  orbit --skill                Agent Skill: driving the window, and where hc fits
+  orbit --version
 
 The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
-Home: ~/.config/herdr-app (HERDR_APP_HOME picks another).
+Home: ~/.config/orbit (ORBIT_HOME picks another).
 ";
 
 /// The folder tests put their scratch data in: `ORBIT_TEST_TMPDIR` if set, else /var/tmp.
@@ -121,7 +124,7 @@ fn main() {
     // `herdr-app check <mod>` / `herdr-app types <mod>`: gpui-shell's own checker, with Herdr's module installed.
     if matches!(args.get(1).map(String::as_str), Some("check" | "types")) {
         if args[1] == "check" && let Err(error) = prepare_wsl_check() {
-            eprintln!("herdr-app check: {error}");
+            eprintln!("orbit check: {error}");
             std::process::exit(1);
         }
         mods::install_check_policy();
@@ -134,7 +137,7 @@ fn main() {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("herdr-app check: {error:#}");
+                    eprintln!("orbit check: {error:#}");
                     std::process::exit(1);
                 }
             }
@@ -152,9 +155,9 @@ fn main() {
         None => {}
         Some("-h" | "--help" | "help") => return print!("{HELP}"),
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
-        Some("-V" | "--version" | "version") => return println!("herdr-app {}", env!("CARGO_PKG_VERSION")),
+        Some("-V" | "--version" | "version") => return println!("orbit {}", env!("CARGO_PKG_VERSION")),
         Some(other) => {
-            eprint!("herdr-app: unknown argument {other:?}\n\n{HELP}");
+            eprint!("orbit: unknown argument {other:?}\n\n{HELP}");
             std::process::exit(2);
         }
     }
@@ -164,8 +167,7 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("ORBIT_LOG")
-                // Keep gpui_shell=info for JS console logs (SCRIPT_TARGET = "gpui_shell::script").
-                .unwrap_or_else(|_| "warn,herdr_app=info,herdr_shell=info,gpui_shell=info".into()),
+                .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
         )
         .init();
 
@@ -191,7 +193,7 @@ fn main() {
                 // One that can't serve this app gets the screen that fixes it.
                 Ok(core) => hc::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
                 Err(e) => {
-                    eprintln!("herdr-app: {e:#}");
+                    eprintln!("orbit: {e:#}");
                     Err(setup::Need::connection(e))
                 }
             }
@@ -207,7 +209,7 @@ fn main() {
     bench::start();
     let workspace = workspace_source::WorkspaceSource::current();
     if let Err(e) = mods::write_workspace() {
-        eprintln!("herdr-app: cannot write {}: {e}", mods::app_dir().display());
+        eprintln!("orbit: cannot write {}: {e}", mods::app_dir().display());
         if workspace_source::WorkspaceSource::is_build_sealed() {
             std::process::exit(1);
         }
@@ -216,7 +218,7 @@ fn main() {
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
         .with_assets(workspace)
         .run(move |cx| {
-            cx.set_app_identity("dev.herdr.app", "Herdr");
+            cx.set_app_identity("xyz.orbit.app", "Orbit");
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 tracing::warn!("bundled fonts not loaded: {e:#}");
@@ -270,6 +272,13 @@ fn main() {
         });
 }
 
+fn window_app_id() -> String {
+    std::env::var("ORBIT_APP_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "orbit".into())
+}
+
 /// The main window, on a connected core.
 pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
             let (window_bounds, display_id) = place::initial(cx);
@@ -290,10 +299,30 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 // it to 20x20; turning it on later (a "system" layout) is fine.
                 window_decorations: Some(WindowDecorations::Client),
                 // Herdr Dev and other side-by-side builds get their own dock icon.
-                app_id: Some(std::env::var("ORBIT_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-app".into())),
+                app_id: Some(window_app_id()),
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
-                .expect("cannot open the Herdr window");
+                .expect("cannot open the Orbit window");
             cx.activate(true);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn default_log_filter_enables_orbit_and_shell_info() {
+        use tracing::{Level, enabled};
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(super::DEFAULT_LOG_FILTER)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(enabled!(target: "orbit::update", Level::INFO));
+            assert!(enabled!(target: "orbit::window", Level::INFO));
+            assert!(enabled!(target: "herdr_shell", Level::INFO));
+            assert!(enabled!(target: "gpui_shell::script", Level::INFO));
+            assert!(!enabled!(target: "other", Level::INFO));
+            assert!(enabled!(target: "other", Level::WARN));
+        });
+    }
 }

@@ -973,7 +973,7 @@ impl AppWindow {
             layout_file_ok: true,
             written_view: String::new(),
             person: settings::Person::default(),
-            notification_prefix: format!("herdr-app/{:x}/", SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()),
+            notification_prefix: format!("orbit/{:x}/", SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()),
             notification_actions: VecDeque::new(),
             reply: None,
             written_where: HashMap::new(),
@@ -2560,7 +2560,7 @@ impl AppWindow {
     fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
         let mut copy = Copy { inst, id: 0, root: None, _watch: None, error: None };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.view_mod(&copy.inst.name)) else {
-            copy.error = Some(format!("no mod folder ~/.config/herdr-app/mods/{}", copy.inst.name));
+            copy.error = Some(format!("no mod folder ~/.config/orbit/mods/{}", copy.inst.name));
             return copy;
         };
         if crate::workspace_source::WorkspaceSource::is_build_sealed()
@@ -3980,7 +3980,7 @@ impl AppWindow {
     fn run_as(&mut self, name: &str, args: Value, person: bool, window: &mut Window, cx: &mut Context<Self>) -> Value {
         let mut no_reply = None;
         self.run_with_reply(name, args, person, &mut no_reply, window, cx)
-            .unwrap_or_else(|| json!({ "error": format!("{name}: control-only command; use `herdr-app do {name}`") }))
+            .unwrap_or_else(|| json!({ "error": format!("{name}: control-only command; use `orbit do {name}`") }))
     }
 
     fn run_control(
@@ -4036,10 +4036,10 @@ impl AppWindow {
                 return Some(json!({ "ok": true }));
             }
             tracing::warn!("unknown command {name:?}");
-            return Some(json!({ "error": format!("unknown command {name:?}: see `herdr-app commands`; a mod's are <mod>.<command> and need the mod loaded") }));
+            return Some(json!({ "error": format!("unknown command {name:?}: see `orbit commands`; a mod's are <mod>.<command> and need the mod loaded") }));
         };
         if command.control_only && (person || reply.is_none()) {
-            return Some(json!({ "error": format!("{name}: control-only command; use `herdr-app do {name}`") }));
+            return Some(json!({ "error": format!("{name}: control-only command; use `orbit do {name}`") }));
         }
         if let Err(error) = crate::commands::validate_args(command, &args) {
             return Some(json!({ "error": error }));
@@ -10634,8 +10634,8 @@ export default class extends View {
             super::follow_notification_clicks(cx);
         });
         // Clicked in Notification Center while Herdr wasn't running.
-        cx.simulate_system_notification_response(click("herdr-mod/notes/t0"));
-        cx.simulate_system_notification_response(click("herdr-mod/other/x"));
+        cx.simulate_system_notification_response(click("orbit-mod/notes/t0"));
+        cx.simulate_system_notification_response(click("orbit-mod/other/x"));
         let (view, cx) = open_window(cx, "notes", main_js, json!({ "id": "notes", "type": "block", "content": { "mod": "notes" } }));
         cx.run_until_parked();
         let clicks = || crate::mods::shared("clicks").unwrap_or(json!([]));
@@ -10647,17 +10647,17 @@ export default class extends View {
         assert_eq!(clicks(), json!(["t0"]), "only the listening copy takes the held click");
 
         let delivered: Vec<(String, String, String)> = cx.delivered_system_notifications().iter().map(|n| (n.tag.to_string(), n.title.to_string(), n.body.to_string())).collect();
-        assert_eq!(delivered, [("herdr-mod/notes/t1".to_owned(), "Claude needs you".to_owned(), "approve Bash: make".to_owned())], "the same tag replaces, a withdrawn one goes");
-        assert!(cx.dismissed_system_notifications().iter().any(|t| t.as_ref() == "herdr-mod/notes/t2"));
+        assert_eq!(delivered, [("orbit-mod/notes/t1".to_owned(), "Claude needs you".to_owned(), "approve Bash: make".to_owned())], "the same tag replaces, a withdrawn one goes");
+        assert!(cx.dismissed_system_notifications().iter().any(|t| t.as_ref() == "orbit-mod/notes/t2"));
 
-        cx.simulate_system_notification_response(click("herdr-mod/notes/t1"));
+        cx.simulate_system_notification_response(click("orbit-mod/notes/t1"));
         cx.run_until_parked();
         assert_eq!(clicks(), json!(["t0", "t1"]));
 
         // Settings' test button posts with its own tag; a click on it reaches no mod.
         cx.update(|window, cx| view.update(cx, |this, cx| this.run("app.test_notification", serde_json::Value::Null, window, cx)));
-        assert_eq!(cx.shown_system_notifications().last().map(|n| n.tag.to_string()), Some("herdr-test".into()));
-        cx.simulate_system_notification_response(click("herdr-test"));
+        assert_eq!(cx.shown_system_notifications().last().map(|n| n.tag.to_string()), Some("orbit-test".into()));
+        cx.simulate_system_notification_response(click("orbit-test"));
         cx.run_until_parked();
         assert_eq!(clicks(), json!(["t0", "t1"]));
 
@@ -10673,6 +10673,11 @@ export default class extends View {
         }));
         let sent = cx.shown_system_notifications().last().unwrap().clone();
         assert_eq!(sent.title.as_ref(), "Saved");
+        assert!(
+            sent.tag.starts_with("orbit/"),
+            "unexpected toast tag: {}",
+            sent.tag
+        );
         cx.simulate_system_notification_response(click(&sent.tag));
         assert!(cx.dismissed_system_notifications().contains(&sent.tag));
         cx.update(|_, cx| assert!(view.read(cx).overlays.iter().any(|o| o.id == "settings")));
@@ -13922,7 +13927,9 @@ export default class Probe extends View {
         view.update_in(cx, |this, window, cx| {
             for person in [true, false] {
                 let r = this.run_as("browser.list", Value::Null, person, window, cx);
-                assert!(r["error"].as_str().unwrap_or("").contains("control-only"), "{r}");
+                let error = r["error"].as_str().unwrap_or("");
+                assert!(error.contains("control-only"), "{r}");
+                assert!(error.contains("`orbit do browser.list`"), "{r}");
             }
             let (tx, rx) = std::sync::mpsc::channel();
             this.control(json!({ "do": "browser.list" }), tx, window, cx);

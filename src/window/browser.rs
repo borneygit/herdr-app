@@ -196,7 +196,7 @@ impl BrowserSurface {
                 let Some(tx) = reply.take() else {
                     return (
                         Some(json!({
-                            "error": "browser.eval: control-only command; use `herdr-app do browser.eval`"
+                            "error": "browser.eval: control-only command; use `orbit do browser.eval`"
                         })),
                         BrowserFocusEffect::None,
                     );
@@ -208,7 +208,7 @@ impl BrowserSurface {
                 let Some(tx) = reply.take() else {
                     return (
                         Some(json!({
-                            "error": "browser.screenshot: control-only command; use `herdr-app do browser.screenshot`"
+                            "error": "browser.screenshot: control-only command; use `orbit do browser.screenshot`"
                         })),
                         BrowserFocusEffect::None,
                     );

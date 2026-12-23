@@ -1943,7 +1943,7 @@ fn module(specifier: &str, inst: &Instance, state: ModHostState) -> HostModule {
             if let Some(command) = crate::commands::find(base) {
                 if command.control_only {
                     return Err(HostError::new(format!(
-                        "{}: control-only command; use `herdr-app do {}`",
+                        "{}: control-only command; use `orbit do {}`",
                         command.name, command.name
                     )));
                 }
@@ -2092,12 +2092,12 @@ fn module(specifier: &str, inst: &Instance, state: ModHostState) -> HostModule {
         })
         .async_function("nextCommand", move |_| {
             let rx = commands.clone();
-            Ok(async move { rx.recv().await.map(HostValue::Str).map_err(|_| HostError::new("herdr-app is shutting down")) })
+            Ok(async move { rx.recv().await.map(HostValue::Str).map_err(|_| HostError::new("orbit is shutting down")) })
         })
         .async_function("nextSystemNotificationClick", move |_| {
             let rx = clicks.get_or_init(|| crate::alert::listen(&click_mod)).clone();
             Ok(async move {
-                let tag = rx.recv().await.map_err(|_| HostError::new("herdr-app is shutting down"))?;
+                let tag = rx.recv().await.map_err(|_| HostError::new("orbit is shutting down"))?;
                 Ok(HostObject::new().field("tag", tag).into())
             })
         });

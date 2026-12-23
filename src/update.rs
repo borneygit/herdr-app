@@ -1,5 +1,5 @@
 //! The app's own updates. With `ORBIT_RELEASES_URL` set, an installed app
-//! (Linux: `~/.local/share/herdr-app`, macOS: `Herdr.app`) checks the
+//! (Linux: `~/.local/share/orbit`, macOS: `Orbit.app`) checks the
 //! configured server's `app/latest.json` a little after it opens and every hour.
 //! It downloads a newer build for this machine, checks its sha256 and unpacks
 //! it next to itself (`<install>.new`).
@@ -35,7 +35,7 @@ fn find_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let dir = exe.parent()?;
     if cfg!(target_os = "macos") {
-        // Herdr.app/Contents/MacOS/Herdr
+        // Orbit.app/Contents/MacOS/Orbit
         let bundle = dir.parent()?.parent()?;
         (bundle.extension()? == "app").then(|| bundle.to_path_buf())
     } else {
@@ -45,13 +45,13 @@ fn find_root() -> Option<PathBuf> {
 }
 
 /// The folder or bundle name inside a release tarball.
-const PACKED: &str = if cfg!(target_os = "macos") { "Herdr.app" } else { "herdr-app" };
+const PACKED: &str = if cfg!(target_os = "macos") { "Orbit.app" } else { "orbit" };
 
 fn beside(root: &Path, suffix: &str) -> PathBuf {
     let mut name = root.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     // macOS: Spotlight skips a folder ending in `.noindex`, so a staged
-    // `Herdr.app.new` never shows up in search under that name.
+    // `Orbit.app.new` never shows up in search under that name.
     if cfg!(target_os = "macos") {
         name.push(".noindex");
     }
@@ -322,7 +322,7 @@ impl Updater {
             return Ok(());
         }
 
-        tracing::info!("downloading Herdr {version}");
+        tracing::info!("downloading Orbit {version}");
         let work = beside(root, ".download");
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -582,20 +582,20 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 
 fn exe_in(app: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
-        app.join("Contents/MacOS/Herdr")
+        app.join("Contents/MacOS/Orbit")
     } else {
-        app.join(format!("herdr-app{}", std::env::consts::EXE_SUFFIX))
+        app.join(format!("orbit{}", std::env::consts::EXE_SUFFIX))
     }
 }
 
-/// What `herdr-app --version` says in this folder or bundle (`0.2.0`).
+/// What `orbit --version` says in this folder or bundle (`0.2.0`).
 fn version_of(app: &Path) -> Option<String> {
     let out = crate::spawn::command(exe_in(app)).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         return None;
     }
-    text.trim().strip_prefix("herdr-app ").map(str::to_owned)
+    text.trim().strip_prefix("orbit ").map(str::to_owned)
 }
 
 /// `a` is a later version than `b` (semver; `0.2.0-rc.1` comes before `0.2.0`).
@@ -749,7 +749,7 @@ fn swap(root: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn register_windows_install(root: &Path) {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
-    let install = PathBuf::from(local).join("Programs").join("herdr-app");
+    let install = PathBuf::from(local).join("Programs").join("orbit");
     if !install.canonicalize().is_ok_and(|path| path == root) {
         return;
     }
@@ -945,11 +945,24 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn release_paths_use_orbit_names() {
+        let (folder, binary) = if cfg!(target_os = "macos") {
+            ("Orbit.app", "Contents/MacOS/Orbit")
+        } else if cfg!(windows) {
+            ("orbit", "orbit.exe")
+        } else {
+            ("orbit", "orbit")
+        };
+        assert_eq!(PACKED, folder);
+        assert_eq!(exe_in(Path::new(folder)), Path::new(folder).join(binary));
+    }
+
     #[cfg(unix)]
     fn write_version_script(exe: &Path, version: &str) {
         // Write in a child so parallel tests can't fork while the parent holds the executable open for writing.
         run(Command::new("sh")
-            .args(["-c", "printf '#!/bin/sh\\necho herdr-app %s\\n' \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"])
+            .args(["-c", "printf '#!/bin/sh\\necho orbit %s\\n' \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"])
             .arg(exe)
             .arg(version)).unwrap();
     }
@@ -1429,7 +1442,7 @@ mod tests {
         assert_eq!(release_signature(signature.status.success(), &String::from_utf8_lossy(&signature.stderr)), Ok(true));
         run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app)).unwrap();
         run(Command::new("tar").arg("-xzf").arg(signed.join("app.tar.gz")).arg("-C").arg(&reference)).unwrap();
-        for file in ["Contents/Info.plist", "Contents/MacOS/Herdr", "Contents/_CodeSignature/CodeResources"] {
+        for file in ["Contents/Info.plist", "Contents/MacOS/Orbit", "Contents/_CodeSignature/CodeResources"] {
             assert_eq!(std::fs::read(app.join(file)).unwrap(), std::fs::read(reference.join(PACKED).join(file)).unwrap(), "{file} was modified");
         }
         for kind in ["adhoc", "unsigned"] {

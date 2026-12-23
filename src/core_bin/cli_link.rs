@@ -3,42 +3,31 @@
 use std::io;
 use std::path::Path;
 
-fn bundle_cli_name(exe: &Path) -> Option<&'static str> {
-    if !exe.is_absolute() {
-        return None;
-    }
-    if exe.ends_with("Orbit.app/Contents/MacOS/Orbit") {
-        Some("orbit")
-    } else if exe.ends_with("Herdr.app/Contents/MacOS/Herdr") {
-        Some("herdr-app")
-    } else {
-        None
-    }
-}
-
-fn herdr_bundle(exe: &Path) -> bool {
-    bundle_cli_name(exe).is_some()
+fn orbit_bundle(exe: &Path) -> bool {
+    exe.is_absolute() && exe.ends_with("Orbit.app/Contents/MacOS/Orbit")
 }
 
 fn installed_bundle(exe: &Path) -> bool {
-    herdr_bundle(exe)
+    orbit_bundle(exe)
         && !exe.starts_with("/Volumes")
-        && !exe.components().any(|c| c.as_os_str() == "AppTranslocation" || c.as_os_str() == "target")
+        && !exe
+            .components()
+            .any(|c| c.as_os_str() == "AppTranslocation" || c.as_os_str() == "target")
 }
 
 pub(super) fn ensure(home: &Path, exe: &Path) -> io::Result<()> {
-    let Some(cli_name) = bundle_cli_name(exe).filter(|_| installed_bundle(exe)) else {
+    if !installed_bundle(exe) {
         return Ok(());
-    };
-    let link = home.join(".local/bin").join(cli_name);
+    }
+    let bin = home.join(".local/bin");
+    let link = bin.join("orbit");
     match std::fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target = std::fs::read_link(&link)?;
             if target == exe {
                 return Ok(());
             }
-            let resolved = if target.is_absolute() { target } else { link.parent().unwrap().join(target) };
-            if bundle_cli_name(&resolved) != Some(cli_name) {
+            if !orbit_bundle(&bin.join(target)) {
                 return Ok(());
             }
             std::fs::remove_file(&link)?;
@@ -47,7 +36,7 @@ pub(super) fn ensure(home: &Path, exe: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    std::fs::create_dir_all(link.parent().unwrap())?;
+    std::fs::create_dir_all(bin)?;
     std::os::unix::fs::symlink(exe, link)
 }
 
@@ -58,11 +47,11 @@ mod tests {
 
     #[test]
     fn repairs_only_our_cli_link() {
-        let home = std::env::temp_dir().join(format!("herdr-cli-link-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("orbit-cli-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        let exe = home.join("Applications/Herdr.app/Contents/MacOS/Herdr");
-        let link = home.join(".local/bin/herdr-app");
+        let exe = home.join("Applications/Orbit.app/Contents/MacOS/Orbit");
+        let link = home.join(".local/bin/orbit");
         ensure(&home, &exe).unwrap();
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
         // Running it again leaves the same link alone.
@@ -70,24 +59,27 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
 
         for old in [
-            home.join("old/Herdr.app/Contents/MacOS/Herdr"),
-            "../../Applications/Herdr.app/Contents/MacOS/Herdr".into(),
-            "/Volumes/Herdr/Herdr.app/Contents/MacOS/Herdr".into(),
-            "/private/var/folders/AppTranslocation/old/d/Herdr.app/Contents/MacOS/Herdr".into(),
+            home.join("old/Orbit.app/Contents/MacOS/Orbit"),
+            "../../Applications/Orbit.app/Contents/MacOS/Orbit".into(),
+            "/Volumes/Orbit/Orbit.app/Contents/MacOS/Orbit".into(),
+            "/private/var/folders/AppTranslocation/old/d/Orbit.app/Contents/MacOS/Orbit".into(),
         ] {
             std::fs::remove_file(&link).unwrap();
             symlink(old, &link).unwrap();
             ensure(&home, &exe).unwrap();
             assert_eq!(std::fs::read_link(&link).unwrap(), exe);
         }
-        let old = home.join("previous/Herdr.app/Contents/MacOS/Herdr");
+        let old = home.join("previous/Orbit.app/Contents/MacOS/Orbit");
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         std::fs::write(&old, "previous executable").unwrap();
         std::fs::remove_file(&link).unwrap();
         symlink(&old, &link).unwrap();
         ensure(&home, &exe).unwrap();
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), "previous executable");
+        assert_eq!(
+            std::fs::read_to_string(&old).unwrap(),
+            "previous executable"
+        );
 
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, "personal CLI").unwrap();
@@ -101,36 +93,48 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
 
         for skipped in [
-            "/Volumes/Herdr/Herdr.app/Contents/MacOS/Herdr",
-            "/private/var/folders/AppTranslocation/random/d/Herdr.app/Contents/MacOS/Herdr",
-            "/work/target/debug/Herdr.app/Contents/MacOS/Herdr",
-            "/work/target/debug/herdr-app",
-            "/Applications/Other.app/Contents/MacOS/Herdr",
+            "/Volumes/Orbit/Orbit.app/Contents/MacOS/Orbit",
+            "/private/var/folders/AppTranslocation/random/d/Orbit.app/Contents/MacOS/Orbit",
+            "/work/target/debug/Orbit.app/Contents/MacOS/Orbit",
+            "/work/target/debug/orbit",
+            "/Applications/Other.app/Contents/MacOS/Orbit",
+            "Orbit.app/Contents/MacOS/Orbit",
         ] {
             ensure(&home, Path::new(skipped)).unwrap();
             assert!(link.symlink_metadata().is_err(), "{skipped}");
         }
 
-        let orbit_exe = home.join("Applications/Orbit.app/Contents/MacOS/Orbit");
-        let orbit_link = home.join(".local/bin/orbit");
-        ensure(&home, &orbit_exe).unwrap();
-        assert_eq!(std::fs::read_link(&orbit_link).unwrap(), orbit_exe);
-        // Updating Orbit link leaves any existing herdr-app link untouched.
-        symlink(home.join("Applications/Herdr.app/Contents/MacOS/Herdr"), &link).unwrap();
-        let old_orbit = home.join("old/Orbit.app/Contents/MacOS/Orbit");
-        std::fs::remove_file(&orbit_link).unwrap();
-        symlink(&old_orbit, &orbit_link).unwrap();
-        ensure(&home, &orbit_exe).unwrap();
-        assert_eq!(std::fs::read_link(&orbit_link).unwrap(), orbit_exe);
-        assert_eq!(std::fs::read_link(&link).unwrap(), home.join("Applications/Herdr.app/Contents/MacOS/Herdr"));
-        std::fs::remove_file(&orbit_link).unwrap();
-        for skipped in [
-            "/Volumes/Orbit/Orbit.app/Contents/MacOS/Orbit",
-            "/work/target/debug/Orbit.app/Contents/MacOS/Orbit",
-        ] {
-            ensure(&home, Path::new(skipped)).unwrap();
-            assert!(orbit_link.symlink_metadata().is_err(), "{skipped}");
-        }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn ignores_the_legacy_bundle_and_keeps_links_to_it() {
+        let home = std::env::temp_dir().join(format!("orbit-cli-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir(&home).unwrap();
+        let legacy = home.join("Applications/Herdr.app/Contents/MacOS/Herdr");
+        let exe = home.join("Applications/Orbit.app/Contents/MacOS/Orbit");
+        let bin = home.join(".local/bin");
+        let link = bin.join("orbit");
+        let legacy_link = bin.join("herdr-app");
+
+        std::fs::create_dir_all(&bin).unwrap();
+        symlink(&legacy, &legacy_link).unwrap();
+        symlink(&legacy, &link).unwrap();
+        ensure(&home, &exe).unwrap();
+        let actual = std::fs::read_link(&link).unwrap();
+        let actual_legacy = std::fs::read_link(&legacy_link).unwrap();
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(legacy_link).unwrap();
+        ensure(&home, &legacy).unwrap();
+        let installed_legacy_cli = std::fs::read_dir(bin).unwrap().next().is_some();
+        std::fs::remove_dir_all(home).unwrap();
+
+        assert!(
+            !installed_legacy_cli,
+            "a Herdr bundle must not install either CLI"
+        );
+        assert_eq!(actual, legacy);
+        assert_eq!(actual_legacy, legacy);
     }
 }

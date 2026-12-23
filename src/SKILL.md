@@ -1,7 +1,7 @@
-# herdr-app: drive the person's window
+# orbit: drive the person's window
 
 Herdr shows spaces, tabs and panes. herdr-core (`hc`) runs their terminals
-and keeps them alive when the window closes. Use `herdr-app` only to change
+and keeps them alive when the window closes. Use `orbit` only to change
 what the person sees. For starting, reading, messaging, waiting on or cleaning
 up agents and programs, read `hc --skill` and use hc.
 Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
@@ -9,22 +9,22 @@ Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
 ## Inspect before acting
 
 ```sh
-herdr-app ls          # spaces > tabs > terminals, including pane IDs
-herdr-app status      # current layout, focus, overlays, zoom and file/mod errors
-herdr-app commands    # available commands, arguments and descriptions
+orbit ls          # spaces > tabs > terminals, including pane IDs
+orbit status      # current layout, focus, overlays, zoom and file/mod errors
+orbit commands    # available commands, arguments and descriptions
 ```
 
 `ls` and `status` talk to the running window, not a new app. `commands`
 prints the built-in command list even without an open window. Do not launch bare
-`herdr-app` to inspect it: that opens or raises the window. Do not stop,
+`orbit` to inspect it: that opens or raises the window. Do not stop,
 signal or restart the person's app or core. A window closing does not kill
 its terminals.
 
 `tab.close {id?, confirmed?}` and `pane.close {pane?, confirmed?}` end
 the affected terminals. Keys and clicks ask for confirmation when closing
-would end a live coding agent. Calls through `herdr-app do` close immediately.
+would end a live coding agent. Calls through `orbit do` close immediately.
 
-Browser views use the transient `browser.*` commands listed by `herdr-app commands`.
+Browser views use the transient `browser.*` commands listed by `orbit commands`.
 Their host-owned snapshots are available to mods through `shared("browser.capabilities")`
 and `shared("browser.state.<id>")`; check mode may return `null` for capabilities.
 File loads resolve symbolic links and preserve query strings and fragments.
@@ -38,7 +38,7 @@ body in the main frame of logged-in pages (`return` a JSON-serializable value;
 `timeout_ms` defaults to 10000, max 25000; `world` is `"isolated"` default or `"page"`,
 which shares page globals and cookies; 1 MB result cap); and
 `browser.screenshot {id, path}` saves a PNG of the visible viewport (overwrites existing
-file; relative `path` is resolved by `herdr-app do`; missing parent directories and
+file; relative `path` is resolved by `orbit do`; missing parent directories and
 hidden or zero-sized views are rejected).
 If a control command closes before replying, the error is `command closed without a reply`.
 
@@ -58,7 +58,7 @@ To start one the person will look at later without moving them there, pass
 `--focus false`:
 
 ```sh
-herdr-app do space.new --name eng-123 --folder ~/code/app/eng-123 --argv '["claude"]' --task "Implement ENG-123" --focus false
+orbit do space.new --name eng-123 --folder ~/code/app/eng-123 --argv '["claude"]' --task "Implement ENG-123" --focus false
 ```
 
 Pick an explicit, useful name for every new space and tab; don't rely on
@@ -68,11 +68,11 @@ Tabs opened from the + agent menu are unnamed. `ls` lists their position
 even when the tab bar shows the program or its session title.
 
 ```sh
-herdr-app do space.new --name api --folder /path/to/api
-herdr-app do tab.new --name "fix login" --argv '["claude"]' --task "Look at the login bug"
-herdr-app do pane.split --direction right --pane p12
-herdr-app do agent.focus --terminal t7
-herdr-app do agent.select --index 3
+orbit do space.new --name api --folder /path/to/api
+orbit do tab.new --name "fix login" --argv '["claude"]' --task "Look at the login bug"
+orbit do pane.split --direction right --pane p12
+orbit do agent.focus --terminal t7
+orbit do agent.select --index 3
 ```
 
 `agent.select` uses the same navigation order as `agent.next` (1 = first).
@@ -84,7 +84,7 @@ Use `space.close` to remove the space. If it has tabs, pass `confirmed: true`.
 For a remote space:
 
 ```sh
-herdr-app do space.new --name "remote api" --machine vps --folder /srv/api
+orbit do space.new --name "remote api" --machine vps --folder /srv/api
 ```
 
 The folder is on that machine; tabs and splits in the space stay there.
@@ -108,7 +108,7 @@ the current-target default can apply. Null keeps its omitted-argument meaning.
 Use `commands` to confirm the command's exact shape:
 
 ```sh
-herdr-app do pane.split '{"direction":"right","pane":"p12"}'
+orbit do pane.split '{"direction":"right","pane":"p12"}'
 ```
 
 `app.settings {section?}` opens or raises the movable Settings window. With a
@@ -120,7 +120,7 @@ the focused one) and its neighbor in a direction, or `target`, another pane of
 the same tab. Give `direction` or `target`, not both. Focus stays with the same pane:
 
 ```sh
-herdr-app do pane.swap '{"pane":"p12","target":"p14"}'
+orbit do pane.swap '{"pane":"p12","target":"p14"}'
 ```
 
 `pane.equalize {pane?}` resets all split containers in `pane`'s tab (default:
@@ -201,7 +201,7 @@ always follows the sub-agent tree. Both walks stop at children with a pane or a
 
 ## Customize layouts, keys, or mods
 
-First read `~/.config/herdr-app/AGENTS.md` (or `$HERDR_APP_HOME/AGENTS.md` if
+First read `~/.config/orbit/AGENTS.md` (or `$ORBIT_HOME/AGENTS.md` if
 set). It is the installed guide to settings, layouts, commands and mods.
 Read the generated `.d.ts` files beside it for full API details; do not edit
 those files or the generated guide. The app rewrites them on start.
@@ -209,7 +209,7 @@ Mods can import the host API from `"orbit"` or `"herdr"`.
 
 - Settings > Alerts chooses In-app or System delivery for app and agent
   notifications (`notifications` in settings.json). Use
-  `herdr-app do app.test_notification` to send a test system notification.
+  `orbit do app.test_notification` to send a test system notification.
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;
   `terminal_cell_width` (default 1, 0.8..2) adjusts terminal columns;
   `terminal_scroll_speed` (default 1, 0.1..5) adjusts wheel and trackpad
@@ -237,10 +237,10 @@ Mods can import the host API from `"orbit"` or `"herdr"`.
   that would reveal missing mods are unavailable in Settings. `layout()`
   returns the layout as written with saved clicks. Option sets affect
   the window only.
-- Home defaults to `~/.config/herdr-app`; `HERDR_APP_HOME` selects another.
+- Home defaults to `~/.config/orbit`; `ORBIT_HOME` selects another.
 - `worktrees.directory` in settings.json sets the shipped New worktree destination,
   e.g. `{"worktrees":{"directory":"~/Developer/worktrees"}}`. Default:
-  `~/.herdr/worktrees`; checkouts use `<directory>/<repo>/<branch>` (slashes in
+  `~/.orbit/worktrees`; checkouts use `<directory>/<repo>/<branch>` (slashes in
   branches become dashes). Use an absolute path or `~` / `~/...`, resolved on the
   space's machine. Read on dialog open; existing checkouts stay put. No clones
   needed, and the app does not read the TUI's config.toml.
@@ -257,8 +257,8 @@ Mods can import the host API from `"orbit"` or `"herdr"`.
   is no longer shown. It resolves with `[]` and releases only that call.
 - Shipped mods belong to Herdr: duplicate with `mod.clone` before editing.
   Shipped layouts likewise use `layout.clone` for a personal copy.
-  Discover required arguments with `herdr-app commands`.
-- In a sealed build (`HERDR_SEALED=1`), layouts, themes and mods come from
+  Discover required arguments with `orbit commands`.
+- In a sealed build (`ORBIT_SEALED=1`), layouts, themes and mods come from
   the application and `layout.clone` / `mod.clone` are unavailable. User
   settings, layout state and mod data remain writable.
 - `InputState`, `TextareaState` and `EditorState` use `focus()` to take the
@@ -268,7 +268,7 @@ Mods can import the host API from `"orbit"` or `"herdr"`.
 - Make only the requested change. Don't touch unrelated mods or settings.
 - To pause streaming or polling while the window is hidden, check
   `window()?.visible` in the timer and stop when false (`window()` is null
-  during `herdr-app check`). Read it in `render` and restart when true. See
+  during `orbit check`). Read it in `render` and restart when true. See
   `herdr.d.ts` for platform differences.
 - Use theme colors. Do not retain a mod's `cx` across callbacks; each
   callback receives its own. Native animations, not redraw timers, keep
@@ -284,9 +284,9 @@ Mods can import the host API from `"orbit"` or `"herdr"`.
 After every mod change:
 
 ```sh
-herdr-app check ~/.config/herdr-app/mods/<name>
-herdr-app status
-herdr-app shot /tmp/mod.png   # then look at the picture
+orbit check ~/.config/orbit/mods/<name>
+orbit status
+orbit shot /tmp/mod.png   # then look at the picture
 ```
 
 `check` loads and renders the mod's view if it has one. It validates link rules.
@@ -301,16 +301,16 @@ and warn during checks. Never call a mod done without a passing check.
 Then confirm it is shown correctly in the running window with `shot`; don't claim a visual
 check you haven't made.
 
-`herdr-app shot [file.png]` saves the window's current frame and prints its
-absolute path (default: `herdr-shot.png` in your current folder). It is the
+`orbit shot [file.png]` saves the window's current frame and prints its
+absolute path (default: `orbit-shot.png` in your current folder). It is the
 app's own rendering at full pixel size: terminals, images, overlays and
 floats included, even when the window is covered or minimized. No screen
 capture or permissions. It needs a running window that has drawn a frame;
-`HERDR_APP_HOME` selects the window, as for `status`.
+`ORBIT_HOME` selects the window, as for `status`.
 
 ## Problems and safety
 
-If Herdr misbehaves, `herdr-app feedback "<what happened>"` drafts a report.
+If Herdr misbehaves, `orbit feedback "<what happened>"` drafts a report.
 The person reviews and sends it; it does not silently send feedback.
 
 Never experiment with pointer/key automation on the person's real display.

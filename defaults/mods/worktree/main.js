@@ -15,7 +15,7 @@ function place(s, all = panes()) {
 // The mod owns this preference; paths belong to the space's machine, not the app.
 async function root(userHome) {
   const raw = await readTextFile(`${appHome()}/settings.json`);
-  const directory = (raw === null ? {} : JSON.parse(raw))?.worktrees?.directory ?? "~/.herdr/worktrees";
+  const directory = (raw === null ? {} : JSON.parse(raw))?.worktrees?.directory ?? "~/.orbit/worktrees";
   if (typeof directory !== "string" || !directory.trim()) throw new Error("worktrees.directory must be a non-empty path.");
   let path = directory.replace(/\\/g, "/");
   if (path === "~" || path.startsWith("~/")) path = userHome.replace(/\\/g, "/").replace(/\/$/, "") + path.slice(1);

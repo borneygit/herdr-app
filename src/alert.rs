@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 use gpui::SystemNotification;
 
-const PREFIX: &str = "herdr-mod/";
+const PREFIX: &str = "orbit-mod/";
 
 /// The tag the system sees: a mod's own tag, scoped to the mod, so two mods
 /// never replace each other's notifications. Mod names are folder names, so
@@ -31,9 +31,9 @@ pub fn notification(mod_name: &str, tag: &str, title: String, body: String) -> S
 /// question.
 pub fn test_notification() -> SystemNotification {
     SystemNotification {
-        tag: "herdr-test".into(),
-        title: "Herdr can reach you here".into(),
-        body: "System notifications from Herdr look like this.".into(),
+        tag: "orbit-test".into(),
+        title: "Orbit can reach you here".into(),
+        body: "System notifications from Orbit look like this.".into(),
         actions: Vec::new(),
     }
 }
@@ -90,12 +90,12 @@ mod tests {
 
     #[test]
     fn a_tag_names_the_posting_mod() {
-        assert_eq!(system_tag("toast", "agent:t1"), "herdr-mod/toast/agent:t1");
-        assert_eq!(parse("herdr-mod/toast/agent:t1"), Some(("toast", "agent:t1")));
-        assert_eq!(parse("herdr-mod/toast/a/b"), Some(("toast", "a/b")));
-        assert_eq!(parse("herdr-mod/toast/"), Some(("toast", "")));
-        assert_eq!(parse("herdr-mod//x"), None);
-        assert_eq!(parse("herdr-test"), None);
+        assert_eq!(system_tag("toast", "agent:t1"), "orbit-mod/toast/agent:t1");
+        assert_eq!(parse("orbit-mod/toast/agent:t1"), Some(("toast", "agent:t1")));
+        assert_eq!(parse("orbit-mod/toast/a/b"), Some(("toast", "a/b")));
+        assert_eq!(parse("orbit-mod/toast/"), Some(("toast", "")));
+        assert_eq!(parse("orbit-mod//x"), None);
+        assert_eq!(parse("orbit-test"), None);
     }
 
     #[test]
@@ -106,7 +106,7 @@ mod tests {
             assert!(clicked(&system_tag("toast", "t1")));
             assert_eq!(toast.try_recv().unwrap(), "t1");
             assert!(other.is_empty());
-            assert!(!clicked("herdr-test"), "not a mod's");
+            assert!(!clicked("orbit-test"), "not a mod's");
             assert!(toast.is_empty() && other.is_empty());
         })
         .join()
