@@ -783,12 +783,12 @@ fn notch_island_enabled_with_env(setting: bool, value: Option<&std::ffi::OsStr>)
 
 #[cfg(target_os = "macos")]
 pub fn notch_island_disabled_by_env() -> bool {
-    env_disables_notch_island(std::env::var_os("HERDR_APP_NO_ISLAND").as_deref())
+    env_disables_notch_island(std::env::var_os("ORBIT_NO_ISLAND").as_deref())
 }
 
 impl Person {
     pub fn notch_island_enabled(&self) -> bool {
-        notch_island_enabled_with_env(self.notch_island, std::env::var_os("HERDR_APP_NO_ISLAND").as_deref())
+        notch_island_enabled_with_env(self.notch_island, std::env::var_os("ORBIT_NO_ISLAND").as_deref())
     }
 }
 
@@ -1437,7 +1437,7 @@ mod tests {
     }
 
     #[test]
-    fn notch_island_env_override_respects_herdr_app_no_island() {
+    fn notch_island_env_override_parses_orbit_no_island() {
         use std::ffi::OsStr;
         for (raw, expected) in [
             (None, true),

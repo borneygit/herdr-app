@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SENTINEL: &str = "--herdr-check-job";
-const DIRECT: &str = "HERDR_CHECK_DIRECT";
+const DIRECT: &str = "ORBIT_CHECK_DIRECT";
+const JOB_LABEL_PREFIX: &str = "xyz.orbit.check";
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn interrupt(signal: libc::c_int) {
@@ -59,6 +60,15 @@ struct Invocation {
     cwd: PathBuf,
 }
 
+fn direct_check_requested() -> bool {
+    // SAFETY: getppid takes no arguments and only reads the process parent ID.
+    let parent_pid = unsafe { libc::getppid() };
+    std::env::var(DIRECT)
+        .ok()
+        .and_then(|value| value.parse::<libc::pid_t>().ok())
+        == Some(parent_pid)
+}
+
 /// Called before any AppKit or runtime initialization.
 pub fn startup(args: &[String]) {
     if args.get(1).is_some_and(|arg| arg == SENTINEL) {
@@ -74,9 +84,7 @@ pub fn startup(args: &[String]) {
         return;
     }
     // Only the job's immediate child may bypass submission, never a descendant.
-    let direct = std::env::var(DIRECT).ok().and_then(|s| s.parse::<libc::pid_t>().ok())
-        == Some(unsafe { libc::getppid() });
-    if direct {
+    if direct_check_requested() {
         // main has not started any threads yet.
         unsafe { std::env::remove_var(DIRECT) };
         return;
@@ -279,13 +287,18 @@ impl Drop for Job {
     }
 }
 
+fn job_label(pid: u32, stamp: u128) -> String {
+    format!("{JOB_LABEL_PREFIX}.{pid}.{stamp}")
+}
+
 /// Errors before submission permit fallback; after submission never run a check twice.
 fn submit(args: &[String]) -> io::Result<i32> {
     let mut interrupts = Some(Interrupts::install()?);
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
-    let label = format!("dev.herdr.check.{}.{stamp}", std::process::id());
+    let pid = std::process::id();
+    let label = job_label(pid, stamp);
     let domain = format!("gui/{}", unsafe { libc::getuid() });
-    let dir = PathBuf::from(format!("/tmp/herdr-check-{}-{stamp}", std::process::id()));
+    let dir = PathBuf::from(format!("/tmp/orbit-check-{pid}-{stamp}"));
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let mut job = Job { dir, target: format!("{domain}/{label}"), loaded: false, handed_off: false };
     let invocation = Invocation {
@@ -391,6 +404,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_check_requires_orbit_flag_and_parent_pid() {
+        const EXPECT_DIRECT: &str = "ORBIT_TEST_EXPECT_DIRECT_CHECK";
+        if let Some(expected) = std::env::var_os(EXPECT_DIRECT) {
+            assert_eq!(direct_check_requested(), expected == "1");
+            return;
+        }
+
+        let pid = std::process::id().to_string();
+        for (key, value, expected) in [
+            ("ORBIT_CHECK_DIRECT", pid.as_str(), "1"),
+            ("HERDR_CHECK_DIRECT", pid.as_str(), "0"),
+            ("ORBIT_CHECK_DIRECT", "0", "0"),
+            ("ORBIT_CHECK_DIRECT", "invalid", "0"),
+        ] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "macos_check::tests::direct_check_requires_orbit_flag_and_parent_pid",
+                ])
+                .env_remove("ORBIT_CHECK_DIRECT")
+                .env_remove("HERDR_CHECK_DIRECT")
+                .env(key, value)
+                .env(EXPECT_DIRECT, expected)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{key}={value}:\n{stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn checker_plist_uses_orbit_job_label() {
+        let label = job_label(42, 123);
+        let target = format!("gui/501/{label}");
+        let job = plist("/usr/bin/true", &label, Path::new("/tmp/job"), &target);
+        assert!(
+            job.contains("<key>Label</key><string>xyz.orbit.check.42.123</string>"),
+            "{label}"
+        );
+        assert!(job.contains("<string>gui/501/xyz.orbit.check.42.123</string>"));
+    }
+
+    #[test]
     fn startup_command_timeout_reaps_its_child() {
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
@@ -433,8 +492,8 @@ mod tests {
             return;
         }
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let label = format!("dev.herdr.check.test.{}.{stamp}", std::process::id());
-        let dir = crate::test_tmp().join(format!("herdr-check-test-{stamp}"));
+        let label = format!("{JOB_LABEL_PREFIX}.test.{}.{stamp}", std::process::id());
+        let dir = crate::test_tmp().join(format!("orbit-check-test-{stamp}"));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let mut job = Job { dir, target: format!("{domain}/{label}"), loaded: false, handed_off: false };
         let path = job.dir.join("job.plist");

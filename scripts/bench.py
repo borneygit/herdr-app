@@ -90,8 +90,8 @@ def env():
         HC_SESSION=SESSION,  # Short name avoids macOS socket-path limits.
         XDG_STATE_HOME=f"{ROOT}/state",
         PYTHONIOENCODING="utf-8",
-        HERDR_APP_NO_SOUND="1",
-        HERDR_APP_BENCH=f"{ROOT}/frames.jsonl",
+        ORBIT_NO_SOUND="1",
+        ORBIT_BENCH=f"{ROOT}/frames.jsonl",
         WAYLAND_DISPLAY=e.get("WAYLAND_DISPLAY", ""),
     )
     for key in ("HC_SOCKET", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"):

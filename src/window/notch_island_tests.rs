@@ -7,7 +7,7 @@ use crate::notch_island::{
     PEEK_DURATION, SurfacePhase, fake::FakeNotchIslandHost,
 };
 
-fn run_notch_island_test(name: &str, env: &[(&str, &str)], clear_no_island: bool) {
+fn run_notch_island_test(name: &str, env: &[(&str, &str)]) {
     let home = crate::test_tmp().join(format!("herdr-window-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
@@ -18,11 +18,10 @@ fn run_notch_island_test(name: &str, env: &[(&str, &str)], clear_no_island: bool
         "--test-threads=1",
     ])
     .env("ORBIT_HOME", &home)
-    .env("HERDR_TEST_WINDOW", name);
-    if clear_no_island {
-        cmd.env_remove("HERDR_APP_NO_ISLAND");
-    }
-    cmd.envs(env.iter().copied());
+    .env("HERDR_TEST_WINDOW", name)
+    .env_remove("ORBIT_NO_ISLAND")
+    .env_remove("HERDR_APP_NO_ISLAND")
+    .envs(env.iter().copied());
     let out = cmd.output().unwrap();
     let _ = std::fs::remove_dir_all(home);
     let log = format!(
@@ -174,7 +173,7 @@ fn push_live(
 
 #[test]
 fn notch_island_groups_parents_and_keeps_dock_badge_independent() {
-    run_notch_island_test("notch_island_grouping_window", &[], true);
+    run_notch_island_test("notch_island_grouping_window", &[]);
 }
 
 #[gpui::test]
@@ -224,7 +223,7 @@ fn notch_island_grouping_window(cx: &mut gpui::TestAppContext) {
 
 #[test]
 fn notch_island_peeks_on_background_blocked_and_unseen_done_and_clears_on_focus() {
-    run_notch_island_test("notch_island_peek_window", &[], true);
+    run_notch_island_test("notch_island_peek_window", &[]);
 }
 
 #[gpui::test]
@@ -408,7 +407,7 @@ fn notch_island_peek_window(cx: &mut gpui::TestAppContext) {
 
 #[test]
 fn notch_island_hover_hysteresis_click_and_escape() {
-    run_notch_island_test("notch_island_hover_window", &[], true);
+    run_notch_island_test("notch_island_hover_window", &[]);
 }
 
 #[gpui::test]
@@ -522,7 +521,7 @@ fn expanded_layout(snapshot: &crate::notch_island::NotchIslandSnapshot) -> Expan
 
 #[test]
 fn notch_island_expanded_rows_route_to_the_parent_and_each_visible_child() {
-    run_notch_island_test("notch_island_expanded_rows_window", &[], true);
+    run_notch_island_test("notch_island_expanded_rows_window", &[]);
 }
 
 #[gpui::test]
@@ -646,7 +645,7 @@ fn notch_island_expanded_rows_window(cx: &mut gpui::TestAppContext) {
 
 #[test]
 fn notch_island_focus_and_dismiss_respect_working_blocked_vs_done() {
-    run_notch_island_test("notch_island_focus_dismiss_window", &[], true);
+    run_notch_island_test("notch_island_focus_dismiss_window", &[]);
 }
 
 #[gpui::test]
@@ -881,11 +880,13 @@ fn notch_island_focus_dismiss_window(cx: &mut gpui::TestAppContext) {
 
 #[test]
 fn notch_island_settings_toggle_env_override_and_shutdown() {
-    run_notch_island_test("notch_island_settings_window", &[], true);
     run_notch_island_test(
         "notch_island_env_override_window",
+        &[("ORBIT_NO_ISLAND", "1")],
+    );
+    run_notch_island_test(
+        "notch_island_settings_window",
         &[("HERDR_APP_NO_ISLAND", "1")],
-        false,
     );
 }
 
@@ -981,7 +982,7 @@ fn notch_island_env_override_window(cx: &mut gpui::TestAppContext) {
 
 #[test]
 fn notch_island_peek_click_activates_window_and_outside_click_collapses() {
-    run_notch_island_test("notch_island_peek_click_window", &[], true);
+    run_notch_island_test("notch_island_peek_click_window", &[]);
 }
 
 #[gpui::test]

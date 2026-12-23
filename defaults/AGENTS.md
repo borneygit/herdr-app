@@ -1070,7 +1070,7 @@ What's about the user, never a look:
   count for the rest. Click a row to focus its terminal. The hover `×` and
   header `Mark seen` clear unseen `done` items while keeping active work and
   blocked items visible. Settings > Alerts > `Notch island` changes it live. A nonempty
-  `HERDR_APP_NO_ISLAND` overrides it unless the value is `0` or `false`.
+  `ORBIT_NO_ISLAND` disables it unless the value is `0` or `false` (case-insensitive).
   Other platforms ignore it.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
