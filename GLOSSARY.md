@@ -1,11 +1,11 @@
-# herdr-app
+# Orbit desktop
 
-The native GPUI desktop client for Herdr (`custom/main` thin fork over upstream `herdrdev/herdr-app`). Cross-project terms such as **Sealed Mode** and **IDEA Suite** are defined in `../GLOSSARY.md`.
+Orbit is a native GPUI desktop client for `herdr-core`. Its CLI is `orbit` and its macOS bundle is `Orbit.app`. The Cargo package and crate are named `herdr-app`. The repository is a thin fork of `herdrdev/herdr-app` on `custom/main`. Cross-project terms such as **Sealed Mode** and **IDEA Suite** are defined in `../GLOSSARY.md`.
 
 ## Language
 
 **Workspace Source**:
-The single origin from which `herdr-app` resolves layouts, themes, mods, icons, and file-watch eligibility — either the compile-time embedded **IDEA Suite** in **Sealed Mode** or the user's configuration directory on disk.
+The single origin from which Orbit resolves layouts, themes, mods, icons, and file-watch eligibility — either the compile-time embedded **IDEA Suite** in **Sealed Mode** or the user's configuration directory on disk.
 _Avoid_: asset loader, sealed check, config reader
 
 **Keymap**:

@@ -6,44 +6,45 @@ function Assert($Condition, $Message) {
 }
 
 $id = [guid]::NewGuid().ToString('N')
-$tmp = Join-Path ([IO.Path]::GetTempPath()) "herdr uninstall test-$id"
-$registry = "Software\HerdrTest-$id"
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "orbit uninstall test-$id"
+$registry = "Software\OrbitTest-$id"
 $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$registry\Environment")
 try {
-    $destination = Join-Path $tmp 'Programs\herdr-app'
+    $destination = Join-Path $tmp 'Programs\orbit'
     foreach ($kind in 'ExpandString', 'String') {
-        $menu = if ($kind -eq 'ExpandString') { Join-Path $tmp 'Herdr.lnk' }
+        $menu = if ($kind -eq 'ExpandString') { Join-Path $tmp 'Orbit.lnk' }
         $kept = '%USERPROFILE%\bin;;C:\other;'
-        $envKey.SetValue('Path', "$kept;$destination\;C:\other\herdr-app;$destination", $kind)
+        $envKey.SetValue('Path', "$kept;$destination\;C:\other\orbit;$destination", $kind)
         foreach ($suffix in '', '.old', '.old-backup', '.new', '.install-stage', '-other') {
             New-Item -ItemType Directory -Path "$destination$suffix" -Force | Out-Null
         }
         if ($menu) { New-Item -ItemType File -Path $menu -Force | Out-Null }
         New-Item -ItemType File -Path "$destination.new.json" -Force | Out-Null
         New-Item -ItemType File -Path "$destination.download" -Force | Out-Null
-        Register-HerdrUninstall $destination '1.2.3' "$registry\Uninstall"
+        Register-OrbitUninstall $destination '1.2.3' "$registry\Uninstall"
         $entry = Get-ItemProperty "HKCU:\$registry\Uninstall"
-        Assert ($entry.DisplayName -eq 'Herdr') 'Display name missing'
+        Assert ($entry.DisplayName -eq 'Orbit') 'Display name missing'
+        Assert ($entry.Publisher -eq 'Orbit') 'Publisher missing'
         Assert ($entry.DisplayVersion -eq '1.2.3') 'Display version missing'
         Assert ($entry.InstallLocation -eq $destination) 'Install location missing'
-        Assert ($entry.DisplayIcon.Contains("$destination\herdr-app.exe")) 'Display icon missing'
+        Assert ($entry.DisplayIcon -eq ('"' + "$destination\orbit.exe" + '",0')) 'Display icon missing'
         Assert ($entry.UninstallString.EndsWith('"' + "$destination\uninstall.ps1" + '"')) 'Bad uninstall command'
         Assert ($entry.QuietUninstallString -eq ($entry.UninstallString + ' -Quiet')) 'Quiet command missing'
         Assert ($entry.NoModify -eq 1 -and $entry.NoRepair -eq 1) 'Uninstall flags missing'
 
-        Remove-HerdrApp $destination $menu "$registry\Uninstall" "$registry\Environment"
+        Remove-OrbitApp $destination $menu "$registry\Uninstall" "$registry\Environment"
         $raw = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        Assert ($raw -ceq "$kept;C:\other\herdr-app") "Unrelated PATH entries changed: $raw"
+        Assert ($raw -ceq "$kept;C:\other\orbit") "Unrelated PATH entries changed: $raw"
         Assert ($envKey.GetValueKind('Path') -eq $kind) 'PATH registry type changed'
         Assert (-not (Test-Path "HKCU:\$registry\Uninstall")) 'Installed Apps entry remains'
         if ($menu) { Assert (-not (Test-Path $menu)) 'Start menu shortcut remains' }
         $left = @(Get-ChildItem (Split-Path $destination) -Name)
-        Assert ($left.Count -eq 1 -and $left[0] -eq 'herdr-app-other') 'Cleanup removed a neighbor or left an install artifact'
+        Assert ($left.Count -eq 1 -and $left[0] -eq 'orbit-other') 'Cleanup removed a neighbor or left an install artifact'
     }
     Remove-Item -LiteralPath (Split-Path $destination) -Recurse -Force
     $envKey.SetValue('Path', "$kept;$destination", 'ExpandString')
-    Register-HerdrUninstall $destination '1.2.3' "$registry\Uninstall"
-    Remove-HerdrApp $destination $null "$registry\Uninstall" "$registry\Environment"
+    Register-OrbitUninstall $destination '1.2.3' "$registry\Uninstall"
+    Remove-OrbitApp $destination $null "$registry\Uninstall" "$registry\Environment"
     Assert (-not (Test-Path "HKCU:\$registry\Uninstall")) 'Orphaned Installed Apps entry remains'
     $raw = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     Assert ($raw -ceq $kept) 'Orphaned PATH entry remains'

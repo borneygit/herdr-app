@@ -1,17 +1,17 @@
 param([switch]$Quiet, [string]$RegisterVersion)
 
-$herdrUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Herdr'
+$orbitUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Orbit'
 
-function Register-HerdrUninstall($Destination, $Version, $RegistryPath = $herdrUninstallKey) {
+function Register-OrbitUninstall($Destination, $Version, $RegistryPath = $orbitUninstallKey) {
     $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $uninstall = '"' + $shell + '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $Destination 'uninstall.ps1') + '"'
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($RegistryPath)
     try {
-        $key.SetValue('DisplayName', 'Herdr')
+        $key.SetValue('DisplayName', 'Orbit')
         $key.SetValue('DisplayVersion', $Version)
-        $key.SetValue('Publisher', 'Herdr, Inc.')
+        $key.SetValue('Publisher', 'Orbit')
         $key.SetValue('InstallLocation', $Destination)
-        $key.SetValue('DisplayIcon', '"' + (Join-Path $Destination 'herdr-app.exe') + '",0')
+        $key.SetValue('DisplayIcon', '"' + (Join-Path $Destination 'orbit.exe') + '",0')
         $key.SetValue('UninstallString', $uninstall)
         $key.SetValue('QuietUninstallString', $uninstall + ' -Quiet')
         $key.SetValue('NoModify', 1)
@@ -21,7 +21,7 @@ function Register-HerdrUninstall($Destination, $Version, $RegistryPath = $herdrU
     }
 }
 
-function Get-HerdrInstallArtifacts($Destination) {
+function Get-OrbitInstallArtifacts($Destination) {
     $parent = Split-Path $Destination
     if (-not (Test-Path -LiteralPath $parent)) { return }
     $name = Split-Path $Destination -Leaf
@@ -32,7 +32,7 @@ function Get-HerdrInstallArtifacts($Destination) {
     }
 }
 
-function Remove-HerdrUserPath($Destination, $RegistryPath) {
+function Remove-OrbitUserPath($Destination, $RegistryPath) {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($RegistryPath, $true)
     if (-not $key) { return }
     try {
@@ -42,31 +42,31 @@ function Remove-HerdrUserPath($Destination, $RegistryPath) {
         if ($kept -cne $raw) {
             $key.SetValue('Path', $kept, $key.GetValueKind('Path'))
             # Notify Explorer and other applications without rewriting their PATH.
-            [Environment]::SetEnvironmentVariable('HERDR_INSTALLING', '1', 'User')
-            [Environment]::SetEnvironmentVariable('HERDR_INSTALLING', $null, 'User')
+            [Environment]::SetEnvironmentVariable('ORBIT_INSTALLING', '1', 'User')
+            [Environment]::SetEnvironmentVariable('ORBIT_INSTALLING', $null, 'User')
         }
     } finally {
         $key.Close()
     }
 }
 
-function Remove-HerdrApp($Destination, $Menu, $RegistryPath, $EnvironmentPath) {
-    $dirs = @($Destination) + @(Get-HerdrInstallArtifacts $Destination | Where-Object PSIsContainer | ForEach-Object FullName)
-    foreach ($process in Get-Process -Name 'herdr-app' -ErrorAction SilentlyContinue) {
+function Remove-OrbitApp($Destination, $Menu, $RegistryPath, $EnvironmentPath) {
+    $dirs = @($Destination) + @(Get-OrbitInstallArtifacts $Destination | Where-Object PSIsContainer | ForEach-Object FullName)
+    foreach ($process in Get-Process -Name 'orbit' -ErrorAction SilentlyContinue) {
         $path = $process.Path
         if (-not $path -or (Split-Path $path) -notin $dirs) { continue }
         if ($process.CloseMainWindow() -and $process.WaitForExit(3000)) { continue }
         if (-not $process.HasExited) {
             try { $process.Kill() }
             catch { if (-not $process.HasExited) { throw } }
-            if (-not $process.WaitForExit(5000)) { throw "Herdr did not quit (PID $($process.Id))." }
+            if (-not $process.WaitForExit(5000)) { throw "Orbit did not quit (PID $($process.Id))." }
         }
     }
 
     # Closing the app can apply an update. Enumerate again after it exits.
     # Remove the app binary and staging folders before unregistering so a failed
     # uninstall keeps its Installed Apps entry and uninstall.ps1 for retry.
-    foreach ($artifact in Get-HerdrInstallArtifacts $Destination | Where-Object FullName -ne $Destination) {
+    foreach ($artifact in Get-OrbitInstallArtifacts $Destination | Where-Object FullName -ne $Destination) {
         Remove-Item -LiteralPath $artifact.FullName -Recurse -Force
     }
     if (Test-Path -LiteralPath $Destination) {
@@ -78,7 +78,7 @@ function Remove-HerdrApp($Destination, $Menu, $RegistryPath, $EnvironmentPath) {
     if ($Menu -and (Test-Path -LiteralPath $Menu)) {
         Remove-Item -LiteralPath $Menu -Force
     }
-    Remove-HerdrUserPath $Destination $EnvironmentPath
+    Remove-OrbitUserPath $Destination $EnvironmentPath
     [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($RegistryPath, $false)
 
     if (Test-Path -LiteralPath $Destination) {
@@ -89,9 +89,9 @@ function Remove-HerdrApp($Destination, $Menu, $RegistryPath, $EnvironmentPath) {
 # The source installer and tests use these functions without running removal.
 if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = 'Stop'
-$dir = Join-Path $env:LOCALAPPDATA 'Programs\herdr-app'
+$dir = Join-Path $env:LOCALAPPDATA 'Programs\orbit'
 if ($RegisterVersion) {
-    Register-HerdrUninstall $dir $RegisterVersion
+    Register-OrbitUninstall $dir $RegisterVersion
     return
 }
 
@@ -99,15 +99,15 @@ if ($RegisterVersion) {
 Set-Location -LiteralPath ([IO.Path]::GetTempPath())
 [IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath)
 $programs = [Environment]::GetFolderPath('Programs')
-$menu = if ($programs) { Join-Path $programs 'Herdr.lnk' }
+$menu = if ($programs) { Join-Path $programs 'Orbit.lnk' }
 try {
-    Remove-HerdrApp $dir $menu $herdrUninstallKey 'Environment'
+    Remove-OrbitApp $dir $menu $orbitUninstallKey 'Environment'
     if (-not $Quiet) {
-        Write-Host 'Herdr was uninstalled. herdr-core is still installed so your terminals can keep running. To remove it too, close your terminals and delete %LOCALAPPDATA%\Programs\herdr-core.'
+        Write-Host 'Orbit was uninstalled. herdr-core is still installed so your terminals can keep running. To remove it too, close your terminals and delete %LOCALAPPDATA%\Programs\herdr-core.'
     }
 } catch {
     if (-not $Quiet) {
-        Write-Host "Could not uninstall Herdr: $_"
+        Write-Host "Could not uninstall Orbit: $_"
         if ([Environment]::UserInteractive) {
             try { Read-Host 'Press Enter to close' | Out-Null } catch {}
         }

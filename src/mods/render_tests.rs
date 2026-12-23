@@ -188,11 +188,15 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
     values
 }
 
-fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
+fn module(
+    specifier: &str,
+    mut values: BTreeMap<String, Value>,
+    calls: Rc<RefCell<Calls>>,
+) -> HostModule {
     let keys_raw = values.remove("keysRaw").unwrap_or_else(|| json!("{}"));
     let keys_error = values.remove("keysError").unwrap_or(Value::Null);
     let settings_frame = values.contains_key("unavailableLayoutOptions");
-    let mut module = HostModule::new("herdr");
+    let mut module = HostModule::new(specifier);
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
     }
@@ -343,6 +347,16 @@ fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> Hos
     } else {
         module.declarations(DECLARATIONS)
     }
+}
+
+fn with_host_modules(
+    policy: Policy,
+    values: BTreeMap<String, Value>,
+    calls: Rc<RefCell<Calls>>,
+) -> Result<Policy, HostError> {
+    policy
+        .with_host_module(module("orbit", values.clone(), calls.clone()))?
+        .with_host_module(module("herdr", values, calls))
 }
 
 #[gpui::test]
@@ -499,7 +513,7 @@ fn changes_retries_when_the_files_copy_owning_its_git_scan_closes_or_reloads(cx:
             let reads = preview_reads.clone();
             let mut values = fixture(true, Value::Null, updates("current", "current"));
             values.insert("focused".into(), Value::Null);
-            let herdr = module(values, Rc::new(RefCell::new(Calls::default())))
+            let herdr = module("herdr", values, Rc::new(RefCell::new(Calls::default())))
                 .async_function("exec", move |a| {
                     let args = strings(a.get(1));
                     let (output, blocked) = if a.string(0)? == "sh" {
@@ -713,9 +727,16 @@ fn describe_with_values(
     let calls = Rc::new(RefCell::new(Calls::default()));
     static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
     let policy = Policy::new()
-        .with_storage_path(staged.0.join(format!("store-{}.json", NEXT_STORE.fetch_add(1, Ordering::Relaxed))))
-        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
-        .with_host_module(module(values, calls.clone()))?;
+        .with_storage_path(staged.0.join(format!(
+            "store-{}.json",
+            NEXT_STORE.fetch_add(1, Ordering::Relaxed)
+        )))
+        .with_capabilities(
+            Capabilities::new()
+                .storage(true)
+                .read_roots([staged.0.clone()]),
+        );
+    let policy = with_host_modules(policy, values, calls.clone())?;
     let runtime = ShellRuntime::new_isolated()?;
     let root = setup.map(|s| staged.wrapper(entry, s)).unwrap_or_else(|| staged.0.join(entry));
     let window = cx.add_window(|_, _| Empty);
@@ -1462,7 +1483,8 @@ fn machine_add_needing_input_keeps_the_picker_and_shows_instructions(cx: &mut Te
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let calls = Rc::new(RefCell::new(Calls::default()));
-    let policy = Policy::new().with_host_module(module(fixture(false, props(), updates("current", "current")), calls.clone())).unwrap();
+    let values = fixture(false, props(), updates("current", "current"));
+    let policy = with_host_modules(Policy::new(), values, calls.clone()).unwrap();
     let root = staged.wrapper("mods/machine-add", "this.typed = 'host'; this.add('host', cx);");
     let window = cx.add_window(|_, _| Empty);
     let mut session = window.update(cx, |_, window, cx| {
@@ -1496,8 +1518,8 @@ fn palette_lists_the_entries_mods_declare_in_their_mod_json(cx: &mut TestAppCont
     std::fs::create_dir(&home).unwrap();
     let policy = Policy::new()
         .with_storage_path(staged.0.join("store-palette.json"))
-        .with_capabilities(capabilities_at(home, staged.0.clone(), true))
-        .with_host_module(module(values, calls.clone())).unwrap();
+        .with_capabilities(capabilities_at(home, staged.0.clone(), true));
+    let policy = with_host_modules(policy, values, calls.clone()).unwrap();
     let root = staged.wrapper("frame/palette", "this.query = 'zebra';");
     let window = cx.add_window(|_, _| Empty);
     let mut session = window.update(cx, |_, window, cx| {
@@ -1676,9 +1698,12 @@ fn settings_keyboard_inputs_keep_focus_on_click(cx: &mut TestAppContext) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     let policy = Policy::new()
         .with_storage_path(staged.0.join("store-keyboard-focus.json"))
-        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
-        .with_host_module(module(values, calls.clone()))
-        .unwrap();
+        .with_capabilities(
+            Capabilities::new()
+                .storage(true)
+                .read_roots([staged.0.clone()]),
+        );
+    let policy = with_host_modules(policy, values, calls.clone()).unwrap();
     herdr_shell::policy::set_default(policy);
 
     let runtime = ShellRuntime::new_isolated().unwrap();
@@ -2293,7 +2318,12 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
             Some(&format!("this.page = {page};")),
         )
         .unwrap();
-        let expected = ["Herdr runs your terminals in the background", "Add your other machines", "Choose your panels", "Make it yours"][page - 1];
+        let expected = [
+            "Orbit runs your terminals in the background",
+            "Add your other machines",
+            "Choose your panels",
+            "Make Orbit yours",
+        ][page - 1];
         assert!(tree.contains(expected), "welcome page {page}: {tree}");
     }
     for setup in ["", "this.sent = true;", "this.error = 'Fixture error';"] {
@@ -2497,7 +2527,7 @@ fn settings_machines_shows_wsl_distros_on_windows(cx: &mut TestAppContext) {
     values.insert("unavailableLayoutOptions".into(), json!({}));
     values.get_mut("window").unwrap()["platform"] = json!("windows");
     let calls = Rc::new(RefCell::new(Calls::default()));
-    let policy = Policy::new().with_host_module(module(values, calls.clone())).unwrap();
+    let policy = with_host_modules(Policy::new(), values, calls.clone()).unwrap();
     let root = staged.wrapper(
         "frame/settings",
         "this.picking = 'wsl'; cx.spawn(async (cx) => { await this.loadMachines(); this.selectWsl('Debian', cx); });",
@@ -2530,7 +2560,7 @@ fn settings_machines_shows_wsl_distros_on_windows(cx: &mut TestAppContext) {
     values3.insert("unavailableLayoutOptions".into(), json!({}));
     values3.get_mut("window").unwrap()["platform"] = json!("windows");
     let calls3 = Rc::new(RefCell::new(Calls::default()));
-    let policy3 = Policy::new().with_host_module(module(values3, calls3.clone())).unwrap();
+    let policy3 = with_host_modules(Policy::new(), values3, calls3.clone()).unwrap();
     let root3 = staged.wrapper("frame/settings", "this.picking = 'wsl';");
     let window3 = cx.add_window(|_, _| Empty);
     let mut session3 = window3
