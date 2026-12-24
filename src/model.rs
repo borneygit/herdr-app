@@ -720,11 +720,29 @@ pub fn addresses(node: &Node) -> Vec<String> {
     node.terminals().iter().filter_map(|n| n.terminal().map(str::to_owned)).collect()
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeKind {
+    Main,
+    Linked,
+}
+
+impl WorktreeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Linked => "linked",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FolderInfo {
     /// The checkout's top folder (a worktree's own), else the folder itself.
     pub top: String,
     pub branch: Option<String>,
+    pub worktree: Option<WorktreeKind>,
+    pub head: Option<String>,
+    pub repo: Option<String>,
 }
 
 /// A space as mods see it. `name` is what to call it; `named`: someone gave it
@@ -793,7 +811,7 @@ mod tests {
         assert_eq!(m.space_name(&p, "/home/me"), "~");
         m.pane_folders.insert("x1".into(), "/src/notes".into());
         assert_eq!(m.space_name(&p, "/home/me"), "notes");
-        m.folder_info.insert("t1".into(), FolderInfo { top: "/src/herdr".into(), branch: Some("main".into()) });
+        m.folder_info.insert("t1".into(), FolderInfo { top: "/src/herdr".into(), branch: Some("main".into()), ..Default::default() });
         assert_eq!(m.space_name(&p, "/home/me"), "herdr");
         let names: Vec<String> = p.tabs.iter().map(|c| Model::tab_name(&p, c)).collect();
         assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), ["1", "review", "3"]);
@@ -971,7 +989,7 @@ mod tests {
         let mut m = Model::default();
         m.add_space("p1", "", "/home/me", Tab::new("c1", "", "x1", "t1"));
         m.pane_folders.insert("x1".into(), "/src/repo/sub".into());
-        m.folder_info.insert("t1".into(), FolderInfo { top: "/src/repo".into(), branch: Some("main".into()) });
+        m.folder_info.insert("t1".into(), FolderInfo { top: "/src/repo".into(), branch: Some("main".into()), ..Default::default() });
         assert_eq!(m.remove_pane("x1"), (true, true));
         let p = m.space("p1").unwrap();
         assert_eq!(p.folder, "/src/repo");

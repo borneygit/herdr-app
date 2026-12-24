@@ -2728,9 +2728,14 @@ impl AppWindow {
                     let title = self.terms.get(&p.id).map(|t| t.view.read(cx).title.clone()).or_else(|| {
                         self.live.get(addr).and_then(|r| r.get("title")).and_then(Value::as_str).map(str::to_owned)
                     });
+                    let info = m.folder_info.get(addr);
                     panes.push(json!({
                         "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
-                        "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
+                        "cwd": self.cwds.get(addr),
+                        "branch": info.and_then(|f| f.branch.clone()),
+                        "worktree": info.and_then(|f| f.worktree.map(model::WorktreeKind::as_str)),
+                        "head": info.and_then(|f| f.head.clone()),
+                        "repo": info.and_then(|f| f.repo.clone()),
                         "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": self.program(addr),
                         "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
                         "view": self.presentation.view_name(&p.id),
@@ -2752,14 +2757,31 @@ impl AppWindow {
             let ctx = p.active_tab()?;
             if let Some(block) = block {
                 let address = block.terminal()?;
-                return Some(json!({ "space": p.id, "tab": ctx.id, "pane": null, "terminal": address,
-                    "shown": null, "view": null, "agent": self.shown_agent(), "cwd": self.cwds.get(address) }));
+                let info = m.folder_info.get(address);
+                return Some(json!({
+                    "space": p.id, "tab": ctx.id, "pane": null, "terminal": address,
+                    "shown": null, "view": null, "agent": self.shown_agent(),
+                    "cwd": self.cwds.get(address),
+                    "branch": info.and_then(|f| f.branch.clone()),
+                    "worktree": info.and_then(|f| f.worktree.map(model::WorktreeKind::as_str)),
+                    "head": info.and_then(|f| f.head.clone()),
+                    "repo": info.and_then(|f| f.repo.clone()),
+                }));
             }
             let pane = ctx.focused_pane()?;
-            let cwd = (if self.shows_agent() { self.shown_agent() } else { m.address_of(&pane) }).and_then(|a| self.cwds.get(&a).cloned());
-            Some(json!({ "space": p.id, "tab": ctx.id, "terminal": m.address_of(&pane), "shown": self.presentation.swapped_terminal(&pane),
+            let info_addr = if self.shows_agent() { self.shown_agent() } else { m.address_of(&pane) };
+            let cwd = info_addr.as_deref().and_then(|a| self.cwds.get(a).cloned());
+            let info = info_addr.as_deref().and_then(|a| m.folder_info.get(a));
+            Some(json!({
+                "space": p.id, "tab": ctx.id, "terminal": m.address_of(&pane),
+                "shown": self.presentation.swapped_terminal(&pane),
                 "view": self.presentation.view_name(&pane),
-                "pane": pane, "agent": self.shown_agent(), "cwd": cwd }))
+                "pane": pane, "agent": self.shown_agent(), "cwd": cwd,
+                "branch": info.and_then(|f| f.branch.clone()),
+                "worktree": info.and_then(|f| f.worktree.map(model::WorktreeKind::as_str)),
+                "head": info.and_then(|f| f.head.clone()),
+                "repo": info.and_then(|f| f.repo.clone()),
+            }))
         });
         let machines = self.documents.iter().map(|(name, slot)| json!({
             "name": (!name.is_empty()).then_some(name), "layout": slot.layout(),
@@ -3321,15 +3343,17 @@ impl AppWindow {
                 .or_else(|| rec.get("pid").and_then(Value::as_u64).filter(|_| !addr.contains('/') && crate::wsl::active().is_none()).and_then(crate::process_cwd::read).map(|p| p.to_string_lossy().into_owned()))
                 .or_else(|| rec.get("cwd").and_then(Value::as_str).map(str::to_owned));
             let Some(cwd) = cwd else { continue };
+            let on = addr.split_once('/').map(|(m, _)| m.to_owned());
+            let local = on.is_none() && crate::wsl::active().is_none();
             let busy = busy(rec);
             let last = self.folders_checked.get_mut(addr);
-            if recheck(last.as_deref(), &cwd, busy, self.window_active) {
+            if recheck(last.as_deref(), &cwd, busy, self.window_active, local) {
                 moved |= self.cwds.get(addr) != Some(&cwd);
                 self.cwds.insert(addr.clone(), cwd.clone());
                 let repo = last.as_ref().is_none_or(|l| l.cwd != cwd || l.repo); // until git says otherwise
                 self.folders_checked.insert(addr.clone(), FolderCheck { at: Instant::now(), cwd: cwd.clone(), busy, repo });
                 // Another machine's terminal (`vps/t7`): git runs there.
-                todo.entry((addr.split_once('/').map(|(m, _)| m.to_owned()), cwd)).or_insert_with(Vec::new).push(addr.clone());
+                todo.entry((on, cwd)).or_insert_with(Vec::new).push(addr.clone());
             } else if let Some(last) = last {
                 last.busy = busy;
             }
@@ -6746,8 +6770,20 @@ impl AppWindow {
     }
 
     fn render_edge_reveals(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let chrome = self.shown_chrome();
+        let reveals = chrome.hidden_edge_reveals();
+        if reveals.is_empty() {
+            return Vec::new();
+        }
+        let viewport = self.bounds.borrow().get(&chrome.id).copied();
+        let parent_bounds: Vec<Option<Bounds<Pixels>>> = {
+            let bounds = self.bounds.borrow();
+            reveals.iter().map(|r| bounds.get(r.parent_id).copied()).collect()
+        };
+        let zoom = settings::zoom();
         let mut out = Vec::new();
-        for child in self.shown_chrome().hidden_edge_reveals() {
+        for (reveal_entry, parent) in reveals.into_iter().zip(parent_bounds) {
+            let child = reveal_entry.node;
             if !child.hidden {
                 continue;
             }
@@ -6759,6 +6795,7 @@ impl AppWindow {
             if !is_left && !is_right {
                 continue;
             }
+            let (top, bottom) = edge_reveal_vertical_insets(parent, viewport, zoom);
             let id = child.id.clone();
             let edge = reveal.edge;
             let command = reveal.command.clone();
@@ -6773,8 +6810,8 @@ impl AppWindow {
             let el = div()
                 .id(SharedString::from(format!("edge-reveal-{}", child.id)))
                 .absolute()
-                .top(settings::z(46.0))
-                .bottom(settings::z(8.0))
+                .top(top)
+                .bottom(bottom)
                 .when(is_left, |d| d.left_0())
                 .when(is_right, |d| d.right_0())
                 .w(strip_w)
@@ -7850,8 +7887,12 @@ struct FolderCheck {
 }
 
 /// Changes made outside Herdr (a commit in another app): looked for this often,
-/// in repos, while the window is in front.
+/// in remote/WSL repos, while the window is in front.
 const FOLDER_FALLBACK: Duration = Duration::from_secs(60);
+/// Local repos read `.git/HEAD` directly without spawning `git`, so fast commands
+/// (`git checkout --detach`, branch switches) are picked up cheaply.
+const LOCAL_FOLDER_FALLBACK: Duration = Duration::from_secs(1);
+const LOCAL_INACTIVE_FOLDER_FALLBACK: Duration = Duration::from_secs(2);
 
 /// An agent working, or a program other than the shell in front (an agent
 /// between turns isn't, even started from a shell).
@@ -7860,41 +7901,276 @@ fn busy(rec: &Value) -> bool {
     rec["status"] == "working" || !(program("shell") || program("agent"))
 }
 
-/// Whether to ask a terminal's folder for its repo and branch again: only when
-/// the answer could have changed. It moved, a command or an agent's turn just
-/// ended there (a checkout, a commit), or a repo's fallback is due.
-fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool) -> bool {
+/// Whether to ask a terminal's folder for its repo and branch again: when it
+/// moved, a command or an agent's turn just ended there, or a repo's fallback
+/// interval elapsed (1s/2s locally without forking `git`; 60s active-only remotely).
+fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool, local: bool) -> bool {
     let Some(last) = last else { return true };
-    last.cwd != cwd || (last.busy && !busy) || (active && last.repo && last.at.elapsed() > FOLDER_FALLBACK)
+    if last.cwd != cwd || (last.busy && !busy) {
+        return true;
+    }
+    if !last.repo {
+        return false;
+    }
+    let elapsed = last.at.elapsed();
+    if local {
+        elapsed >= if active { LOCAL_FOLDER_FALLBACK } else { LOCAL_INACTIVE_FOLDER_FALLBACK }
+    } else {
+        active && elapsed > FOLDER_FALLBACK
+    }
 }
 
 /// Set once the app starts quitting, the OS ending the session included: the
 /// saved layout stays as it was.
 pub static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn edge_reveal_vertical_insets(
+    parent: Option<Bounds<Pixels>>,
+    viewport: Option<Bounds<Pixels>>,
+    zoom: f32,
+) -> (Pixels, Pixels) {
+    let min_top = px(46.0 * zoom);
+    let base_bottom = px(8.0 * zoom);
+    let (Some(parent), Some(viewport)) = (parent, viewport) else {
+        return (min_top, base_bottom);
+    };
+    let parent_top = (parent.origin.y - viewport.origin.y).max(px(0.0));
+    let viewport_bottom = viewport.origin.y + viewport.size.height;
+    let parent_bottom = parent.origin.y + parent.size.height;
+    let parent_bottom_inset = (viewport_bottom - parent_bottom).max(px(0.0));
+    let top = parent_top.max(min_top);
+    let bottom = parent_bottom_inset + base_bottom;
+    if top + bottom >= viewport.size.height {
+        (parent_top, parent_bottom_inset)
+    } else {
+        (top, bottom)
+    }
+}
+
+fn strip_one_newline(s: &str) -> &str {
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
+}
+
+fn parse_git_head(git_dir: &std::path::Path) -> (Option<String>, Option<String>) {
+    let Ok(raw) = std::fs::read_to_string(git_dir.join("HEAD")) else {
+        return (None, None);
+    };
+    let line = strip_one_newline(&raw);
+    if let Some(branch) = line.strip_prefix("ref: refs/heads/") {
+        return if branch.is_empty() { (None, None) } else { (Some(branch.to_owned()), None) };
+    }
+    if line.len() >= 7 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (None, Some(line[..7].to_owned()));
+    }
+    (None, None)
+}
+
+fn read_commondir(git_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let raw = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let rel = strip_one_newline(&raw);
+    if rel.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(rel);
+    Some(if path.is_absolute() { path.to_path_buf() } else { git_dir.join(path) })
+}
+
+fn is_bare_git_config(dir: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dir.join("config")) else {
+        return false;
+    };
+    let mut in_core = false;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_core = line[1..line.len() - 1].trim().eq_ignore_ascii_case("core");
+            continue;
+        }
+        if in_core
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("bare")
+        {
+            let value = val.split(['#', ';']).next().unwrap_or("").trim();
+            return value.eq_ignore_ascii_case("true");
+        }
+    }
+    false
+}
+
+fn resolve_local_git_dir(dir: &std::path::Path, dot_git: &std::path::Path, is_dir: bool) -> Option<std::path::PathBuf> {
+    if is_dir {
+        return Some(dot_git.to_path_buf());
+    }
+    let raw = std::fs::read_to_string(dot_git).ok()?;
+    let stripped = strip_one_newline(raw.strip_prefix('\u{feff}').unwrap_or(&raw));
+    let target = stripped.strip_prefix("gitdir:")?.trim_start_matches([' ', '\t']);
+    if target.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(target);
+    Some(if path.is_absolute() { path.to_path_buf() } else { dir.join(path) })
+}
+
+fn local_folder_info(cwd: &str) -> (model::FolderInfo, bool) {
+    let none = model::FolderInfo { top: cwd.into(), ..Default::default() };
+    let start = std::path::Path::new(cwd);
+    if !start.exists() {
+        return (none, true);
+    }
+    for dir in start.ancestors() {
+        if dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            return (none, false);
+        }
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && is_bare_git_config(dir) {
+            return (none, false);
+        }
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::metadata(&dot_git) else {
+            continue;
+        };
+        let Some(git_dir) = resolve_local_git_dir(dir, &dot_git, meta.is_dir()) else {
+            return (none, true);
+        };
+        if !git_dir.join("HEAD").is_file() {
+            return (none, true);
+        }
+        let common_dir = read_commondir(&git_dir).unwrap_or_else(|| git_dir.clone());
+        if is_bare_git_config(&common_dir) {
+            return (none, false);
+        }
+        let canon_git = std::fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone());
+        let canon_common = std::fs::canonicalize(&common_dir).unwrap_or_else(|_| common_dir.clone());
+        let worktree = if canon_git == canon_common {
+            model::WorktreeKind::Main
+        } else {
+            model::WorktreeKind::Linked
+        };
+        let (branch, head) = parse_git_head(&git_dir);
+        return (
+            model::FolderInfo {
+                top: dir.to_string_lossy().into_owned(),
+                branch,
+                worktree: Some(worktree),
+                head,
+                repo: Some(canon_common.to_string_lossy().into_owned()),
+            },
+            true,
+        );
+    }
+    (none, false)
+}
+
+fn normalize_slash_path(value: &str) -> String {
+    let normalized = value.replace('\\', "/");
+    if normalized.len() > 1 {
+        normalized.trim_end_matches('/').to_owned()
+    } else {
+        normalized
+    }
+}
+
+fn run_git_cmd(on: Option<&str>, args: &[String]) -> Option<(bool, Vec<u8>, Vec<u8>)> {
+    match on {
+        Some(m) => mods::run_remote(m, "git", args, None).ok().map(|(code, out, err)| (code == 0, out, err)),
+        None if crate::wsl::active().is_some() => crate::wsl::command("git", None).args(args).output().ok().map(|o| (o.status.success(), o.stdout, o.stderr)),
+        None => crate::spawn::command("git").args(args).output().ok().map(|o| (o.status.success(), o.stdout, o.stderr)),
+    }
+}
+
+fn is_non_worktree_git_err(err: &[u8]) -> bool {
+    let msg = String::from_utf8_lossy(err).to_lowercase();
+    msg.contains("not a git repository") || msg.contains("must be run in a work tree")
+}
+
+fn single_git_rev_parse(cwd: &str, on: Option<&str>, flag: &str) -> Option<String> {
+    let args = ["-C", cwd, "rev-parse", "--path-format=absolute", flag].map(str::to_owned);
+    let (true, out, _) = run_git_cmd(on, &args)? else { return None };
+    let val = strip_one_newline(&String::from_utf8_lossy(&out)).to_owned();
+    (!val.is_empty()).then_some(val)
+}
+
+fn remote_folder_info(cwd: &str, on: Option<&str>) -> (model::FolderInfo, bool) {
+    let none = model::FolderInfo { top: cwd.into(), ..Default::default() };
+    let args = [
+        "-C", cwd, "rev-parse", "--path-format=absolute",
+        "--is-inside-work-tree", "--show-toplevel", "--git-dir", "--git-common-dir",
+    ].map(str::to_owned);
+    let Some((ok, out, err)) = run_git_cmd(on, &args) else {
+        return (none, true);
+    };
+    if !ok {
+        return (none, !is_non_worktree_git_err(&err));
+    }
+    let lines: Vec<String> = String::from_utf8_lossy(&out).lines().map(str::to_owned).collect();
+    let (top, git_dir, common_dir) = if let [inside, top, git_dir, common_dir] = lines.as_slice() {
+        if inside != "true" {
+            return (none, false);
+        }
+        (top.clone(), git_dir.clone(), common_dir.clone())
+    } else {
+        let inside_args = ["-C", cwd, "rev-parse", "--is-inside-work-tree"].map(str::to_owned);
+        let Some((true, inside_out, _)) = run_git_cmd(on, &inside_args) else {
+            return (none, true);
+        };
+        if strip_one_newline(&String::from_utf8_lossy(&inside_out)) != "true" {
+            return (none, false);
+        }
+        let (Some(top), Some(git_dir), Some(common_dir)) = (
+            single_git_rev_parse(cwd, on, "--show-toplevel"),
+            single_git_rev_parse(cwd, on, "--git-dir"),
+            single_git_rev_parse(cwd, on, "--git-common-dir"),
+        ) else {
+            return (none, true);
+        };
+        (top, git_dir, common_dir)
+    };
+    let branch_args = ["-C", cwd, "symbolic-ref", "--short", "-q", "HEAD"].map(str::to_owned);
+    let (branch, head) = match run_git_cmd(on, &branch_args) {
+        Some((true, bout, _)) => {
+            let b = strip_one_newline(&String::from_utf8_lossy(&bout)).to_owned();
+            if !b.is_empty() { (Some(b), None) } else { (None, None) }
+        }
+        _ => {
+            let head_args = ["-C", cwd, "rev-parse", "--short", "HEAD"].map(str::to_owned);
+            let h = run_git_cmd(on, &head_args).and_then(|(hok, hout, _)| {
+                if !hok { return None; }
+                let s = strip_one_newline(&String::from_utf8_lossy(&hout)).to_owned();
+                (!s.is_empty()).then_some(s)
+            });
+            (None, h)
+        }
+    };
+    let worktree = if normalize_slash_path(&git_dir) == normalize_slash_path(&common_dir) {
+        model::WorktreeKind::Main
+    } else {
+        model::WorktreeKind::Linked
+    };
+    (
+        model::FolderInfo {
+            top,
+            branch,
+            worktree: Some(worktree),
+            head,
+            repo: Some(common_dir),
+        },
+        true,
+    )
+}
+
 /// The repo a folder is in (a worktree counts as its main checkout's), else the
-/// folder itself, and the branch; and whether it is a repo (or git couldn't say).
+/// folder itself, and its branch/worktree/head/repo; and whether it is a repo (or couldn't say).
 fn folder_info(cwd: &str, home: &str, on: Option<&str>) -> (model::FolderInfo, bool) {
-    let none = model::FolderInfo { top: cwd.into(), branch: None };
+    let none = model::FolderInfo { top: cwd.into(), ..Default::default() };
     if on.is_none() && cwd == home {
         return (none, false);
     }
-    let args = ["-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"].map(str::to_owned);
-    let ran = match on {
-        Some(m) => mods::run_remote(m, "git", &args, None).ok().map(|(code, out, err)| (code == 0, out, err)),
-        None if crate::wsl::active().is_some() => crate::wsl::command("git", None).args(&args).output().ok().map(|o| (o.status.success(), o.stdout, o.stderr)),
-        None => crate::spawn::command("git").args(&args).output().ok().map(|o| (o.status.success(), o.stdout, o.stderr)),
-    };
-    let Some((true, out, _)) = ran else {
-        // Only git's own "no" means no repo; a failed run, a repo without commits
-        // or one git won't read are asked again.
-        let no = ran.is_some_and(|(_, _, err)| String::from_utf8_lossy(&err).to_lowercase().contains("not a git repository"));
-        return (none, !no);
-    };
-    let out: Vec<String> = String::from_utf8_lossy(&out).lines().map(str::to_owned).collect();
-    let [top, head] = out.as_slice() else { return (none, true) };
-    let branch = (head != "HEAD").then(|| head.clone());
-    (model::FolderInfo { top: top.clone(), branch }, true)
+    if on.is_none() && crate::wsl::active().is_none() {
+        return local_folder_info(cwd);
+    }
+    remote_folder_info(cwd, on)
 }
 
 fn terminal_block<'a>(chrome: &'a Node, focused: Option<&str>) -> Option<&'a Node> {
@@ -13419,19 +13695,178 @@ export default class Probe extends View { render() { return div().child("probe")
     }
 
     #[test]
+    fn edge_reveal_vertical_insets_clips_to_parent_bounds() {
+        use super::edge_reveal_vertical_insets;
+        use gpui::{Bounds, point, px, size};
+
+        let make = |y: f32, h: f32| Bounds { origin: point(px(0.0), px(y)), size: size(px(1200.0), px(h)) };
+        let viewport = make(0.0, 800.0);
+        // Flat root: standard top=46, bottom=8.
+        assert_eq!(edge_reveal_vertical_insets(Some(viewport), Some(viewport), 1.0), (px(46.0), px(8.0)));
+        // Nested workbench-body ending 28px above bottom statusbar: bottom = 28 + 8 = 36.
+        let body = make(0.0, 772.0);
+        assert_eq!(edge_reveal_vertical_insets(Some(body), Some(viewport), 1.0), (px(46.0), px(36.0)));
+        // Parent starting below titlebar at y=60: top respects parent_top (60 > 46).
+        let lower_body = make(60.0, 712.0);
+        assert_eq!(edge_reveal_vertical_insets(Some(lower_body), Some(viewport), 1.0), (px(60.0), px(36.0)));
+        // Zoomed 1.5x.
+        assert_eq!(edge_reveal_vertical_insets(Some(body), Some(viewport), 1.5), (px(69.0), px(40.0)));
+        // Degenerate tiny viewport falls back to unclamped parent bounds.
+        let tiny = make(0.0, 40.0);
+        assert_eq!(edge_reveal_vertical_insets(Some(make(4.0, 20.0)), Some(tiny), 1.0), (px(4.0), px(16.0)));
+        // Missing bounds falls back to standard insets.
+        assert_eq!(edge_reveal_vertical_insets(None, Some(viewport), 1.0), (px(46.0), px(8.0)));
+        assert_eq!(edge_reveal_vertical_insets(Some(body), None, 1.0), (px(46.0), px(8.0)));
+    }
+
+    #[test]
+    fn local_folder_info_handles_worktrees_detached_bare_and_special_paths() {
+        use super::{local_folder_info, model::WorktreeKind};
+        use std::process::Command;
+
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed in {cwd:?}");
+        };
+
+        let root = std::env::temp_dir().join(format!("orbit-folder-info-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Non-git dir.
+        let non_git = root.join("plain");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let (info, is_repo) = local_folder_info(&non_git.to_string_lossy());
+        assert!(!is_repo);
+        assert_eq!(info.worktree, None);
+        assert_eq!(info.branch, None);
+
+        // Unborn branch after git init.
+        let repo = root.join("main-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-b", "main"]);
+        let canon_repo = std::fs::canonicalize(&repo).unwrap();
+        let canon_common = std::fs::canonicalize(repo.join(".git")).unwrap();
+        let (info, is_repo) = local_folder_info(&canon_repo.to_string_lossy());
+        assert!(is_repo);
+        assert_eq!(info.worktree, Some(WorktreeKind::Main));
+        assert_eq!(info.branch.as_deref(), Some("main"));
+        assert_eq!(info.head, None);
+        assert_eq!(info.repo.as_deref(), Some(canon_common.to_string_lossy().as_ref()));
+
+        // Committed repo + nested subdir.
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run(&repo, &["add", "README.md"]);
+        run(&repo, &["commit", "-m", "init"]);
+        let sub = canon_repo.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (info, is_repo) = local_folder_info(&sub.to_string_lossy());
+        assert!(is_repo);
+        assert_eq!(info.top, canon_repo.to_string_lossy());
+        assert_eq!(info.worktree, Some(WorktreeKind::Main));
+        assert_eq!(info.branch.as_deref(), Some("main"));
+
+        // Inside .git and .git/refs.
+        for inside in [canon_repo.join(".git"), canon_repo.join(".git/refs")] {
+            let (info, is_repo) = local_folder_info(&inside.to_string_lossy());
+            assert!(!is_repo, "{inside:?}");
+            assert_eq!(info.worktree, None);
+            assert_eq!(info.branch, None);
+        }
+
+        // Linked worktree.
+        let wt = root.join("linked-wt");
+        run(&repo, &["worktree", "add", "-b", "feat/x", &wt.to_string_lossy()]);
+        let canon_wt = std::fs::canonicalize(&wt).unwrap();
+        let (info, is_repo) = local_folder_info(&canon_wt.to_string_lossy());
+        assert!(is_repo);
+        assert_eq!(info.top, canon_wt.to_string_lossy());
+        assert_eq!(info.worktree, Some(WorktreeKind::Linked));
+        assert_eq!(info.branch.as_deref(), Some("feat/x"));
+        assert_eq!(info.repo.as_deref(), Some(canon_common.to_string_lossy().as_ref()));
+
+        // Detached HEAD.
+        run(&repo, &["checkout", "--detach"]);
+        let (info, is_repo) = local_folder_info(&canon_repo.to_string_lossy());
+        assert!(is_repo);
+        assert_eq!(info.worktree, Some(WorktreeKind::Main));
+        assert_eq!(info.branch, None);
+        assert!(info.head.as_deref().is_some_and(|h| h.len() == 7 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+
+        // Bare repo.
+        let bare = root.join("bare.git");
+        run(&root, &["init", "--bare", &bare.to_string_lossy()]);
+        let (info, is_repo) = local_folder_info(&bare.to_string_lossy());
+        assert!(!is_repo);
+        assert_eq!(info.worktree, None);
+        let bare_refs = bare.join("refs");
+        let (info, is_repo) = local_folder_info(&bare_refs.to_string_lossy());
+        assert!(!is_repo);
+        assert_eq!(info.worktree, None);
+
+        // Separate git dir (.git file without commondir) counts as Main worktree.
+        let sep_work = root.join("sep-work");
+        let sep_git = root.join("sep-gitdir");
+        std::fs::create_dir_all(&sep_work).unwrap();
+        run(&sep_work, &["init", "-b", "dev", "--separate-git-dir", &sep_git.to_string_lossy()]);
+        let canon_sep = std::fs::canonicalize(&sep_work).unwrap();
+        let (info, is_repo) = local_folder_info(&canon_sep.to_string_lossy());
+        assert!(is_repo);
+        assert_eq!(info.worktree, Some(WorktreeKind::Main));
+        assert_eq!(info.branch.as_deref(), Some("dev"));
+
+        // Path with literal newline and trailing space.
+        #[cfg(unix)]
+        {
+            let weird_parent = root.join("weird\nname ");
+            let weird_repo = weird_parent.join("repo ");
+            std::fs::create_dir_all(&weird_repo).unwrap();
+            run(&weird_repo, &["init", "-b", "main"]);
+            let canon_weird = std::fs::canonicalize(&weird_repo).unwrap();
+            let (info, is_repo) = local_folder_info(&canon_weird.to_string_lossy());
+            assert!(is_repo);
+            assert_eq!(info.worktree, Some(WorktreeKind::Main));
+            assert_eq!(info.branch.as_deref(), Some("main"));
+            assert_eq!(info.top, canon_weird.to_string_lossy());
+
+            // Linked worktree with trailing space + newline in gitdir file.
+            let weird_wt = weird_parent.join("wt ");
+            run(&weird_repo, &["commit", "--allow-empty", "-m", "empty"]);
+            run(&weird_repo, &["worktree", "add", "-b", "weird-wt", &weird_wt.to_string_lossy()]);
+            let canon_weird_wt = std::fs::canonicalize(&weird_wt).unwrap();
+            let (info, is_repo) = local_folder_info(&canon_weird_wt.to_string_lossy());
+            assert!(is_repo);
+            assert_eq!(info.worktree, Some(WorktreeKind::Linked));
+            assert_eq!(info.branch.as_deref(), Some("weird-wt"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_folder_is_asked_again_only_when_its_answer_could_have_changed() {
-        use super::{FOLDER_FALLBACK, FolderCheck, recheck};
+        use super::{FOLDER_FALLBACK, FolderCheck, LOCAL_FOLDER_FALLBACK, LOCAL_INACTIVE_FOLDER_FALLBACK, recheck};
         use std::time::{Duration, Instant};
         let checked = |busy, repo, ago: Duration| FolderCheck { at: Instant::now() - ago, cwd: "/src".into(), busy, repo };
         let (now, later) = (Duration::ZERO, FOLDER_FALLBACK + Duration::from_secs(1));
-        assert!(recheck(None, "/src", false, false), "never asked");
-        assert!(!recheck(Some(&checked(false, true, now)), "/src", false, true), "nothing happened");
-        assert!(recheck(Some(&checked(false, true, now)), "/elsewhere", false, false), "it moved");
-        assert!(recheck(Some(&checked(true, true, now)), "/src", false, false), "a command or turn ended");
-        assert!(!recheck(Some(&checked(false, true, now)), "/src", true, true), "one started");
-        assert!(recheck(Some(&checked(false, true, later)), "/src", false, true), "a repo, a minute on, in front");
-        assert!(!recheck(Some(&checked(false, true, later)), "/src", false, false), "not while the window is behind");
-        assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true), "not a repo: never on a timer");
+        assert!(recheck(None, "/src", false, false, false), "never asked");
+        assert!(!recheck(Some(&checked(false, true, now)), "/src", false, true, false), "remote nothing happened");
+        assert!(recheck(Some(&checked(false, true, now)), "/elsewhere", false, false, false), "it moved");
+        assert!(recheck(Some(&checked(true, true, now)), "/src", false, false, false), "a command or turn ended");
+        assert!(!recheck(Some(&checked(false, true, now)), "/src", true, true, false), "remote one started");
+        assert!(recheck(Some(&checked(false, true, later)), "/src", false, true, false), "remote repo, a minute on, in front");
+        assert!(!recheck(Some(&checked(false, true, later)), "/src", false, false, false), "remote not while the window is behind");
+        assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true, false), "remote not a repo: never on a timer");
+        assert!(!recheck(Some(&checked(false, true, Duration::from_millis(500))), "/src", false, true, true), "local before 1s");
+        assert!(recheck(Some(&checked(false, true, LOCAL_FOLDER_FALLBACK + Duration::from_millis(10))), "/src", false, true, true), "local active after 1s");
+        assert!(!recheck(Some(&checked(false, true, LOCAL_FOLDER_FALLBACK + Duration::from_millis(10))), "/src", false, false, true), "local inactive before 2s");
+        assert!(recheck(Some(&checked(false, true, LOCAL_INACTIVE_FOLDER_FALLBACK + Duration::from_millis(10))), "/src", false, false, true), "local inactive after 2s");
+        assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true, true), "local not a repo: never on a timer");
     }
 
     #[test]
