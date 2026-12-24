@@ -920,13 +920,28 @@ The main ones:
   `pane.focus {terminal}` prefers the first visible layout terminal block showing that
   address, then its model pane. Clicking a terminal block focuses it too.
   While a layout terminal block is focused, implicit split/close/zoom/go/swap and
-  `terminal.show` fail, as do `terminal.open`/`terminal.keep` with place right/down.
+  pane tab commands and `terminal.show` fail, as do `terminal.open`/`terminal.keep`
+  with place right/down.
   They never act on the terminal's source pane. An explicit `pane` still targets that
   model pane; composition edits belong to the mod (edit its layout instead).
   When a key or click closes a tab or pane that would end a live coding agent,
   Orbit asks for confirmation. Esc, Cancel, or pressing the close shortcut
   again keeps the tab or pane open. Scripts and commands with
   `confirmed: true` close tabs and panes immediately.
+  `pane.close` closes the targeted pane tab and its terminal. The other pane tabs
+  in the slot stay open.
+  `pane.tab.new {pane?, name?, folder?, argv?, task?, focus?}` opens a terminal in
+  the target pane's slot (default: the focused pane). The folder defaults to the
+  target terminal's folder, then the space's folder. Use
+  `pane.tab.new {pane?, name?, mod, props?, focus?}` for a mod. The new pane tab
+  is selected in the slot by default. `focus: false` keeps the current selection.
+  If a person opens a terminal pane tab without a target or focused pane, Orbit
+  opens the first tab in the current space or creates a space. Scripts need a target pane.
+  `pane.tab.select {pane?, index}` selects by 1-based position in the slot, and
+  `pane.tab.select {pane}` selects that pane directly. `pane.tab.select:2` selects
+  the second pane tab in the focused slot in a keybinding.
+  `pane.tab.next {pane?}` and `pane.tab.prev {pane?}` wrap within the target slot
+  (default: the focused pane's slot).
   Closing panes, tabs or spaces ends the terminals in them. Core ends dependent
   children and keeps children started with `--outlive-parent` running.
   On cores older than 0.1.13, Orbit ends hidden children too, stopping at

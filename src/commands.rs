@@ -90,6 +90,20 @@ pub const COMMANDS: &[Command] = &[
     cmd("tab.move", &[opt("id"), opt("index"), opt("by")], "Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping."),
     cmd("pane.split", &[req("direction"), opt("pane"), opt("argv"), opt("mod"), opt("props")], "Split a pane (default: the focused one) \"right\" or \"down\" with a new terminal, or with a mod (`mod`, its `props`) beside it."),
     cmd(
+        "pane.tab.new",
+        &[
+            opt("pane"),
+            opt("name"),
+            opt("folder"),
+            opt("argv"),
+            opt("task"),
+            opt("mod"),
+            opt("props"),
+            opt("focus"),
+        ],
+        "Add a terminal or mod tab in the same slot as the target pane (default: focused).",
+    ),
+    cmd(
         "pane.close",
         &[opt("pane"), opt("confirmed")],
         "Close a pane and end its terminal. Keys and clicks ask for confirmation if closing would end a live agent. Scripts and confirmed: true close immediately.",
@@ -109,6 +123,21 @@ pub const COMMANDS: &[Command] = &[
     cmd("tab.unsettle", &[opt("id")], "Bring a settled tab back to the lists."),
     cmd("tab.next", &[], "Show the next tab."),
     cmd("tab.prev", &[], "Show the previous tab."),
+    cmd(
+        "pane.tab.select",
+        &[opt("pane"), opt("index")],
+        "Focus a pane tab by id or by its 1-based index in the target pane's slot.",
+    ),
+    cmd(
+        "pane.tab.next",
+        &[opt("pane")],
+        "Focus the next pane tab in the slot, wrapping.",
+    ),
+    cmd(
+        "pane.tab.prev",
+        &[opt("pane")],
+        "Focus the previous pane tab in the slot, wrapping.",
+    ),
     cmd("pane.zoom", &[opt("pane")], "Show only this pane of its tab, or all again."),
     cmd("pane.rename", &[opt("pane"), opt("name")], "Name a pane (default: the focused one; asks the person when no name; an empty name: unnamed again)."),
     cmd("pane.focus", &[opt("pane"), opt("terminal")], "Focus a pane (or the pane showing a terminal)."),
@@ -258,6 +287,45 @@ pub fn listing() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_tab_commands_are_discoverable_and_accept_pane_targets() {
+        let commands = listing();
+        for (name, args) in [
+            (
+                "pane.tab.new",
+                &[
+                    "pane", "name", "folder", "argv", "task", "mod", "props", "focus",
+                ][..],
+            ),
+            ("pane.tab.select", &["pane", "index"][..]),
+            ("pane.tab.next", &["pane"][..]),
+            ("pane.tab.prev", &["pane"][..]),
+        ] {
+            let expected = json!(
+                args.iter()
+                    .map(|arg| json!({"name": arg, "required": false}))
+                    .collect::<Vec<_>>()
+            );
+            let command = commands
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is missing from command discovery"));
+            assert_eq!(command["args"], expected, "{name}");
+            let command = find(name).unwrap();
+            assert!(validate_args(command, &json!({"pane": "p2"})).is_ok());
+            assert!(
+                validate_args(command, &json!({"pane": 2}))
+                    .unwrap_err()
+                    .contains("argument pane must be a string")
+            );
+        }
+        let select = find("pane.tab.select").unwrap();
+        assert_eq!(shorthand(select, "2"), json!({"index": 2}));
+        assert!(validate_args(select, &json!({"pane": "p1", "index": 2})).is_ok());
+    }
 
     #[test]
     fn long_control_timeouts_are_reserved_for_eval_and_screenshot() {

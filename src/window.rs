@@ -883,6 +883,7 @@ enum LaunchTarget {
     Space { name: String, tab_name: String },
     Tab { name: String },
     Split { target: String, axis: Axis },
+    PaneTab { target: String, name: String },
 }
 
 struct TerminalLaunch {
@@ -3686,6 +3687,26 @@ impl AppWindow {
         }).detach();
     }
 
+    fn require_launch_pane(
+        &self,
+        target: &str,
+        space: &str,
+        tab: &str,
+        machine: Option<&str>,
+    ) -> Result<(), String> {
+        let changed = || "the target pane changed during launch".to_owned();
+        let target_space = self.model.space_of(target).ok_or_else(changed)?;
+        self.require_document(target_space.machine.as_deref())?;
+        let target_machine = self.split_machine(self.model.address_of(target).as_deref(), space);
+        if target_space.id != space
+            || !self.model.tab_of(target).is_some_and(|t| t.id == tab)
+            || target_machine.as_deref() != machine
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     fn commit_launch(&mut self, launch: TerminalLaunch, address: &str, cwd: String, same_view: bool) -> Result<Value, String> {
         let TerminalLaunch { target, machine, space, tab, pane, focus, .. } = launch;
         self.require_document(machine.as_deref())?;
@@ -3711,15 +3732,7 @@ impl AppWindow {
                 json!({ "space": space, "tab": tab, "terminal": address })
             }
             LaunchTarget::Split { target, axis } => {
-                let Some(target_space) = self.model.space_of(&target).filter(|s| s.id == space) else {
-                    return Err("the target pane changed during launch".into());
-                };
-                self.require_document(target_space.machine.as_deref())?;
-                if !self.model.tab_of(&target).is_some_and(|t| t.id == tab)
-                    || self.split_machine(self.model.address_of(&target).as_deref(), &space) != machine
-                {
-                    return Err("the target pane changed during launch".into());
-                }
+                self.require_launch_pane(&target, &space, &tab, machine.as_deref())?;
                 let split = if focus {
                     self.model.split(&target, axis, &pane, address)
                 } else {
@@ -3729,6 +3742,17 @@ impl AppWindow {
                     return Err("the target pane changed during launch".into());
                 }
                 json!({ "pane": pane, "terminal": address })
+            }
+            LaunchTarget::PaneTab { target, name } => {
+                self.require_launch_pane(&target, &space, &tab, machine.as_deref())?;
+                let mut block = model::pane(&pane, address);
+                let name = name.trim();
+                block.title = (!name.is_empty()).then(|| name.to_owned());
+                let group = self
+                    .model
+                    .add_pane_tab(&target, block, focus)
+                    .ok_or("the target pane changed during launch")?;
+                json!({ "pane": pane, "group": group, "tab": tab, "terminal": address })
             }
         };
         self.born.borrow_mut().insert(address.to_owned(), Instant::now());
@@ -3847,13 +3871,99 @@ impl AppWindow {
         let on = self.split_machine(target_addr.as_deref(), &space);
         let new = self.model.fresh_id_on("p", on.as_deref());
         let mut root = self.model.tab(&ctx).expect("target tab").root.clone();
-        root.split(&target, axis, Node::block(new.clone(), Content::Terminal { terminal: String::new() }), "initial-size".into());
+        root.split_slot(&target, axis, model::pane(&new, ""), "initial-size".into());
         let size = self.model.active_tab().filter(|tab| tab.id == ctx)
             .and_then(|_| self.initial_size(&root, &new, window));
         Ok(TerminalLaunch {
             target: LaunchTarget::Split { target, axis },
             machine: on, space, tab: ctx, pane: new, focus: true, argv, cwd, follow, size,
         })
+    }
+
+    fn prepare_pane_tab(
+        &mut self,
+        args: &Value,
+        focus: bool,
+        window: &Window,
+    ) -> Result<TerminalLaunch, String> {
+        let target = Self::owned(args, "pane")
+            .or_else(|| self.model.focused_pane())
+            .ok_or("no pane to add a tab to")?;
+        let (Some(space), Some(tab)) = (self.model.space_of(&target), self.model.tab_of(&target))
+        else {
+            return Err(format!("no pane {target:?}"));
+        };
+        let address = self.model.address_of(&target);
+        let folder = Self::owned(args, "folder");
+        let follow = folder.is_none();
+        let cwd = folder
+            .or_else(|| address.as_ref().and_then(|a| self.cwds.get(a).cloned()))
+            .unwrap_or_else(|| space.folder.clone());
+        let (space, tab, mut root) = (space.id.clone(), tab.id.clone(), tab.root.clone());
+        let machine = self.split_machine(address.as_deref(), &space);
+        let pane = self.model.fresh_id_on("p", machine.as_deref());
+        root.add_pane_tab(&target, model::pane(&pane, ""), "initial-size".into(), true)
+            .ok_or_else(|| format!("no pane {target:?}"))?;
+        let size = self
+            .model
+            .active_tab()
+            .filter(|active| active.id == tab)
+            .and_then(|_| self.initial_size(&root, &pane, window));
+        let name = Self::owned(args, "name").unwrap_or_default();
+        let argv = Self::agent_argv(
+            Self::argv(args),
+            Self::arg(args, "task"),
+            machine.as_deref(),
+        );
+        Ok(TerminalLaunch {
+            target: LaunchTarget::PaneTab { target, name },
+            machine,
+            space,
+            tab,
+            pane,
+            focus,
+            argv,
+            cwd,
+            follow,
+            size,
+        })
+    }
+
+    fn new_mod_pane_tab(
+        &mut self,
+        args: &Value,
+        mod_name: String,
+        focus: bool,
+    ) -> Result<Value, String> {
+        let target = Self::owned(args, "pane")
+            .or_else(|| self.model.focused_pane())
+            .ok_or("no pane to add a tab to")?;
+        let tab = self
+            .model
+            .tab_of(&target)
+            .filter(|tab| tab.root.pane_slot_id(&target).is_some())
+            .ok_or_else(|| format!("no pane {target:?}"))?
+            .id
+            .clone();
+        if self.view_mod(&mod_name).is_none() {
+            return Err(format!("no mod {mod_name:?} in mods/"));
+        }
+        let machine = self.model.space_of(&target).and_then(|s| s.machine.clone());
+        self.require_document(machine.as_deref())?;
+        let pane = self.model.fresh_id_on("p", machine.as_deref());
+        let props = args.get("props").cloned().unwrap_or(Value::Null);
+        let content = Content::Mod {
+            name: mod_name,
+            props,
+        };
+        let mut block = Node::block(&pane, content);
+        let name = Self::arg(args, "name").unwrap_or_default().trim();
+        block.title = (!name.is_empty()).then(|| name.to_owned());
+        let group = self
+            .model
+            .add_pane_tab(&target, block, focus)
+            .ok_or_else(|| format!("no pane {target:?}"))?;
+        Ok(json!({ "pane": pane, "group": group, "tab": tab }))
     }
 
     /// A mod as a pane beside the target (a viewer next to the shell).
@@ -4257,7 +4367,26 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "pane.equalize" | "terminal.keep" | "terminal.park") {
+        if matches!(
+            name,
+            "space.new"
+                | "space.close"
+                | "space.rename"
+                | "space.move"
+                | "tab.new"
+                | "tab.close"
+                | "tab.rename"
+                | "tab.move"
+                | "pane.tab.new"
+                | "pane.split"
+                | "pane.close"
+                | "pane.swap"
+                | "pane.rename"
+                | "pane.resize"
+                | "pane.equalize"
+                | "terminal.keep"
+                | "terminal.park"
+        ) {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
@@ -4319,6 +4448,19 @@ impl AppWindow {
                     self.prepare_space("", folder, Some(title), argv, task, None, focus, window)
                 } else {
                     self.prepare_tab(Self::owned(args, "space"), title, folder, argv, task, focus, window)?
+                }
+            }
+            "pane.tab.new" if Self::arg(args, "mod").is_none() => {
+                let focus = Self::focus(args).ok_or("pane.tab.new focus is true or false")?;
+                if person && args.get("pane").is_none() && self.model.focused_pane().is_none() {
+                    let (title, folder, argv, task) = tab_args();
+                    if self.model.active_space().is_none() {
+                        self.prepare_space("", folder, Some(title), argv, task, None, focus, window)
+                    } else {
+                        self.prepare_tab(None, title, folder, argv, task, focus, window)?
+                    }
+                } else {
+                    self.prepare_pane_tab(args, focus, window)?
                 }
             }
             "pane.split" if Self::arg(args, "mod").is_none() => {
@@ -4519,6 +4661,40 @@ impl AppWindow {
                 }
             }
             // ---- panes
+            "pane.tab.new" => {
+                let Some(focus) = Self::focus(a) else {
+                    return self.fail("pane.tab.new focus is true or false");
+                };
+                let Some(mod_name) = Self::owned(a, "mod") else {
+                    return;
+                };
+                let result = self.new_mod_pane_tab(a, mod_name, focus);
+                self.answer(result);
+            }
+            "pane.tab.select" | "pane.tab.next" | "pane.tab.prev" => {
+                let explicit = Self::owned(a, "pane");
+                let pane = if name == "pane.tab.select" && a.get("index").is_none() {
+                    explicit
+                } else {
+                    let Some(target) = explicit.or_else(|| self.model.focused_pane()) else {
+                        return self.fail("no pane tab target");
+                    };
+                    if let Some(index) = a.get("index") {
+                        let Some(index) = index.as_u64().and_then(|i| usize::try_from(i).ok())
+                        else {
+                            return self.fail("pane.tab.select index must be a positive integer");
+                        };
+                        self.model.pane_tab_at(&target, index)
+                    } else {
+                        self.model
+                            .step_pane_tab(&target, if name == "pane.tab.next" { 1 } else { -1 })
+                    }
+                };
+                if pane.is_some_and(|p| self.focus_model_pane(&p, window, cx)) {
+                    return;
+                }
+                return self.fail("no such pane tab");
+            }
             "pane.split" => {
                 let axis = match Self::split_axis(a) {
                     Ok(axis) => axis,
@@ -4587,20 +4763,10 @@ impl AppWindow {
                     return;
                 }
                 let pane = Self::owned(a, "pane").or_else(|| Self::arg(a, "terminal").and_then(|t| self.model.pane_of(t)));
-                let Some(p) = pane.filter(|p| self.model.tab_of(p).is_some()) else { return self.fail("no such pane") };
-                self.presentation.clear_swap(&p);
-                self.agent = self.model.address_of(&p);
-                if self
-                    .presentation
-                    .view_name(&p)
-                    .and_then(|name| self.view_mod(name))
-                    .is_some_and(|f| f.hint.focusable)
-                {
-                    return self.focus_block(&p, window, cx);
+                if pane.is_some_and(|p| self.focus_model_pane(&p, window, cx)) {
+                    return;
                 }
-                self.focused_block = None;
-                self.model.focus_pane(&p);
-                self.focused_pane = None;
+                return self.fail("no such pane");
             }
             "pane.go" => {
                 let dir = Self::arg(a, "direction").unwrap_or_default();
@@ -5294,6 +5460,29 @@ impl AppWindow {
         self.model.focus_pane(&to);
         self.focused_pane = None;
         self.sync(window, cx);
+    }
+
+    fn focus_model_pane(&mut self, p: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let node = self.model.tab_of(p).and_then(|t| t.root.find(p));
+        if !node.is_some_and(Node::is_pane) {
+            return false;
+        }
+        self.presentation.clear_swap(p);
+        self.agent = self.model.address_of(p);
+        if self
+            .presentation
+            .view_name(p)
+            .and_then(|name| self.view_mod(name))
+            .is_some_and(|f| f.hint.focusable)
+        {
+            self.focus_block(p, window, cx);
+        } else {
+            self.focused_block = None;
+            self.model.focus_pane(p);
+            self.focused_pane = None;
+            self.sync(window, cx);
+        }
+        true
     }
 
     /// Until the mod takes the keyboard, the window holds the keys.
@@ -8405,11 +8594,8 @@ fn swap_with_neighbor(model: &mut Model, from: &str, explicit: bool, neighbor: O
     if explicit && !shown {
         return Err(format!("pane.swap direction needs a pane in the shown tab, not {from:?}"));
     }
-    if let Some(to) = neighbor
-        && let Some(ctx) = model.tab_of(from).map(|c| c.id.clone())
-        && let Some(c) = model.tab_mut(&ctx)
-    {
-        c.root.swap(from, &to);
+    if let Some(to) = neighbor {
+        model.swap_panes(from, &to)?;
     }
     Ok(())
 }
@@ -8429,7 +8615,9 @@ fn swap_by(args: &Value) -> Result<SwapBy<'_>, String> {
 
 fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
-        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "pane.equalize" | "pane.view" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
+        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize"
+        | "pane.equalize" | "pane.view" | "terminal.show" | "pane.tab.new" | "pane.tab.select"
+        | "pane.tab.next" | "pane.tab.prev" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
@@ -8732,20 +8920,27 @@ fn sibling_columns_in_row<'n, 'a>(
     parent_of: &impl Fn(&str) -> Option<&'a str>,
 ) -> Vec<SiblingColumn<'n>> {
     if node.axis() == Some(Axis::Row) {
+        let sibling_in_slot = |slot: &'n Node| {
+            let panes = if matches!(slot.kind, Kind::Stack { .. }) {
+                slot.children()
+            } else {
+                std::slice::from_ref(slot)
+            };
+            panes
+                .iter()
+                .rev()
+                .find(|pane| pane.terminal().and_then(parent_of) == Some(parent))
+        };
         let mut cols = Vec::new();
         for child in node.children() {
-            if child.terminal().and_then(parent_of) == Some(parent) {
+            if let Some(pane) = sibling_in_slot(child) {
                 cols.push(SiblingColumn {
                     slot_id: &child.id,
-                    last_sibling_id: &child.id,
+                    last_sibling_id: &pane.id,
                     pane_count: 1,
                 });
             } else if child.axis() == Some(Axis::Column)
-                && let Some(last_sibling) = child
-                    .children()
-                    .iter()
-                    .rev()
-                    .find(|n| n.terminal().and_then(parent_of) == Some(parent))
+                && let Some(last_sibling) = child.children().iter().rev().find_map(sibling_in_slot)
             {
                 cols.push(SiblingColumn {
                     slot_id: &child.id,
@@ -8825,7 +9020,13 @@ fn adopt_layout<'a>(
         model.tab(&ctx_id).and_then(|tab| adoption_split_target(tab, addr, &parent_of))
     {
         let container = adoption_id(model, "s", addr);
-        model.tab_mut(&ctx_id).unwrap().root.split(&target, axis, model::pane(&pane, addr), container);
+        let root = &mut model.tab_mut(&ctx_id).unwrap().root;
+        let pane = model::pane(&pane, addr);
+        if root.find(&target).is_some_and(Node::is_pane) {
+            root.split_slot(&target, axis, pane, container);
+        } else {
+            root.split(&target, axis, pane, container);
+        }
     } else {
         model.add_tab_unselected(space, Tab::new(&ctx_id, "", &pane, addr));
     }
@@ -12409,6 +12610,423 @@ export default class extends View {
     }
 
     #[test]
+    fn pane_tab_terminal_launches_use_the_target_slot_and_human_fallbacks() {
+        in_own_process("pane_tab_terminal_launch");
+    }
+
+    #[gpui::test]
+    fn pane_tab_terminal_launch(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("pane_tab_terminal_launch") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id":"root","type":"block","content":{"tab":"active"}}),
+        );
+        let (sent, requests) = std::sync::mpsc::channel();
+        let mut addresses = ["first", "second", "third", "split", "stale"].into_iter();
+        let core = crate::hc::with_test_rpc(move |request| {
+            Some(Ok(match request["method"].as_str() {
+                Some("terminal.run" | "terminal.kill") => {
+                    let address =
+                        (request["method"] == "terminal.run").then(|| addresses.next().unwrap());
+                    sent.send(request).unwrap();
+                    json!({"address": address})
+                }
+                _ => json!({}),
+            }))
+        });
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+            this.documents.entry(String::new()).or_default().available = true;
+            let reply = this.run_as("pane.tab.new", json!({}), false, window, cx);
+            assert_eq!(reply["error"], "no pane to add a tab to");
+            let bad_focus = this.run_as("pane.tab.new", json!({"focus": "no"}), true, window, cx);
+            assert_eq!(bad_focus["error"], "pane.tab.new focus is true or false");
+            assert_eq!(
+                this.run_as(
+                    "pane.tab.new",
+                    json!({"name":"First","folder":"/start"}),
+                    true,
+                    window,
+                    cx
+                ),
+                json!({"ok":true})
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.try_recv().unwrap()["params"]["cwd"], "/start");
+        view.update_in(cx, |this, window, cx| {
+            let tab = this.model.active_tab().unwrap();
+            assert_eq!(tab.name, "First");
+            assert_eq!(tab.root.panes()[0].terminal(), Some("first"));
+            let id = tab.id.clone();
+            this.model.remove_tab(&id);
+            this.sync(window, cx);
+            let reply = this.run_as("pane.tab.new", json!({}), false, window, cx);
+            assert_eq!(reply["error"], "no pane to add a tab to");
+            assert_eq!(
+                this.run_as("pane.tab.new", json!({"name":"Second"}), true, window, cx),
+                json!({"ok":true})
+            );
+        });
+        cx.run_until_parked();
+        requests.try_recv().unwrap();
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (tab_id, target, reply) = view.update_in(cx, |this, window, cx| {
+            assert_eq!(this.model.spaces.len(), 1);
+            let tab = this.model.active_tab().unwrap();
+            assert_eq!(tab.name, "Second");
+            let original = tab.root.panes()[0];
+            assert_eq!(original.terminal(), Some("second"));
+            let (tab_id, target) = (tab.id.clone(), original.id.clone());
+            this.cwds.insert("second".into(), "/inherited".into());
+            let (reply, received) = std::sync::mpsc::channel();
+            let args = json!({"pane": target, "name": "  Third  ", "focus": false});
+            let cmd = json!({"do": "pane.tab.new", "args": args});
+            this.handle(super::Request::Control { cmd, reply }, window, cx);
+            assert!(matches!(
+                received.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            (tab_id, target, received)
+        });
+        cx.run_until_parked();
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request["params"]["cwd"], "/inherited");
+        assert_eq!(request["params"]["argv"], json!([]));
+        assert_eq!(request["params"]["labels"]["herdr.tab"], tab_id);
+        let cols = request["params"]["size"]["cols"].as_u64().unwrap();
+        let reply = reply.try_recv().unwrap();
+        assert_eq!(reply["terminal"], "third");
+        assert_eq!(reply["tab"], tab_id);
+        let pane = reply["pane"].as_str().unwrap();
+        let split = view.update_in(cx, |this, window, cx| {
+            let tab = this.model.active_tab().unwrap();
+            let group = tab.root.find(reply["group"].as_str().unwrap()).unwrap();
+            assert_eq!(group.find(pane).unwrap().title.as_deref(), Some("Third"));
+            assert_eq!(group.active_child().unwrap().id, target);
+            assert_eq!(this.model.focused_pane().as_deref(), Some(target.as_str()));
+            let (reply, received) = std::sync::mpsc::channel();
+            let args = json!({"pane": pane, "direction": "right"});
+            let cmd = json!({"do": "pane.split", "args": args});
+            this.handle(super::Request::Control { cmd, reply }, window, cx);
+            received
+        });
+        cx.run_until_parked();
+        let split_cols = requests.try_recv().unwrap()["params"]["size"]["cols"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            split_cols > 1 && split_cols < cols,
+            "split got {split_cols} of {cols} columns"
+        );
+        assert_eq!(split.try_recv().unwrap()["terminal"], "split");
+        let stale = view.update_in(cx, |this, window, cx| {
+            let (reply, received) = std::sync::mpsc::channel();
+            let args = json!({"pane": target, "argv": ["probe"], "task": "check cwd"});
+            let cmd = json!({"do": "pane.tab.new", "args": args});
+            this.handle(super::Request::Control { cmd, reply }, window, cx);
+            this.model.remove_pane(&target);
+            received
+        });
+        cx.run_until_parked();
+        let request = requests.try_recv().unwrap();
+        assert!(request["params"]["argv"].to_string().contains("check cwd"));
+        assert_eq!(
+            stale.try_recv().unwrap()["error"],
+            "the target pane changed during launch"
+        );
+        let kill = requests.try_recv().unwrap();
+        assert_eq!(kill["method"], "terminal.kill");
+        assert_eq!(kill["params"]["terminal"], "stale");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.model.all_addresses(), ["third", "split"]);
+        });
+    }
+
+    #[test]
+    fn pane_tab_commands_select_wrap_and_restore_keyboard_focus() {
+        in_own_process("pane_tab_navigation");
+    }
+
+    #[gpui::test]
+    fn pane_tab_navigation(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("pane_tab_navigation") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "focus-probe",
+            r#"
+import { View, div } from "gpui-kit";
+import { nextCommand, setShared } from "herdr";
+export default class extends View {
+  init(_, cx) {
+    cx.spawn(async () => {
+      let count = 0;
+      for (;;) if (await nextCommand() === "focus") setShared("pane-tab.focus", ++count);
+    });
+  }
+  render() { return div().size_full(); }
+}
+"#,
+            json!({"id":"root","type":"block","content":{"tab":"active"}}),
+        );
+        std::fs::write(
+            crate::mods::app_dir().join("mods/focus-probe/mod.json"),
+            r#"{ "place": "none", "focusable": true }"#,
+        )
+        .unwrap();
+        let (mod_pane, group) = view.update_in(cx, |this, window, cx| {
+            window.activate_window();
+            this.sync_folders(window, cx);
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.add_space("s", "", "/space", super::Tab::new("t", "", "shell", "a"));
+            this.model.add_pane_tab("shell", crate::model::pane("covered", "b"), false);
+            this.sync(window, cx);
+            let r = this.run_as("pane.tab.new", json!({
+                "pane":"covered", "mod":"focus-probe", "props":{"file":"notes"}, "name":" Notes ", "focus":false
+            }), false, window, cx);
+            assert_eq!(r["tab"], "t", "{r}");
+            let (pane, group) = (r["pane"].as_str().unwrap(), r["group"].as_str().unwrap());
+            let tab = this.model.active_tab().unwrap();
+            let slot = tab.root.find(group).unwrap();
+            let node = slot.find(pane).unwrap();
+            assert_eq!(node.title.as_deref(), Some("Notes"));
+            assert!(matches!(node.content(), Some(super::Content::Mod { name, props })
+                if name == "focus-probe" && props == &json!({"file": "notes"})));
+            assert_eq!(slot.active_child().unwrap().id, "shell");
+            for args in [json!({}), json!({"index":0}), json!({"index":4}), json!({"index":"2"}),
+                         json!({"pane":"missing"}), json!({"pane":group})] {
+                let r = this.run_as("pane.tab.select", args, false, window, cx);
+                assert!(r.get("error").is_some(), "{r}");
+            }
+            assert_eq!(this.model.focused_pane().as_deref(), Some("shell"));
+            assert_eq!(
+                this.run_as("pane.tab.select:2", json!({}), false, window, cx),
+                json!({"ok":true})
+            );
+            assert_eq!(this.model.focused_pane().as_deref(), Some("covered"));
+            let r = this.run_as("pane.view", json!({"pane":"covered","mode":"chat","mod":"focus-probe"}), false, window, cx);
+            assert_eq!(r, json!({"ok":true}));
+            (pane.to_owned(), group.to_owned())
+        });
+        cx.run_until_parked();
+        let focus_count = || {
+            crate::mods::shared("pane-tab.focus")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        };
+        assert!(focus_count() > 0, "pane.view gave the mod focus");
+        for (cmd, args, expected) in [
+            ("pane.tab.select", json!({"pane":"shell"}), "shell"),
+            ("pane.tab.next", json!({"pane":"covered"}), "covered"),
+            (
+                "pane.tab.select",
+                json!({"pane":"shell","index":3}),
+                mod_pane.as_str(),
+            ),
+            ("pane.tab.next", json!({}), "shell"),
+            ("pane.tab.prev", json!({}), mod_pane.as_str()),
+        ] {
+            let before = focus_count();
+            view.update_in(cx, |this, window, cx| {
+                assert_eq!(
+                    this.run_as(cmd, args, false, window, cx),
+                    json!({"ok":true})
+                );
+                let tab = this.model.active_tab().unwrap();
+                let slot = tab.root.find(&group).unwrap();
+                assert_eq!(slot.active_child().unwrap().id, expected);
+                assert_eq!(this.model.focused_pane().as_deref(), Some(expected));
+                if expected == "shell" {
+                    assert!(this.terms["shell"].focus.is_focused(window));
+                    assert!(this.focused_block.is_none());
+                }
+            });
+            cx.run_until_parked();
+            if expected == "covered" {
+                assert!(
+                    focus_count() > before,
+                    "the reselected pane.view mod got focus"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pane_tab_layout_operations_keep_stacks_together() {
+        in_own_process("pane_tab_layout_operations");
+    }
+
+    #[gpui::test]
+    fn pane_tab_layout_operations(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("pane_tab_layout_operations") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id":"root","type":"block","content":{"tab":"active"}}),
+        );
+        let (left, right) = view.update_in(cx, |this, window, cx| {
+            use crate::{layout::Axis, model::pane};
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model
+                .add_space("s", "", "/", super::Tab::new("t", "", "p", "parent"));
+            let left = this
+                .model
+                .add_pane_tab("p", pane("p2", "left-tab"), false)
+                .unwrap();
+            this.model.split("p", Axis::Row, "q", "neighbor");
+            let right = this
+                .model
+                .add_pane_tab("q", pane("q2", "right-tab"), true)
+                .unwrap();
+            this.sync(window, cx);
+            (left, right)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.update_in(cx, |this, window, cx| {
+            let reply = this.run_as(
+                "pane.swap",
+                json!({"pane":"p","direction":"right"}),
+                false,
+                window,
+                cx,
+            );
+            assert_eq!(reply, json!({"ok":true}));
+            let root = &this.model.active_tab().unwrap().root;
+            assert_eq!(
+                root.children()
+                    .iter()
+                    .map(|n| n.id.as_str())
+                    .collect::<Vec<_>>(),
+                [&right, &left]
+            );
+            assert_eq!(root.find(&left).unwrap().active_child().unwrap().id, "p");
+            assert_eq!(root.find(&right).unwrap().active_child().unwrap().id, "q2");
+        });
+    }
+
+    #[test]
+    fn pane_tab_adoption_splits_beside_stacks_and_full_columns() {
+        in_own_process("pane_tab_adoption");
+    }
+
+    #[gpui::test]
+    fn pane_tab_adoption(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("pane_tab_adoption") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id":"root","type":"block","content":{"tab":"active"}}),
+        );
+        view.update_in(cx, |this, _, _| {
+            use crate::{layout::Axis, model::pane};
+            this.model
+                .add_space("s", "", "/", super::Tab::new("t", "", "p", "parent"));
+            let parent = this
+                .model
+                .add_pane_tab("p", pane("p2", "parent-tab"), false)
+                .unwrap();
+            for (addr, extra) in [
+                ("w1", "extra-1"),
+                ("w2", "extra-2"),
+                ("w3", "extra-3"),
+                ("w4", "extra-4"),
+            ] {
+                this.live
+                    .insert(addr.into(), json!({"state":"live","parent":"parent"}));
+                this.adopt(vec![(addr.into(), "s".into(), Some("t".into()))]);
+                if addr != "w4" {
+                    let pane_id = this.model.pane_of(addr).unwrap();
+                    this.model
+                        .add_pane_tab(&pane_id, pane(extra, extra), true)
+                        .unwrap();
+                }
+            }
+            let root = &this.model.active_tab().unwrap().root;
+            assert_eq!(
+                root.axis(),
+                Some(Axis::Row),
+                "adoption must split beside the parent stack"
+            );
+            let [parent_slot, column, fourth] = root.children() else {
+                panic!("fourth sibling must open a slot beside the full column");
+            };
+            assert_eq!(parent_slot.id, parent);
+            assert_eq!(column.axis(), Some(Axis::Column));
+            assert_eq!(column.children().len(), 3);
+            for (slot, terminal) in column.children().iter().zip(["w1", "w2", "w3"]) {
+                assert_eq!(slot.children()[0].terminal(), Some(terminal));
+                assert_eq!(slot.children().len(), 2);
+            }
+            assert_eq!(fourth.terminal(), Some("w4"));
+        });
+    }
+
+    #[test]
+    fn pane_tab_close_kills_only_the_confirmed_terminal() {
+        in_own_process("pane_tab_close");
+    }
+
+    #[gpui::test]
+    fn pane_tab_close(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("pane_tab_close") {
+            return;
+        }
+        let (view, cx) = open_window(
+            cx,
+            "unused",
+            "",
+            json!({"id":"root","type":"block","content":{"tab":"active"}}),
+        );
+        let (core, kills) = record_terminal_kills();
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model
+                .add_space("s", "", "/", super::Tab::new("t", "", "shell", "zsh"));
+            this.model
+                .add_pane_tab("shell", crate::model::pane("agent", "worker"), true);
+            this.live
+                .insert("worker".into(), json!({"foreground":{"argv":["codex"]}}));
+            this.sync(window, cx);
+            this.run_key("pane.close", json!({}), window, cx);
+            let [dialog] = this.overlays.as_slice() else {
+                panic!("closing the selected agent must prompt");
+            };
+            assert_eq!(this.copies[&dialog.slot].inst.props["title"], "Close pane?");
+            assert_eq!(this.model.all_addresses(), ["zsh", "worker"]);
+        });
+        cx.run_until_parked();
+        assert!(kills.try_recv().is_err());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.model.active_tab().unwrap().id, "t");
+            assert_eq!(this.model.all_addresses(), ["zsh"]);
+            assert_eq!(this.model.focused_pane().as_deref(), Some("shell"));
+        });
+        assert_eq!(kills.try_recv().unwrap(), "worker");
+        assert!(kills.try_recv().is_err());
+    }
+
+    #[test]
     fn new_tabs_without_focus_leave_the_shown_tab() {
         in_own_process("tab_new_without_focus");
     }
@@ -13881,14 +14499,30 @@ export default class Probe extends View { render() { return div().child("probe")
     #[test]
     fn composition_commands_never_default_to_a_source_pane() {
         use serde_json::json;
-        for name in ["pane.split", "pane.close", "pane.zoom", "pane.go", "pane.swap", "pane.equalize", "pane.view", "terminal.show"] {
+        for name in [
+            "pane.split",
+            "pane.close",
+            "pane.zoom",
+            "pane.swap",
+            "pane.equalize",
+            "pane.view",
+            "terminal.show",
+            "pane.tab.new",
+            "pane.tab.select",
+            "pane.tab.next",
+            "pane.tab.prev",
+        ] {
             assert!(super::needs_model_pane(name, &json!({})), "{name}");
             assert!(super::needs_model_pane(name, &json!({"pane": null})), "{name}");
-        }
-        for name in ["pane.split", "pane.close", "pane.zoom", "pane.swap", "pane.equalize", "pane.view", "terminal.show"] {
             assert!(!super::needs_model_pane(name, &json!({"pane": "explicit-pane"})), "{name}");
         }
-        assert!(super::needs_model_pane("pane.go", &json!({"pane": "explicit-pane"})));
+        for args in [
+            json!({}),
+            json!({"pane":null}),
+            json!({"pane":"explicit-pane"}),
+        ] {
+            assert!(super::needs_model_pane("pane.go", &args));
+        }
         for name in ["terminal.open", "terminal.keep"] {
             for place in ["right", "down"] {
                 assert!(super::needs_model_pane(name, &json!({"place": place})), "{name} {place}");
