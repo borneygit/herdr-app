@@ -29,14 +29,11 @@ fn split_snap_respects_alt_and_both_limits() {
 
 #[test]
 fn v4_snap_px_collapse_damping_and_ease_out() {
-    use super::{col_anim_ease_out, collapse_drag_width, snap_px_detent};
+    use super::{col_anim_ease_out, snap_px_detent};
     assert_eq!(snap_px_detent(228., &[224., 280., 480.], 160., 420., false), (224., true));
     assert_eq!(snap_px_detent(228., &[224., 280., 480.], 160., 420., true), (228., false));
     assert_eq!(snap_px_detent(240., &[224., 280., 480.], 160., 420., false), (240., false));
     assert_eq!(snap_px_detent(224., &[224.], 240., 420., false), (224., false));
-    assert_eq!(collapse_drag_width(110.), 110.);
-    assert_eq!(collapse_drag_width(40.), 40.);
-    assert_eq!(collapse_drag_width(-200.), 0.);
     assert!((col_anim_ease_out(0., 200., 0.) - 0.).abs() < 1e-4);
     assert!((col_anim_ease_out(0., 200., 1.) - 200.).abs() < 1e-4);
     assert!(col_anim_ease_out(0., 200., 0.5) > 150., "cubic ease-out moves quickly early");
@@ -698,9 +695,9 @@ fn workbench_collapse_drag(cx: &mut gpui::TestAppContext) {
         (live_w, end)
     };
 
-    // 1. Left column drags continuously below min (160) to 80px and 20px.
+    // 1. Left column clamps visually at min (160) while pointer crosses collapse_below (140).
     let (w80, _) = drag_left(cx, 80.0, false);
-    assert_eq!(w80, px(80.0), "col-left must shrink continuously past min");
+    assert_eq!(w80, px(160.0), "col-left must visually clamp at min");
     let end_recover = view.read_with(cx, |this, _| {
         assert_eq!(this.drag.as_ref().and_then(|d| d.collapsing.as_deref()), Some("col-left"));
         point(this.bounds.borrow()["col-left"].left() + px(210.0), px(90.0))
@@ -717,29 +714,29 @@ fn workbench_collapse_drag(cx: &mut gpui::TestAppContext) {
         assert!(!this.chrome.find("col-left").unwrap().hidden);
     });
 
-    // Releasing inside [collapse_below, min) snaps back to min (160) without hiding.
+    // Releasing inside [collapse_below, min) stays visually clamped at min (160) without hiding.
     let (w150, _) = drag_left(cx, 150.0, true);
-    assert_eq!(w150, px(150.0));
+    assert_eq!(w150, px(160.0));
     view.read_with(cx, |this, _| {
         let left = this.chrome.find("col-left").unwrap();
         assert!(!left.hidden);
         assert_eq!(left.size, Some(super::Span::Px { px: 160.0 }));
     });
 
-    // Dragging left to 224 then below collapse_below (40px) hides col-left and restores pre-drag size.
+    // Dragging left to 224 then below collapse_below (40px) keeps visual width at min (160), hides col-left, and restores pre-drag size.
     view.update_in(cx, |this, window, cx| {
         this.run("layout.resize", json!({ "id": "col-left", "px": 224 }), window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let (w40, _) = drag_left(cx, 40.0, true);
-    assert_eq!(w40, px(40.0));
+    assert_eq!(w40, px(160.0));
     view.read_with(cx, |this, _| {
         let left = this.chrome.find("col-left").unwrap();
         assert!(left.hidden, "col-left must hide when released below collapse_below");
         assert_eq!(left.size, Some(super::Span::Px { px: 224.0 }));
     });
 
-    // 2. Right column with col-detail hidden (After mode): shrinks to 90px, snaps in [180, 200), collapses at 40px.
+    // 2. Right column with col-detail hidden (After mode): clamps visually at min (200), collapses at 40px.
     let drag_right = |cx: &mut VisualTestContext, prev_id: &str, target_w: f32, release: bool| {
         let (start_x, total) = view.read_with(cx, |this, _| {
             let bounds = this.bounds.borrow();
@@ -760,7 +757,7 @@ fn workbench_collapse_drag(cx: &mut gpui::TestAppContext) {
         live_w
     };
     let rw190 = drag_right(cx, "col-main", 190.0, true);
-    assert_eq!(rw190, px(190.0), "col-right (After) must shrink continuously into buffer");
+    assert_eq!(rw190, px(200.0), "col-right (After) must visually clamp at min");
     view.read_with(cx, |this, _| {
         let right = this.chrome.find("col-right").unwrap();
         assert!(!right.hidden);
@@ -772,7 +769,7 @@ fn workbench_collapse_drag(cx: &mut gpui::TestAppContext) {
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let rw40 = drag_right(cx, "col-main", 40.0, true);
-    assert_eq!(rw40, px(40.0), "col-right (After) must shrink continuously below collapse_below");
+    assert_eq!(rw40, px(200.0), "col-right (After) must visually clamp at min below collapse_below");
     view.read_with(cx, |this, _| {
         let right = this.chrome.find("col-right").unwrap();
         assert!(right.hidden, "col-right (After) must hide when released below collapse_below");
@@ -789,7 +786,7 @@ fn workbench_collapse_drag(cx: &mut gpui::TestAppContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
     let rw190_both = drag_right(cx, "col-detail", 190.0, true);
-    assert_eq!(rw190_both, px(190.0), "col-right (BothPx) must shrink continuously into buffer");
+    assert_eq!(rw190_both, px(200.0), "col-right (BothPx) must visually clamp at min");
     view.read_with(cx, |this, _| {
         let right = this.chrome.find("col-right").unwrap();
         let detail = this.chrome.find("col-detail").unwrap();
@@ -804,7 +801,7 @@ fn workbench_collapse_drag(cx: &mut gpui::TestAppContext) {
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let rw40_both = drag_right(cx, "col-detail", 40.0, true);
-    assert_eq!(rw40_both, px(40.0), "col-right (BothPx) must shrink continuously below collapse_below");
+    assert_eq!(rw40_both, px(200.0), "col-right (BothPx) must visually clamp at min below collapse_below");
     view.read_with(cx, |this, _| {
         let right = this.chrome.find("col-right").unwrap();
         let detail = this.chrome.find("col-detail").unwrap();
@@ -860,7 +857,7 @@ fn workbench_mid_drag_resize_guard(cx: &mut gpui::TestAppContext) {
         assert!(!left.hidden, "mid-drag layout.hide must be ignored");
     });
 
-    // Also guard below-min continuous collapse drag against mid-drag commands.
+    // Also guard below-min collapse drag against mid-drag commands (visual width stays clamped at min).
     let collapsed = point(left_x + px(120.0), px(90.0));
     cx.simulate_mouse_move(collapsed, MouseButton::Left, modifiers);
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -869,7 +866,7 @@ fn workbench_mid_drag_resize_guard(cx: &mut gpui::TestAppContext) {
         this.run("layout.resize", json!({ "id": "col-left", "px": 224 }), window, cx);
         this.run("layout.hide", json!({ "id": "col-left" }), window, cx);
         let left = this.chrome.find("col-left").unwrap();
-        assert_eq!(left.size, Some(super::Span::Px { px: 120.0 }));
+        assert_eq!(left.size, Some(super::Span::Px { px: 160.0 }));
         assert!(!left.hidden);
     });
 
@@ -887,4 +884,165 @@ fn workbench_mid_drag_resize_guard(cx: &mut gpui::TestAppContext) {
         this.run("layout.hide", json!({ "id": "col-left" }), window, cx);
         assert!(this.chrome.find("col-left").unwrap().hidden);
     });
+}
+
+#[test]
+fn workbench_dynamic_content_min_width_stops_drag_without_config() {
+    in_own_process("workbench_dynamic_content_min_drag");
+}
+
+#[gpui::test]
+fn workbench_dynamic_content_min_drag(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    if !running_alone("workbench_dynamic_content_min_drag") {
+        return;
+    }
+    let layout = json!({
+        "id": "workbench", "type": "row", "titlebar": "none", "gap": 3,
+        "divider": { "width": 0, "handle_width": 13, "grip": true, "snap_px": [224, 280], "hud": true },
+        "children": [
+            { "id": "col-left", "type": "column", "size": { "px": 280 }, "max": 420,
+              "collapse_below": 140,
+              "children": [{ "id": "sidebar-mod", "type": "block", "content": { "mod": "divider-probe" } }] },
+            { "id": "col-main", "type": "block", "min": 440, "content": { "mod": "divider-probe" } }
+        ]
+    });
+    // Header: pl(78) + 26 + 4 + 26 + 4 + 26 + 4 + 26 + pr(8) = 202px (marked preserve_min_width).
+    // Footer: 320px wide (NOT marked preserve_min_width -> must be ignored).
+    let script = r#"
+        import { View, div } from "gpui-kit";
+        import { h_flex, v_flex } from "gpui-base";
+        export default class Probe extends View {
+            render() {
+                const icon = () => div().w(26).h(26).flex_none();
+                return v_flex().size_full()
+                    .child(h_flex().id("hdr").h(40).flex_none().preserve_min_width()
+                        .pl(78).pr(8).items_center().justify_between().gap(4)
+                        .child(icon()).child(icon()).child(icon()).child(icon()))
+                    .child(h_flex().id("ftr").h(28).flex_none().child(div().w(320).h(20).flex_none()));
+            }
+        }
+    "#;
+    let (view, cx) = open_window(cx, "divider-probe", script, layout);
+    cx.simulate_resize(size(px(1400.0), px(400.0)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Confirm measured content_min_width is ~202px (ignoring unmarked 320px footer) and column keeps full 280px width.
+    let measured = view.read_with(cx, |this, _| {
+        let col = this.chrome.find("col-left").unwrap();
+        let min_w = this.effective_min(col, super::Axis::Row);
+        let live_w = this.bounds.borrow()["col-left"].size.width;
+        (min_w, live_w)
+    });
+    assert!((measured.0 - 202.0).abs() <= 2.0, "expected ~202px dynamic min, got {}", measured.0);
+    assert_eq!(measured.1, px(280.0), "column must remain at 280px and not shrink to min");
+
+    let modifiers = Modifiers::default();
+    let drag_to_x = |cx: &mut gpui::VisualTestContext, target_x: f32, release: bool| {
+        let (start_x, left_x) = view.read_with(cx, |this, _| {
+            let b = this.bounds.borrow()["col-left"];
+            (b.right(), b.left())
+        });
+        let start = point(start_x, px(90.0));
+        let end = point(left_x + px(target_x), px(90.0));
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let live_w = view.read_with(cx, |this, _| this.bounds.borrow()["col-left"].size.width);
+        let collapsing = view.read_with(cx, |this, _| this.drag.as_ref().and_then(|d| d.collapsing.clone()));
+        if release {
+            cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        (live_w, collapsing)
+    };
+
+    // Dragging to 170px (> collapse_below 140, < dynamic min 202) clamps at ~202px and does NOT collapse.
+    let (w170, collapse170) = drag_to_x(cx, 170.0, true);
+    assert!((f32::from(w170) - 202.0).abs() <= 2.0, "expected clamp near 202px, got {w170:?}");
+    assert_eq!(collapse170, None);
+    view.read_with(cx, |this, _| {
+        assert!(!this.chrome.find("col-left").unwrap().hidden);
+    });
+
+    // Reset to 280px, then drag to 100px (< collapse_below 140): visually clamped at ~202px, hides on release, restores 280px.
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.resize", json!({ "id": "col-left", "px": 280 }), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (w100, collapse100) = drag_to_x(cx, 100.0, true);
+    assert!((f32::from(w100) - 202.0).abs() <= 2.0, "expected clamp near 202px during collapse drag, got {w100:?}");
+    assert_eq!(collapse100.as_deref(), Some("col-left"));
+    view.read_with(cx, |this, _| {
+        let left = this.chrome.find("col-left").unwrap();
+        assert!(left.hidden, "col-left must hide when released below collapse_below");
+        assert_eq!(left.size, Some(super::Span::Px { px: 280.0 }));
+    });
+}
+
+#[test]
+fn rigid_anim_extent_keeps_content_at_target_or_min() {
+    assert_eq!(super::rigid_anim_extent(224.0, 144.0, 0.0), 224.0);
+    assert_eq!(super::rigid_anim_extent(224.0, 144.0, 50.0), 224.0);
+    assert_eq!(super::rigid_anim_extent(224.0, 260.0, 50.0), 260.0);
+    assert_eq!(super::rigid_anim_extent(224.0, 144.0, 240.0), 240.0);
+}
+
+#[test]
+fn compute_safe_left_insets_tracks_expand_collapse_and_zoom() {
+    use crate::layout::{Node, Padding, SafeLeft};
+    let make_root = |hidden: &[&str]| {
+        let mut cols = Vec::new();
+        for (id, sz) in [
+            ("col-left", Some(super::Span::Px { px: 224.0 })),
+            ("col-main", None),
+            ("col-detail", Some(super::Span::Px { px: 480.0 })),
+            ("col-right", Some(super::Span::Px { px: 280.0 })),
+        ] {
+            let mut n = Node::container(id, super::Axis::Column, vec![]);
+            n.size = sz;
+            n.hidden = hidden.contains(&id);
+            cols.push(n);
+        }
+        let mut root = Node::container("root", super::Axis::Row, cols);
+        root.padding = Some(Padding::All(3.0));
+        root.gap = Some(3.0);
+        root.safe_left = Some(SafeLeft { px: 45.0, macos: Some(113.0) });
+        root
+    };
+    let map_of = |pairs: Vec<(String, f32)>| pairs.into_iter().collect::<std::collections::HashMap<_, _>>();
+    let mins = std::collections::HashMap::new();
+    let measured = std::collections::HashMap::new();
+
+    // Expanded (col-left = 224): col-left gets 110, col-main gets 0.
+    let expanded = map_of(super::compute_safe_left_insets(&make_root(&["col-detail", "col-right"]), 113.0, 1.0, &std::collections::HashMap::new(), &mins, &measured));
+    assert_eq!(expanded["col-left"], 110.0);
+    assert_eq!(expanded["col-main"], 0.0);
+
+    // Hidden (col-left hidden): col-main gets 110.
+    let hidden = map_of(super::compute_safe_left_insets(&make_root(&["col-left", "col-detail", "col-right"]), 113.0, 1.0, &std::collections::HashMap::new(), &mins, &measured));
+    assert_eq!(hidden["col-main"], 110.0);
+
+    // Mid-expand animation: col-main content left edge stays pinned at 113px while v in [0, 107].
+    for (v, expected_main) in [(0.0, 107.0), (50.0, 57.0), (97.0, 10.0), (107.0, 0.0), (150.0, 0.0)] {
+        let mut anim = std::collections::HashMap::new();
+        anim.insert("col-left".to_owned(), v);
+        let mid = map_of(super::compute_safe_left_insets(&make_root(&["col-detail", "col-right"]), 113.0, 1.0, &anim, &mins, &measured));
+        assert_eq!(mid["col-left"], 110.0);
+        assert_eq!(mid["col-main"], expected_main, "at anim v={v}");
+        if v <= 107.0 {
+            assert_eq!(3.0 + v + 3.0 + mid["col-main"], 113.0, "continuity at v={v}");
+        }
+    }
+
+    // Zoomed col-detail and zoomed col-right become index 0 -> 110.
+    let z_detail = map_of(super::compute_safe_left_insets(&make_root(&["col-left", "col-main", "col-right"]), 113.0, 1.0, &std::collections::HashMap::new(), &mins, &measured));
+    assert_eq!(z_detail["col-detail"], 110.0);
+    let z_right = map_of(super::compute_safe_left_insets(&make_root(&["col-left", "col-main", "col-detail"]), 113.0, 1.0, &std::collections::HashMap::new(), &mins, &measured));
+    assert_eq!(z_right["col-right"], 110.0);
+
+    // Zoom 1.25: root padding scales to 3.75 -> col-left gets 109.25.
+    let zoomed = map_of(super::compute_safe_left_insets(&make_root(&["col-detail", "col-right"]), 113.0, 1.25, &std::collections::HashMap::new(), &mins, &measured));
+    assert!((zoomed["col-left"] - 109.25).abs() < 1e-4);
 }

@@ -71,6 +71,44 @@ use std::{
 // outside this file may push or pop; `with_error_frame` is the only way in.
 thread_local! {
     static FACTORY_MATERIALIZE_ERRORS: RefCell<Vec<Option<anyhow::Error>>> = const { RefCell::new(Vec::new()) };
+    static CONTENT_MIN_SINKS: RefCell<Vec<Rc<Cell<f32>>>> = const { RefCell::new(Vec::new()) };
+    static SAFE_LEFT_INSETS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn with_content_min_sink<R>(sink: Rc<Cell<f32>>, build: impl FnOnce() -> R) -> R {
+    CONTENT_MIN_SINKS.with(|sinks| sinks.borrow_mut().push(sink));
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CONTENT_MIN_SINKS.with(|sinks| {
+                sinks.borrow_mut().pop();
+            });
+        }
+    }
+    let _guard = Guard;
+    build()
+}
+
+fn current_content_min_sink() -> Option<Rc<Cell<f32>>> {
+    CONTENT_MIN_SINKS.with(|sinks| sinks.borrow().last().cloned())
+}
+
+pub(crate) fn with_safe_left_inset<R>(inset: f32, build: impl FnOnce() -> R) -> R {
+    SAFE_LEFT_INSETS.with(|insets| insets.borrow_mut().push(inset));
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SAFE_LEFT_INSETS.with(|insets| {
+                insets.borrow_mut().pop();
+            });
+        }
+    }
+    let _guard = Guard;
+    build()
+}
+
+fn current_safe_left_inset() -> f32 {
+    SAFE_LEFT_INSETS.with(|insets| insets.borrow().last().copied().unwrap_or(0.0))
 }
 
 /// Runs `build`, turning the first registered-component failure inside it into
@@ -439,6 +477,8 @@ struct Behavior {
     /// Whether a `Scrollbar` takes its viewport from its own layout box rather
     /// than from the scroll area. The way to keep a bar off a fixed header.
     viewport_from_layout: bool,
+    preserve_min_width: bool,
+    safe_left_inset: bool,
     /// A resizable panel's initial size along its group's axis.
     ///
     /// Recorded under a name no script spells. `ResizablePanel::size` is base's
@@ -2604,13 +2644,14 @@ fn flex_element(
     runtime: &Rc<ShellRuntime>,
     element: gpui::Div,
     id: SpecId,
-    refinement: StyleRefinement,
+    mut refinement: StyleRefinement,
     behavior: Behavior,
     states: StateStyles,
     children: Children,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    apply_safe_left_inset(&mut refinement, behavior.safe_left_inset);
     let element = with_window_mouse(with_hover(element, &states), &behavior, runtime);
     if behavior.key.is_none()
         && !states.needs_identity()
@@ -2632,7 +2673,7 @@ fn flex_element(
         && !behavior.scroll_x
         && !behavior.scroll_y
     {
-        return finish(element, refinement, children);
+        return observe_min_width(finish(element, refinement, children), behavior.preserve_min_width);
     }
 
     // Keep script child indices ahead of the invisible geometry observers
@@ -2708,7 +2749,10 @@ fn flex_element(
                 .into_any_element(),
             (false, false) => stateful.into_any_element(),
         };
-        return observe_size(element, identity, behavior.on_size_change, runtime, window, cx);
+        return observe_min_width(
+            observe_size(element, identity, behavior.on_size_change, runtime, window, cx),
+            behavior.preserve_min_width,
+        );
     }
     // The scroll position lives in window element state under this element's
     // own identity, which is the slot an explicit `Scrollbar` elsewhere in the
@@ -2730,7 +2774,143 @@ fn flex_element(
         }
         (false, false) => stateful,
     };
-    observe_size(finish(stateful, refinement, children), identity, behavior.on_size_change, runtime, window, cx)
+    observe_min_width(
+        observe_size(finish(stateful, refinement, children), identity, behavior.on_size_change, runtime, window, cx),
+        behavior.preserve_min_width,
+    )
+}
+
+fn apply_safe_left_inset(refinement: &mut StyleRefinement, enabled: bool) {
+    if !enabled || checking() {
+        return;
+    }
+    let inset = current_safe_left_inset();
+    if !inset.is_finite() || inset <= 0.0 {
+        return;
+    }
+    let current = match refinement.padding.left {
+        Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(p))) => f32::from(p),
+        _ => 0.0,
+    };
+    if inset > current {
+        refinement.padding.left =
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(inset))));
+    }
+}
+
+fn observe_min_width(element: AnyElement, preserve: bool) -> AnyElement {
+    if !preserve || checking() {
+        return element;
+    }
+    let Some(sink) = current_content_min_sink() else {
+        return element;
+    };
+    ContentMinProbe { element, sink }.into_any_element()
+}
+
+struct ContentMinProbe {
+    element: AnyElement,
+    sink: Rc<Cell<f32>>,
+}
+
+impl gpui::Element for ContentMinProbe {
+    type RequestLayoutState = gpui::LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (gpui::LayoutId, gpui::LayoutId) {
+        let child_id = self.element.request_layout(window, cx);
+        let mut inner_style = gpui::Style::default();
+        inner_style.display = gpui::Display::Flex;
+        inner_style.flex_direction = gpui::FlexDirection::Column;
+        inner_style.size.width = gpui::relative(1.0).into();
+        inner_style.size.height = gpui::relative(1.0).into();
+        let inner_id = window.request_layout(inner_style, [child_id], cx);
+
+        let mut outer_style = gpui::Style::default();
+        outer_style.display = gpui::Display::Flex;
+        outer_style.flex_direction = gpui::FlexDirection::Column;
+        outer_style.flex_shrink = 0.0;
+        outer_style.size.width = gpui::relative(1.0).into();
+        let outer_id = window.request_layout(outer_style, [inner_id], cx);
+        (outer_id, inner_id)
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>, inner_id: &mut gpui::LayoutId, window: &mut Window, cx: &mut App,
+    ) {
+        window.compute_layout(
+            *inner_id,
+            gpui::size(
+                gpui::AvailableSpace::MinContent,
+                gpui::AvailableSpace::Definite(bounds.size.height),
+            ),
+            cx,
+        );
+        let min_w = f32::from(window.layout_bounds(*inner_id).size.width);
+        window.compute_layout(
+            *inner_id,
+            gpui::size(
+                gpui::AvailableSpace::Definite(bounds.size.width),
+                gpui::AvailableSpace::Definite(bounds.size.height),
+            ),
+            cx,
+        );
+        if min_w.is_finite() && min_w > self.sink.get() {
+            self.sink.set(min_w);
+        }
+        self.element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut gpui::LayoutId, _: &mut (), window: &mut Window, cx: &mut App,
+    ) {
+        self.element.paint(window, cx);
+    }
+}
+
+pub(crate) struct ContentMinScope {
+    pub(crate) element: AnyElement,
+    pub(crate) frame_min: Rc<Cell<f32>>,
+    pub(crate) published: Rc<Cell<f32>>,
+}
+
+impl gpui::Element for ContentMinScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.element.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App,
+    ) {
+        self.frame_min.set(0.0);
+        self.element.prepaint(window, cx);
+        self.published.set(self.frame_min.get());
+    }
+
+    fn paint(
+        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App,
+    ) {
+        self.element.paint(window, cx);
+    }
 }
 
 fn observe_size(
@@ -3945,6 +4125,8 @@ fn apply_behavior(behavior: &mut Behavior, name: &str, args: &[Bridged]) {
             }
         }
         "viewport_from_layout" => behavior.viewport_from_layout = true,
+        "preserve_min_width" => behavior.preserve_min_width = flag.unwrap_or(true),
+        "safe_left_inset" => behavior.safe_left_inset = flag.unwrap_or(true),
         "controls_right" => behavior.controls_right = true,
         "panel_visible" => behavior.visible = Some(flag.unwrap_or(true)),
         "panel_size" => {

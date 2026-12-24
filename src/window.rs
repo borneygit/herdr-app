@@ -30,7 +30,7 @@ use herdr_shell::action::ShellAction;
 use herdr_shell::{ShellRoot, ShellRuntime, Watcher};
 use pane_presentation::{PanePresentation, PaneViewOutcome};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -457,6 +457,7 @@ struct Copy {
     /// Its number for commands (`mods::prepare_load`); 0 if it never loaded.
     id: u64,
     root: Option<Entity<ShellRoot>>,
+    content_min_width: Rc<Cell<f32>>,
     _watch: Option<Watcher>,
     error: Option<String>,
 }
@@ -519,14 +520,14 @@ impl DividerResize {
         index: usize,
         (la, lb): (f32, f32),
         measured_len: impl Fn(&Node) -> Option<f32>,
+        min_len: impl Fn(&Node) -> f32,
     ) -> (f32, f32) {
         let (a, b) = (visible[index], visible[index + 1]);
         let (target, neighbor, current, siblings) = match self {
             Self::After => (b, a, lb, &visible[..index]),
             _ => (a, b, la, &visible[index + 2..]),
         };
-        let minimum = |node: &Node| node.min.unwrap_or(24.0).max(24.0);
-        let min = minimum(target);
+        let min = min_len(target);
         let max = target.max.unwrap_or(f32::INFINITY);
         let total = la + lb;
 
@@ -542,7 +543,7 @@ impl DividerResize {
                 .filter(|child| !matches!(child.size, Some(Span::Px { .. })))
             {
                 // An unmeasured sibling contributes no known spare space.
-                let spare = measured_len(child).map_or(0.0, |len| (len - minimum(child)).max(0.0));
+                let spare = measured_len(child).map_or(0.0, |len| (len - min_len(child)).max(0.0));
                 *flex_spare.get_or_insert(0.0) += spare;
             }
             let capacity = flex_spare.map_or(total - 24.0, |spare| current + spare);
@@ -551,7 +552,7 @@ impl DividerResize {
             let neighbor_max = neighbor.max.unwrap_or(total);
             (
                 min.max(total - neighbor_max),
-                max.min(total - minimum(neighbor)),
+                max.min(total - min_len(neighbor)),
             )
         };
         if matches!(self, Self::BothPx) {
@@ -612,6 +613,45 @@ fn col_anim_ease_out(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * eased
 }
 
+fn rigid_anim_extent(target_px: f32, effective_min: f32, current_px: f32) -> f32 {
+    target_px.max(effective_min).max(current_px)
+}
+
+fn compute_safe_left_insets(
+    root: &Node,
+    clearance: f32,
+    zoom: f32,
+    anim_widths: &HashMap<String, f32>,
+    effective_mins: &HashMap<String, f32>,
+    measured_widths: &HashMap<String, f32>,
+) -> Vec<(String, f32)> {
+    let Kind::Row { children } = &root.kind else {
+        return Vec::new();
+    };
+    let visible: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
+    if clearance <= 0.0 || !clearance.is_finite() {
+        return visible.into_iter().map(|c| (c.id.clone(), 0.0)).collect();
+    }
+    let mut left_offset_px = root.padding.map_or(0.0, |p| p.axes().1) * zoom;
+    let sep_w = pane_size::separator_width(root, pane_size::gap(root, None)) * zoom;
+    let mut out = Vec::with_capacity(visible.len());
+    for child in visible {
+        let inset = (clearance - left_offset_px).max(0.0);
+        out.push((child.id.clone(), inset));
+        let col_w = if let Some(&v) = anim_widths.get(&child.id) {
+            v * zoom
+        } else if let Some(Span::Px { px: v }) = child.size {
+            v.max(effective_mins.get(&child.id).copied().unwrap_or(0.0)) * zoom
+        } else if let Some(&w) = measured_widths.get(&child.id) {
+            w
+        } else {
+            effective_mins.get(&child.id).copied().unwrap_or(0.0) * zoom
+        };
+        left_offset_px += col_w + sep_w;
+    }
+    out
+}
+
 fn snap_px_detent(val: f32, detents: &[f32], lo: f32, hi: f32, alt_held: bool) -> (f32, bool) {
     if alt_held || detents.is_empty() {
         return (val, false);
@@ -625,10 +665,6 @@ fn snap_px_detent(val: f32, detents: &[f32], lo: f32, hi: f32, alt_held: bool) -
         Some(d) => (d, true),
         None => (val, false),
     }
-}
-
-fn collapse_drag_width(raw: f32) -> f32 {
-    raw.max(0.0)
 }
 
 fn snap_split_ratio(
@@ -2558,7 +2594,14 @@ impl AppWindow {
     }
 
     fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
-        let mut copy = Copy { inst, id: 0, root: None, _watch: None, error: None };
+        let mut copy = Copy {
+            inst,
+            id: 0,
+            root: None,
+            content_min_width: Rc::new(Cell::new(0.0)),
+            _watch: None,
+            error: None,
+        };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.view_mod(&copy.inst.name)) else {
             copy.error = Some(format!("no mod folder ~/.config/orbit/mods/{}", copy.inst.name));
             return copy;
@@ -2576,6 +2619,7 @@ impl AppWindow {
                 if self.file_events.is_none() && !crate::workspace_source::WorkspaceSource::is_build_sealed() {
                     copy._watch = runtime.watch(&root, window, cx).map_err(|e| tracing::warn!("{}: no hot reload: {e:#}", copy.inst.name)).ok();
                 }
+                copy.content_min_width = root.read(cx).content_min_width_cell();
                 copy.root = Some(root);
             }
             Err(e) => {
@@ -6242,6 +6286,11 @@ impl AppWindow {
 
     /// `frame`: how panes are wrapped here (inside a framed tab), else None.
     fn render_node(&self, n: &Node, focused: &HashSet<String>, frame: Option<pane_size::TabFrame<'_>>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+        self.render_node_inner(n, focused, frame, scope, rendered_dividers, None, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_node_inner(&self, n: &Node, focused: &HashSet<String>, frame: Option<pane_size::TabFrame<'_>>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, rigid_viewport: Option<(Axis, f32)>, cx: &mut Context<Self>) -> AnyElement {
         let own_cover = corners::Cover::new_with_focus(n, scope, focused.contains(&n.id));
         let scope = own_cover.as_ref().map_or_else(|| scope.below(n), corners::Scope::Active);
         let mut el = div().relative().overflow_hidden().size_full().flex();
@@ -6257,24 +6306,29 @@ impl AppWindow {
         if n.window_drag {
             el = self.window_drag(el, cx);
         }
-        let el = match &n.kind {
+        let (mut outer, mut host) = match rigid_viewport {
+            Some((Axis::Row, rigid)) => (Some(el), div().flex_none().w(settings::z(rigid)).h_full().flex()),
+            Some((Axis::Column, rigid)) => (Some(el), div().flex_none().h(settings::z(rigid)).w_full().flex()),
+            None => (None, el),
+        };
+        host = match &n.kind {
             Kind::Block { content } => {
                 let inner = self.render_block(n, content, focused, scope, rendered_dividers, cx);
                 if n.is_pane() {
                     match frame {
-                        Some(f) => el.child(self.frame_pane(n, f, focused.contains(&n.id), inner, scope, cx)),
-                        None => el.child(match scope.pane_cover() {
+                        Some(f) => host.child(self.frame_pane(n, f, focused.contains(&n.id), inner, scope, cx)),
+                        None => host.child(match scope.pane_cover() {
                             Some(cover) => cover.wrap(inner),
                             None => inner,
                         }),
                     }
                 } else {
-                    el.child(inner)
+                    host.child(inner)
                 }
             }
             Kind::Row { children } | Kind::Column { children } => {
                 let axis = n.axis().unwrap();
-                el = if axis == Axis::Row { el.flex_row() } else { el.flex_col() };
+                host = if axis == Axis::Row { host.flex_row() } else { host.flex_col() };
                 let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
                 let gap = pane_size::gap(n, frame.map(|f| f.style));
                 // Weights are shares of what the fixed-size siblings leave, so they always fill it.
@@ -6286,25 +6340,28 @@ impl AppWindow {
                 for (i, child) in shown.iter().enumerate() {
                     let mut handle = None;
                     if i > 0 {
-                        el = el.child(self.separator_visual(n, axis, gap, i - 1));
+                        host = host.child(self.separator_visual(n, axis, gap, i - 1));
                         handle = self.separator_handle(n, axis, gap, i - 1, rendered_dividers, cx);
                     }
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
-                    let anim_size = self.col_anims.get(&child.id).map(ColAnim::current);
-                    let allow_below_min = self.drag.as_ref().is_some_and(|d| d.container == n.id)
-                        && child.collapse_below.is_some();
-                    slot = sized_with_anim(slot, child, axis, total, anim_size, allow_below_min);
+                    let anim = self.col_anims.get(&child.id);
+                    let anim_size = anim.map(ColAnim::current);
+                    let child_rigid = anim.map(|a| {
+                        let v = anim_size.unwrap_or(a.target_px);
+                        (axis, rigid_anim_extent(a.target_px, self.effective_min(child, axis), v))
+                    });
+                    slot = sized_with_anim(slot, child, axis, total, anim_size, self.render_min(child, axis));
                     // Append the resize handle after the child so it stays above right/bottom native views.
-                    el = el.child(
-                        slot.child(self.render_node(child, focused, frame, scope, rendered_dividers, cx))
+                    host = host.child(
+                        slot.child(self.render_node_inner(child, focused, frame, scope, rendered_dividers, child_rigid, cx))
                             .children(handle),
                     );
                 }
-                el
+                host
             }
             Kind::Stack { header, .. } => {
-                el = el.flex_col();
+                host = host.flex_col();
                 let head = header.as_ref().map(|h| {
                     let height = pane_size::header_height(h);
                     let head: AnyElement = match &h.content {
@@ -6314,16 +6371,20 @@ impl AppWindow {
                     (h.bottom(), div().flex_none().h(settings::z(height)).w_full().flex().child(head))
                 });
                 let body = match n.active_child() {
-                    Some(child) => self.render_node(child, focused, frame, scope, rendered_dividers, cx),
+                    Some(child) => self.render_node_inner(child, focused, frame, scope, rendered_dividers, None, cx),
                     None => div().into_any_element(),
                 };
                 let body = div().flex_1().min_h_0().flex().child(body);
                 match head {
-                    Some((true, head)) => el.child(body).child(head),
-                    Some((false, head)) => el.child(head).child(body),
-                    None => el.child(body),
+                    Some((true, head)) => host.child(body).child(head),
+                    Some((false, head)) => host.child(head).child(body),
+                    None => host.child(body),
                 }
             }
+        };
+        let el = match outer.take() {
+            Some(outer) => outer.child(host),
+            None => host,
         };
         let row = frame
             .and_then(|f| f.style.header.as_ref())
@@ -6625,6 +6686,62 @@ impl AppWindow {
         }
         if !self.col_anims.is_empty() {
             window.request_animation_frame();
+        }
+    }
+
+    fn sync_safe_left_insets(&self, cx: &mut Context<Self>) {
+        let root = self.shown_chrome();
+        let clearance = root
+            .safe_left
+            .map_or(0.0, |s| s.clearance(cfg!(target_os = "macos")));
+        let Kind::Row { children } = &root.kind else {
+            return;
+        };
+        let zoom = settings::zoom();
+        let mut anim_widths = HashMap::new();
+        let mut effective_mins = HashMap::new();
+        let mut measured_widths = HashMap::new();
+        {
+            let bounds = self.bounds.borrow();
+            for child in children.iter().filter(|c| !c.hidden) {
+                if let Some(anim) = self.col_anims.get(&child.id) {
+                    anim_widths.insert(child.id.clone(), anim.current());
+                }
+                effective_mins.insert(child.id.clone(), self.effective_min(child, Axis::Row));
+                if let Some(b) = bounds.get(&child.id) {
+                    measured_widths.insert(child.id.clone(), f32::from(b.size.width));
+                }
+            }
+        }
+        let insets = compute_safe_left_insets(
+            root,
+            clearance,
+            zoom,
+            &anim_widths,
+            &effective_mins,
+            &measured_widths,
+        );
+        for (col_id, inset) in insets {
+            let Some(col) = children.iter().find(|c| c.id == col_id) else {
+                continue;
+            };
+            for node in col.walk() {
+                if matches!(node.content(), Some(Content::Mod { .. }))
+                    && let Some(shell_root) = self.copies.get(&node.id).and_then(|c| c.root.as_ref())
+                {
+                    shell_root.update(cx, |r, cx| r.set_safe_left_inset(inset, cx));
+                }
+                if let Kind::Stack {
+                    header: Some(crate::layout::Header { content: HeaderContent::Mod { .. }, .. }),
+                    ..
+                } = &node.kind
+                {
+                    let slot = format!("{}#header", node.id);
+                    if let Some(shell_root) = self.copies.get(&slot).and_then(|c| c.root.as_ref()) {
+                        shell_root.update(cx, |r, cx| r.set_safe_left_inset(inset, cx));
+                    }
+                }
+            }
         }
     }
 
@@ -6950,6 +7067,50 @@ impl AppWindow {
             .into_any_element()
     }
 
+    fn node_content_min(&self, node: &Node, axis: Axis) -> f32 {
+        if axis != Axis::Row {
+            return 0.0;
+        }
+        let pad_x = node.padding.map_or(0.0, |p| p.axes().1 * 2.0);
+        let border_x = node.border.as_ref().map_or(0.0, |b| b.width * 2.0);
+        let inner = match &node.kind {
+            Kind::Block { .. } => {
+                let raw = self.copies.get(&node.id).map_or(0.0, |c| c.content_min_width.get());
+                if raw > 0.0 { (raw / settings::zoom()).ceil() } else { 0.0 }
+            }
+            Kind::Column { children } => children
+                .iter()
+                .filter(|c| !c.hidden)
+                .map(|c| self.node_content_min(c, axis))
+                .fold(0.0_f32, f32::max),
+            Kind::Stack { .. } => node
+                .active_child()
+                .map_or(0.0, |c| self.node_content_min(c, axis)),
+            Kind::Row { children } => {
+                let visible: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
+                let sum: f32 = visible.iter().map(|c| self.node_content_min(c, axis)).sum();
+                if sum > 0.0 {
+                    sum + node.gap.unwrap_or(0.0) * visible.len().saturating_sub(1) as f32
+                } else {
+                    0.0
+                }
+            }
+        };
+        if inner > 0.0 { inner + pad_x + border_x } else { 0.0 }
+    }
+
+    fn effective_min(&self, node: &Node, axis: Axis) -> f32 {
+        let configured = node.min.unwrap_or(24.0).max(24.0);
+        let content = self.node_content_min(node, axis);
+        let ceiling = node.max.unwrap_or(f32::INFINITY).max(configured);
+        configured.max(content).min(ceiling)
+    }
+
+    fn render_min(&self, node: &Node, axis: Axis) -> Option<f32> {
+        let content = self.node_content_min(node, axis);
+        (node.min.is_some() || content > 0.0).then(|| self.effective_min(node, axis))
+    }
+
     fn finish_divider_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else { return };
         if let Some(collapse_id) = drag.collapsing {
@@ -6993,11 +7154,11 @@ impl AppWindow {
                         let Some(Span::Px { px }) = node.size else {
                             continue;
                         };
-                        let min = node.min.unwrap_or(24.0).max(24.0);
+                        let min = self.effective_min(node, drag.axis);
                         if px < min {
                             out.push((node.id.clone(), min));
                             if let Some(Span::Px { px: other_px }) = other.size {
-                                let o_min = other.min.unwrap_or(24.0).max(24.0);
+                                let o_min = self.effective_min(other, drag.axis);
                                 let o_max = other.max.unwrap_or(f32::INFINITY);
                                 out.push((other.id.clone(), (other_px - (min - px)).clamp(o_min, o_max)));
                             }
@@ -7120,15 +7281,19 @@ impl AppWindow {
         if total <= 48.0 {
             return;
         }
-        let (lo, hi) = resize.limits(&visible, index, (la, lb), |child| {
-            bounds.get(&child.id).copied().map(len)
-        });
+        let (lo, hi) = resize.limits(
+            &visible,
+            index,
+            (la, lb),
+            |child| bounds.get(&child.id).copied().map(len),
+            |child| self.effective_min(child, axis),
+        );
         let main_spare = if matches!(resize, DividerResize::BothPx) {
             visible[..index]
                 .iter()
                 .filter(|child| !matches!(child.size, Some(Span::Px { .. })))
                 .map(|child| {
-                    let min_c = child.min.unwrap_or(24.0).max(24.0);
+                    let min_c = self.effective_min(child, axis);
                     bounds.get(&child.id).copied().map(len).map_or(0.0, |l| (l - min_c).max(0.0))
                 })
                 .sum::<f32>()
@@ -7139,8 +7304,8 @@ impl AppWindow {
             && visible[..index]
                 .iter()
                 .any(|child| !matches!(child.size, Some(Span::Px { .. })));
-        let (a_min, a_max) = (a.min.unwrap_or(24.0).max(24.0), a.max.unwrap_or(f32::INFINITY));
-        let (b_min, b_max) = (b.min.unwrap_or(24.0).max(24.0), b.max.unwrap_or(f32::INFINITY));
+        let (a_min, a_max) = (self.effective_min(a, axis), a.max.unwrap_or(f32::INFINITY));
+        let (b_min, b_max) = (self.effective_min(b, axis), b.max.unwrap_or(f32::INFINITY));
         let a_collapse = a.collapse_below;
         let b_collapse = b.collapse_below;
         let div_snap_px = node.divider.as_ref().map(|d| d.snap_px.clone()).unwrap_or_default();
@@ -7171,10 +7336,10 @@ impl AppWindow {
             let raw_a = offset.round();
             let raw_b = (total - raw_a).round();
             if let Some(thresh) = b_collapse && raw_b < b_min {
-                let preview_b = collapse_drag_width(raw_b);
+                let preview_b = b_min;
                 new_len = (total - preview_b).clamp(a_min, a_max);
                 cascade_b = Some(preview_b);
-                if raw_b < thresh {
+                if raw_b < thresh.min(b_min) {
                     collapsing = Some(b.id.clone());
                     danger = true;
                     hud_label = Some("松手收起".into());
@@ -7182,10 +7347,10 @@ impl AppWindow {
                     hud_label = Some(format!("{}px", preview_b.round() as i32));
                 }
             } else if let Some(thresh) = a_collapse && raw_a < a_min {
-                let preview_a = collapse_drag_width(raw_a);
+                let preview_a = a_min;
                 new_len = preview_a;
                 cascade_b = Some((total - preview_a).clamp(b_min, b_max));
-                if raw_a < thresh {
+                if raw_a < thresh.min(a_min) {
                     collapsing = Some(a.id.clone());
                     danger = true;
                     hud_label = Some("松手收起".into());
@@ -7230,13 +7395,13 @@ impl AppWindow {
                 _ => (b, b_min, b_collapse),
             };
             if let Some(thresh) = thresh && desired < target_min {
-                new_len = collapse_drag_width(desired);
-                if desired < thresh {
+                new_len = target_min;
+                if desired < thresh.min(target_min) {
                     collapsing = Some(target.id.clone());
                     danger = true;
                     hud_label = Some("松手收起".into());
                 } else if div_hud {
-                    hud_label = Some(format!("{}px", new_len.round() as i32));
+                    hud_label = Some(format!("{}px", target_min.round() as i32));
                 }
             } else if !div_snap_px.is_empty() || div_hud {
                 let (snapped_v, snapped) = snap_px_detent(new_len, &div_snap_px, lo, hi, alt_held);
@@ -7925,7 +8090,7 @@ fn sized_with_anim(
     axis: Axis,
     total_weight: f32,
     anim_size: Option<f32>,
-    allow_below_min: bool,
+    min_size: Option<f32>,
 ) -> Div {
     let mut slot = slot;
     let row = axis == Axis::Row;
@@ -7952,9 +8117,7 @@ fn sized_with_anim(
             slot = if row { slot.h_full() } else { slot.w_full() };
         }
     }
-    if allow_below_min {
-        slot = if row { slot.min_w(px(0.0)) } else { slot.min_h(px(0.0)) };
-    } else if let Some(min) = n.min {
+    if let Some(min) = min_size {
         slot = if row { slot.min_w(settings::z(min)) } else { slot.min_h(settings::z(min)) };
     }
     if let Some(max) = n.max.filter(|_| !matches!(n.size, Some(Span::Weight { .. }))) {
@@ -8286,6 +8449,7 @@ impl Render for AppWindow {
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
         self.tick_col_anims(window, cx);
+        self.sync_safe_left_insets(cx);
         self.apply_titlebar(window);
         self.apply_blur(window);
         if mods::publish_window(self.window_json(window)) {

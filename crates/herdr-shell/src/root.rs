@@ -12,7 +12,7 @@
 //! `gpui-base` only (see `docs/gpui-shell.md` §4.2), so the equivalent
 //! host has to be written here rather than reused.
 
-use std::{path::PathBuf, rc::Rc, time::Duration};
+use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::{
     Anchor, AnyElement, AnyView, App, AppContext as _, ClickEvent, ClipboardItem, Context,
@@ -161,6 +161,10 @@ pub struct ShellRoot {
     fps_hud: Option<FpsHudRequest>,
     /// HERDR: size to the content instead of filling the parent (floating views).
     fit_content: bool,
+    /// HERDR: dynamic minimum width measured from `.preserve_min_width()` nodes.
+    content_min_width: Rc<Cell<f32>>,
+    /// HERDR: host-pushed left clearance inset for `.safe_left_inset()` nodes.
+    safe_left_inset: Rc<Cell<f32>>,
 }
 
 /// Where the performance HUD sits over the window and how it behaves.
@@ -240,6 +244,8 @@ impl ShellRoot {
             tooltip_overlay: cx.new(|_| TooltipOverlay::new().render_with(render_tooltip)),
             fps_hud: None,
             fit_content: false,
+            content_min_width: Rc::new(Cell::new(0.0)),
+            safe_left_inset: Rc::new(Cell::new(0.0)),
         }
     }
 
@@ -252,6 +258,29 @@ impl ShellRoot {
         }
     }
 
+    /// HERDR: dynamic minimum width measured from `.preserve_min_width()` nodes inside this view.
+    pub fn content_min_width_cell(&self) -> Rc<Cell<f32>> {
+        self.content_min_width.clone()
+    }
+
+    pub fn content_min_width(&self) -> f32 {
+        self.content_min_width.get()
+    }
+
+    /// HERDR: updates the host-provided left clearance inset for `.safe_left_inset()`
+    /// nodes. Replays the cached snapshot with zero QuickJS execution when changed.
+    pub fn set_safe_left_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+        let inset = if inset.is_finite() && inset > 0.0 { inset } else { 0.0 };
+        if (self.safe_left_inset.get() - inset).abs() <= 0.1 {
+            return;
+        }
+        self.safe_left_inset.set(inset);
+        if let Some(app) = &self.application {
+            app.view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
     pub(crate) fn with_application(
         view: gpui::Entity<ScriptView>,
         root: PathBuf,
@@ -261,6 +290,8 @@ impl ShellRoot {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut shell_root = Self::new(view.clone().into(), window, cx);
+        shell_root.content_min_width = view.read(cx).content_min_width_cell();
+        shell_root.safe_left_inset = view.read(cx).safe_left_inset_cell();
         shell_root.application_generation = view.read(cx).application_generation();
         shell_root.application = Some(MountedApplication { view, root, entry });
         shell_root.application_policy = Some(policy);

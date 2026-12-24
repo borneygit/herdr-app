@@ -22,7 +22,7 @@
 //! materialization cost proportional to application activity rather than frame
 //! rate.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{AnyElement, Context, EntityId, IntoElement, ParentElement as _, Render, Styled as _, Window, div};
 
@@ -75,6 +75,8 @@ pub struct ScriptView {
     /// script was loaded with, and no swap made in between can change that.
     policy: Rc<Policy>,
     ownership: ViewOwnership,
+    content_min_width: Rc<Cell<f32>>,
+    safe_left_inset: Rc<Cell<f32>>,
     runtime: Rc<ShellRuntime>,
 }
 
@@ -127,6 +129,8 @@ impl ScriptView {
             theme: None,
             error: None,
             ownership,
+            content_min_width: Rc::new(Cell::new(0.0)),
+            safe_left_inset: Rc::new(Cell::new(0.0)),
             runtime,
         }
     }
@@ -200,6 +204,14 @@ impl ScriptView {
 
     pub(crate) fn runtime(&self) -> Rc<ShellRuntime> {
         self.runtime.clone()
+    }
+
+    pub(crate) fn content_min_width_cell(&self) -> Rc<Cell<f32>> {
+        self.content_min_width.clone()
+    }
+
+    pub(crate) fn safe_left_inset_cell(&self) -> Rc<Cell<f32>> {
+        self.safe_left_inset.clone()
     }
 
     pub(crate) fn application_generation(
@@ -304,17 +316,45 @@ impl Render for ScriptView {
 impl ScriptView {
     fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match (self.error.as_deref(), self.current.as_ref()) {
-            (None, Some(snapshot)) => materialize(&self.runtime, snapshot, window, cx),
+            (None, Some(snapshot)) => {
+                let frame_min = Rc::new(Cell::new(0.0_f32));
+                let inset = self.safe_left_inset.get();
+                let element = crate::materialize::with_safe_left_inset(inset, || {
+                    crate::materialize::with_content_min_sink(frame_min.clone(), || {
+                        materialize(&self.runtime, snapshot, window, cx)
+                    })
+                });
+                crate::materialize::ContentMinScope {
+                    element,
+                    frame_min,
+                    published: self.content_min_width.clone(),
+                }
+                .into_any_element()
+            }
             // A build that failed left the last good snapshot in place, so the
             // interface is still there to show. Reporting over it beats
             // replacing it: the reader keeps their scroll, their focus and
             // whatever they were reading, and still learns what broke.
-            (Some(message), Some(snapshot)) => div()
-                .relative()
-                .size_full()
-                .child(materialize(&self.runtime, snapshot, window, cx))
-                .child(error_banner(message, window, cx))
-                .into_any_element(),
+            (Some(message), Some(snapshot)) => {
+                let frame_min = Rc::new(Cell::new(0.0_f32));
+                let inset = self.safe_left_inset.get();
+                let element = crate::materialize::with_safe_left_inset(inset, || {
+                    crate::materialize::with_content_min_sink(frame_min.clone(), || {
+                        materialize(&self.runtime, snapshot, window, cx)
+                    })
+                });
+                let scoped = crate::materialize::ContentMinScope {
+                    element,
+                    frame_min,
+                    published: self.content_min_width.clone(),
+                };
+                div()
+                    .relative()
+                    .size_full()
+                    .child(scoped)
+                    .child(error_banner(message, window, cx))
+                    .into_any_element()
+            }
             // Nothing to keep: this view has never rendered successfully.
             (Some(message), None) => error_overlay(message, window, cx),
             // Unreachable in practice: a build either publishes a snapshot or

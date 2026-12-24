@@ -1833,6 +1833,16 @@ const ELEMENT_METHODS: &str = r#"    /**
      */
     viewport_from_layout<Self extends Element>(this: Self): Self;
     /**
+     * Marks a row or container whose intrinsic minimum width must be preserved
+     * by resizable host columns during drag.
+     */
+    preserve_min_width<Self extends Element>(this: Self): Self;
+    /**
+     * Raises this container's left padding to at least the host-provided
+     * window-level left clearance inset (for persistent titlebar chrome).
+     */
+    safe_left_inset<Self extends Element>(this: Self): Self;
+    /**
      * How far a `resizable_panel()` may be dragged, in pixels.
      *
      * Two arguments rather than a range, which JavaScript cannot write. The
@@ -4204,6 +4214,8 @@ mod tests {
         "mode",
         "scroll_size",
         "viewport_from_layout",
+        "preserve_min_width",
+        "safe_left_inset",
         "size_range",
         "on_resize",
         "set_position",

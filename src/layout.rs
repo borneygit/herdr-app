@@ -62,8 +62,8 @@ pub enum Align {
     End,
 }
 
-/// A block floating over a node, snapped to one of its edges. People drag it
-/// to another edge or corner; it sizes to its content.
+/// A block floating over a node, snapped to one of its edges (or pinned to
+/// fixed coordinates from its owner's top-left when `at` / `at_macos` is set).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Float {
     pub id: String,
@@ -76,8 +76,39 @@ pub struct Float {
     /// hovered, then sliding fully open. None: always fully shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peek: Option<f32>,
+    /// Pinned chromeless position `[x, y]` in px from the owner's top-left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f32; 2]>,
+    /// Optional macOS override for pinned position `[x, y]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_macos: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
+}
+
+impl Float {
+    pub fn pinned_at(&self, macos: bool) -> Option<[f32; 2]> {
+        if macos { self.at_macos.or(self.at) } else { self.at }
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.at.is_some() || self.at_macos.is_some()
+    }
+}
+
+/// Root-level horizontal clearance reserved for persistent pinned chrome.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SafeLeft {
+    pub px: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos: Option<f32>,
+}
+
+impl SafeLeft {
+    pub fn clearance(self, macos: bool) -> f32 {
+        let v = if macos { self.macos.unwrap_or(self.px) } else { self.px };
+        if v.is_finite() && v > 0.0 { v } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -614,6 +645,9 @@ pub struct Node {
     /// Root only, macOS with `"titlebar": "none"`: where the window buttons sit, px `[x, y]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_lights: Option<[f32; 2]>,
+    /// Root only: horizontal clearance from the window's left edge reserved for pinned chrome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_left: Option<SafeLeft>,
     /// Root only: a picture of the layout for the settings screen (svg or png,
     /// relative to the app's folder: `layouts/<name>.svg`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -696,6 +730,7 @@ impl Node {
             floating: Vec::new(),
             titlebar: None,
             traffic_lights: None,
+            safe_left: None,
             preview: None,
             terminal_menu: None,
             link_handlers: Vec::new(),
@@ -1522,5 +1557,40 @@ mod tests {
             stack_active.hidden_edge_reveals().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
             vec!["active-col"],
         );
+    }
+
+    #[test]
+    fn safe_left_and_pinned_float_round_trip() {
+        let safe = SafeLeft { px: 45.0, macos: Some(113.0) };
+        let json = serde_json::to_string(&safe).unwrap();
+        let back: SafeLeft = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, safe);
+        assert_eq!(back.clearance(false), 45.0);
+        assert_eq!(back.clearance(true), 113.0);
+        assert_eq!((SafeLeft { px: 45.0, macos: None }).clearance(true), 45.0);
+        assert_eq!((SafeLeft { px: -5.0, macos: Some(f32::NAN) }).clearance(true), 0.0);
+
+        let float: Float = serde_json::from_value(serde_json::json!({
+            "id": "toggle",
+            "at": [13.0, 10.0],
+            "at_macos": [81.0, 10.0],
+            "content": { "mod": "workbench-sidebar", "props": { "windowToggle": true } }
+        }))
+        .unwrap();
+        assert!(float.is_pinned());
+        assert_eq!(float.pinned_at(false), Some([13.0, 10.0]));
+        assert_eq!(float.pinned_at(true), Some([81.0, 10.0]));
+        let round: Float = serde_json::from_value(serde_json::to_value(&float).unwrap()).unwrap();
+        assert_eq!(round, float);
+
+        let edge_float: Float = serde_json::from_value(serde_json::json!({
+            "id": "dock",
+            "edge": "right",
+            "align": "center",
+            "content": { "mod": "menu" }
+        }))
+        .unwrap();
+        assert!(!edge_float.is_pinned());
+        assert_eq!(edge_float.pinned_at(true), None);
     }
 }

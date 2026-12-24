@@ -7536,6 +7536,8 @@ impl ShellRuntime {
                 "overflow_x_scrollbar",
                 "overflow_y_scrollbar",
                 "viewport_from_layout",
+                "preserve_min_width",
+                "safe_left_inset",
                 "controls_right",
                 "on_resize",
                 "on_size_change",
@@ -8591,6 +8593,8 @@ impl ShellRuntime {
             | "mode"
             | "scroll_size"
             | "viewport_from_layout"
+            | "preserve_min_width"
+            | "safe_left_inset"
             | "controls_right"
             | "panel_visible"
             | "panel_size"
@@ -8648,6 +8652,8 @@ impl ShellRuntime {
                     "mode" => "mode",
                     "scroll_size" => "scroll_size",
                     "viewport_from_layout" => "viewport_from_layout",
+                    "preserve_min_width" => "preserve_min_width",
+                    "safe_left_inset" => "safe_left_inset",
                     "controls_right" => "controls_right",
                     "panel_visible" => "panel_visible",
                     "panel_size" => "panel_size",

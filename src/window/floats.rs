@@ -152,6 +152,18 @@ impl AppWindow {
             let bounds_map = self.bounds.clone();
             canvas(move |b, _, _| { bounds_map.borrow_mut().insert(key, b); }, |_, _, _, _| {}).absolute().size_full()
         };
+        if let Some([x, y]) = f.pinned_at(cfg!(target_os = "macos")) {
+            return div()
+                .id(SharedString::from(slot.clone()))
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .flex_none()
+                .occlude()
+                .child(measure(slot))
+                .child(content)
+                .into_any_element();
+        }
         let drag = self.float_drag.as_ref().filter(|d| d.id == f.id && d.moving);
         let (edge, _) = drag.map_or((f.edge, f.align), |d| d.target);
 
@@ -326,7 +338,14 @@ impl AppWindow {
     /// Starts easing any floating block whose content changed size, drops
     /// finished springs, and asks for frames while anything moves.
     pub(super) fn tick_floats(&mut self, window: &mut Window) {
-        let ids: Vec<String> = self.chrome.walk().iter().flat_map(|n| &n.floating).map(|f| f.id.clone()).collect();
+        let ids: Vec<String> = self
+            .chrome
+            .walk()
+            .iter()
+            .flat_map(|n| &n.floating)
+            .filter(|f| !f.is_pinned())
+            .map(|f| f.id.clone())
+            .collect();
         self.float_reveal.retain(|id, _| ids.contains(id));
         for id in ids {
             // Open while hovered or carried.
