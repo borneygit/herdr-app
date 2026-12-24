@@ -322,6 +322,9 @@ pub struct Header {
     /// Paint the program's background under the header when one is resolved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub program_background: bool,
+    /// Dragging the header moves the window; double-clicking maximizes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window_drag: bool,
 }
 
 impl Header {

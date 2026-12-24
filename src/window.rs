@@ -617,6 +617,35 @@ fn rigid_anim_extent(target_px: f32, effective_min: f32, current_px: f32) -> f32
     target_px.max(effective_min).max(current_px)
 }
 
+fn top_safe_left_row(root: &Node) -> Option<(&Node, f32)> {
+    let mut node = root;
+    let mut outer_pad_x = 0.0;
+    loop {
+        match &node.kind {
+            Kind::Row { .. } => return Some((node, outer_pad_x)),
+            Kind::Column { children } => {
+                outer_pad_x += node.padding.map_or(0.0, |p| p.axes().1);
+                node = children.iter().find(|c| !c.hidden)?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn safe_left_width_px(
+    node: &Node,
+    zoom: f32,
+    anim_width: Option<f32>,
+    effective_min: f32,
+    measured_width: Option<f32>,
+) -> f32 {
+    match (anim_width, node.size) {
+        (Some(width), _) => width * zoom,
+        (None, Some(Span::Px { px })) => px.max(effective_min) * zoom,
+        _ => measured_width.unwrap_or(effective_min * zoom),
+    }
+}
+
 fn compute_safe_left_insets(
     root: &Node,
     clearance: f32,
@@ -625,31 +654,125 @@ fn compute_safe_left_insets(
     effective_mins: &HashMap<String, f32>,
     measured_widths: &HashMap<String, f32>,
 ) -> Vec<(String, f32)> {
-    let Kind::Row { children } = &root.kind else {
+    let Some((row, outer_pad_x)) = top_safe_left_row(root) else {
+        return Vec::new();
+    };
+    let Kind::Row { children } = &row.kind else {
         return Vec::new();
     };
     let visible: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
     if clearance <= 0.0 || !clearance.is_finite() {
         return visible.into_iter().map(|c| (c.id.clone(), 0.0)).collect();
     }
-    let mut left_offset_px = root.padding.map_or(0.0, |p| p.axes().1) * zoom;
-    let sep_w = pane_size::separator_width(root, pane_size::gap(root, None)) * zoom;
+    let mut left_offset_px = (outer_pad_x + row.padding.map_or(0.0, |p| p.axes().1)) * zoom;
+    let sep_w = pane_size::separator_width(row, pane_size::gap(row, None)) * zoom;
     let mut out = Vec::with_capacity(visible.len());
     for child in visible {
         let inset = (clearance - left_offset_px).max(0.0);
         out.push((child.id.clone(), inset));
-        let col_w = if let Some(&v) = anim_widths.get(&child.id) {
-            v * zoom
-        } else if let Some(Span::Px { px: v }) = child.size {
-            v.max(effective_mins.get(&child.id).copied().unwrap_or(0.0)) * zoom
-        } else if let Some(&w) = measured_widths.get(&child.id) {
-            w
-        } else {
-            effective_mins.get(&child.id).copied().unwrap_or(0.0) * zoom
-        };
+        let col_w = safe_left_width_px(
+            child,
+            zoom,
+            anim_widths.get(&child.id).copied(),
+            effective_mins.get(&child.id).copied().unwrap_or(0.0),
+            measured_widths.get(&child.id).copied(),
+        );
         left_offset_px += col_w + sep_w;
     }
     out
+}
+
+fn top_edge_offset_in_column(
+    col: &Node,
+    target_id: &str,
+    zoom: f32,
+    width_px: &impl Fn(&Node) -> f32,
+) -> Option<f32> {
+    if col.hidden {
+        return None;
+    }
+    if col.id == target_id {
+        return Some(0.0);
+    }
+    let offset = |child| top_edge_offset_in_column(child, target_id, zoom, width_px);
+    match &col.kind {
+        Kind::Column { children } => children.iter().find(|child| !child.hidden).and_then(offset),
+        Kind::Stack { header, .. } => {
+            if header.as_ref().is_some_and(|h| !h.bottom() && !h.overlay()) {
+                return None;
+            }
+            col.active_child().and_then(offset)
+        }
+        Kind::Row { children } => {
+            let (index, child_offset) = children
+                .iter()
+                .enumerate()
+                .find_map(|(index, child)| offset(child).map(|x| (index, x)))?;
+            let separator = pane_size::separator_width(col, pane_size::gap(col, None)) * zoom;
+            let preceding_width: f32 = children[..index]
+                .iter()
+                .filter(|child| !child.hidden)
+                .map(|child| width_px(child) + separator)
+                .sum();
+            Some(preceding_width + child_offset)
+        }
+        Kind::Block { .. } => None,
+    }
+}
+
+fn compute_pane_safe_left_insets(
+    shown: &Node,
+    all_panes: &[&Node],
+    col_inset: f32,
+    gap_px: f32,
+    pane_widths: &HashMap<String, f32>,
+) -> Vec<(String, f32)> {
+    fn collect_top_insets(
+        node: &Node,
+        left_offset_px: f32,
+        col_inset: f32,
+        gap_px: f32,
+        pane_widths: &HashMap<String, f32>,
+        top_insets: &mut HashMap<String, f32>,
+    ) {
+        match &node.kind {
+            Kind::Block { .. } => {
+                top_insets.insert(node.id.clone(), (col_inset - left_offset_px).max(0.0));
+            }
+            Kind::Column { children } => {
+                if let Some(child) = children.iter().find(|child| !child.hidden) {
+                    collect_top_insets(
+                        child,
+                        left_offset_px,
+                        col_inset,
+                        gap_px,
+                        pane_widths,
+                        top_insets,
+                    );
+                }
+            }
+            Kind::Row { children } => {
+                let mut cur_x = left_offset_px;
+                for child in children.iter().filter(|child| !child.hidden) {
+                    collect_top_insets(child, cur_x, col_inset, gap_px, pane_widths, top_insets);
+                    // Before the first measurement, only the leftmost pane needs clearance.
+                    cur_x += pane_widths
+                        .get(&child.id)
+                        .copied()
+                        .unwrap_or(col_inset.max(1.0))
+                        + gap_px;
+                }
+            }
+            Kind::Stack { .. } => {}
+        }
+    }
+
+    let mut top_insets = HashMap::new();
+    collect_top_insets(shown, 0.0, col_inset, gap_px, pane_widths, &mut top_insets);
+    all_panes
+        .iter()
+        .map(|p| (p.id.clone(), top_insets.get(&p.id).copied().unwrap_or(0.0)))
+        .collect()
 }
 
 fn snap_px_detent(val: f32, detents: &[f32], lo: f32, hi: f32, alt_held: bool) -> (f32, bool) {
@@ -6078,11 +6201,17 @@ impl AppWindow {
     }
 
     fn pane_style(&self) -> Option<&PaneFrame> {
+        self.pane_context().map(|(_, frame)| frame)
+    }
+
+    fn pane_context(&self) -> Option<(&Node, &PaneFrame)> {
         self.shown_chrome()
             .visible_blocks()
             .into_iter()
-            .find_map(|n| match n.content() {
-                Some(Content::Context { pane, .. }) => pane.as_deref(),
+            .find_map(|node| match node.content() {
+                Some(Content::Context {
+                    pane: Some(frame), ..
+                }) => Some((node, frame.as_ref())),
                 _ => None,
             })
     }
@@ -6285,7 +6414,7 @@ impl AppWindow {
                 });
             }
         }
-        let head = head.child(self.render_slot(&format!("{}#frame", n.id), cx));
+        let mut head = head.child(self.render_slot(&format!("{}#frame", n.id), cx));
         if h.overlay() {
             let visible = self.pane_header_visible(h, &n.id);
             let head = head
@@ -6296,6 +6425,9 @@ impl AppWindow {
                 .group_hover(group, |s| s.opacity(1.));
             let head = if h.bottom() { head.bottom_0() } else { head.top_0() };
             return finish(el.child(body).child(head));
+        }
+        if h.window_drag {
+            head = self.window_drag(head, cx);
         }
         finish(if h.bottom() { el.child(body).child(head) } else { el.child(head).child(body) })
     }
@@ -6392,7 +6524,16 @@ impl AppWindow {
                         HeaderContent::Mod { .. } => self.render_slot(&format!("{}#header", n.id), cx),
                         HeaderContent::Builtin(_) => self.builtin_tabs(n, cx),
                     };
-                    (h.bottom(), div().flex_none().h(settings::z(height)).w_full().flex().child(head))
+                    let mut head = div()
+                        .flex_none()
+                        .h(settings::z(height))
+                        .w_full()
+                        .flex()
+                        .child(head);
+                    if h.window_drag && !h.overlay() {
+                        head = self.window_drag(head, cx);
+                    }
+                    (h.bottom(), head)
                 });
                 let body = match n.active_child() {
                     Some(child) => self.render_node_inner(child, focused, frame, scope, rendered_dividers, None, cx),
@@ -6718,7 +6859,13 @@ impl AppWindow {
         let clearance = root
             .safe_left
             .map_or(0.0, |s| s.clearance(cfg!(target_os = "macos")));
-        let Kind::Row { children } = &root.kind else {
+        let Some((row, _)) = top_safe_left_row(root) else {
+            for shell_root in self.copies.values().filter_map(|copy| copy.root.as_ref()) {
+                shell_root.update(cx, |r, cx| r.set_safe_left_inset(0.0, cx));
+            }
+            return;
+        };
+        let Kind::Row { children } = &row.kind else {
             return;
         };
         let zoom = settings::zoom();
@@ -6745,10 +6892,29 @@ impl AppWindow {
             &effective_mins,
             &measured_widths,
         );
+        let pane_context = self.pane_context();
+        let width_px = |child: &Node| {
+            safe_left_width_px(
+                child,
+                zoom,
+                self.col_anims.get(&child.id).map(ColAnim::current),
+                self.effective_min(child, Axis::Row),
+                self.bounds
+                    .borrow()
+                    .get(&child.id)
+                    .map(|b| f32::from(b.size.width)),
+            )
+        };
+        let mut top_frame = None;
         for (col_id, inset) in insets {
             let Some(col) = children.iter().find(|c| c.id == col_id) else {
                 continue;
             };
+            if let Some((context, frame)) = pane_context
+                && let Some(offset) = top_edge_offset_in_column(col, &context.id, zoom, &width_px)
+            {
+                top_frame = Some((frame, (inset - offset).max(0.0)));
+            }
             for node in col.walk() {
                 if matches!(node.content(), Some(Content::Mod { .. }))
                     && let Some(shell_root) = self.copies.get(&node.id).and_then(|c| c.root.as_ref())
@@ -6765,6 +6931,47 @@ impl AppWindow {
                         shell_root.update(cx, |r, cx| r.set_safe_left_inset(inset, cx));
                     }
                 }
+            }
+        }
+        self.sync_pane_safe_left_insets(top_frame, zoom, cx);
+    }
+
+    fn sync_pane_safe_left_insets(
+        &self,
+        top_frame: Option<(&PaneFrame, f32)>,
+        zoom: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.model.active_tab() else {
+            return;
+        };
+        let all_panes = tab.root.panes();
+        let pane_insets = if let Some((frame, inset)) = top_frame
+            && frame.header.as_ref().is_some_and(|h| !h.bottom())
+            && pane_size::TabFrame::for_tab(frame, tab).is_some()
+        {
+            let shown = tab.shown();
+            let bounds = self.bounds.borrow();
+            let pane_widths = shown
+                .walk()
+                .into_iter()
+                .filter_map(|node| {
+                    let width = bounds.get(&node.id)?.size.width;
+                    Some((node.id.clone(), f32::from(width)))
+                })
+                .collect();
+            let gap_px = pane_size::gap(&tab.root, Some(frame)) * zoom;
+            compute_pane_safe_left_insets(shown, &all_panes, inset, gap_px, &pane_widths)
+        } else {
+            all_panes.iter().map(|p| (p.id.clone(), 0.0)).collect()
+        };
+        for (pane_id, pane_inset) in pane_insets {
+            if let Some(shell_root) = self
+                .copies
+                .get(&format!("{pane_id}#frame"))
+                .and_then(|c| c.root.as_ref())
+            {
+                shell_root.update(cx, |r, cx| r.set_safe_left_inset(pane_inset, cx));
             }
         }
     }

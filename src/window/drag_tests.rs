@@ -990,6 +990,27 @@ fn rigid_anim_extent_keeps_content_at_target_or_min() {
 }
 
 #[test]
+fn pane_header_window_drag_is_opt_in_and_roundtrips() {
+    use crate::layout::Header;
+    use serde_json::json;
+
+    for props in [
+        json!({"content": "tabs"}),
+        json!({"content": "tabs", "window_drag": false}),
+    ] {
+        let header: Header = serde_json::from_value(props).unwrap();
+        assert_eq!(
+            serde_json::to_value(header).unwrap(),
+            json!({"content": "tabs"})
+        );
+    }
+
+    let props = json!({"content": "tabs", "window_drag": true});
+    let header: Header = serde_json::from_value(props.clone()).unwrap();
+    assert_eq!(serde_json::to_value(header).unwrap(), props);
+}
+
+#[test]
 fn compute_safe_left_insets_tracks_expand_collapse_and_zoom() {
     use crate::layout::{Node, Padding, SafeLeft};
     let make_root = |hidden: &[&str]| {
@@ -1045,4 +1066,142 @@ fn compute_safe_left_insets_tracks_expand_collapse_and_zoom() {
     // Zoom 1.25: root padding scales to 3.75 -> col-left gets 109.25.
     let zoomed = map_of(super::compute_safe_left_insets(&make_root(&["col-detail", "col-right"]), 113.0, 1.25, &std::collections::HashMap::new(), &mins, &measured));
     assert!((zoomed["col-left"] - 109.25).abs() < 1e-4);
+}
+
+#[test]
+fn compute_safe_left_insets_follows_workbench_body_below_root_column() {
+    use crate::layout::{Node, Padding};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    let mut root: Node = serde_json::from_value(json!({
+        "id": "root", "type": "column", "padding": 0,
+        "children": [
+            { "id": "workbench-body", "type": "row", "padding": 3, "gap": 3,
+              "children": [
+                  { "id": "col-left", "type": "column", "size": { "px": 50 }, "children": [] },
+                  { "id": "col-main", "type": "column", "children": [] }
+              ] },
+            { "id": "workbench-statusbar", "type": "block", "content": { "mod": "status" } }
+        ]
+    }))
+    .unwrap();
+    let insets = |root: &Node, zoom| {
+        let empty = HashMap::new();
+        super::compute_safe_left_insets(root, 113.0, zoom, &empty, &empty, &empty)
+    };
+    let expected = |left, main| vec![("col-left".into(), left), ("col-main".into(), main)];
+    assert_eq!(insets(&root, 1.0), expected(110.0, 57.0));
+    assert_eq!(insets(&root, 1.25), expected(109.25, 43.0));
+
+    root.padding = Some(Padding::All(4.0));
+    assert_eq!(insets(&root, 1.25), expected(104.25, 38.0));
+    root.find_mut("col-left").unwrap().hidden = true;
+    assert_eq!(insets(&root, 1.0), vec![("col-main".into(), 106.0)]);
+}
+
+#[test]
+fn only_visible_top_edge_reaches_a_pane_header() {
+    use super::top_edge_offset_in_column;
+    use crate::layout::Node;
+    use serde_json::json;
+
+    let mut layout = json!({
+        "id": "col-main", "type": "column", "children": [
+            { "id": "workbench-header", "type": "block", "content": { "mod": "header" } },
+            { "id": "stack", "type": "stack", "active": "top-row", "children": [
+                { "id": "inactive", "type": "block", "content": { "tab": "active" } },
+                { "id": "top-row", "type": "row", "gap": 5, "divider": { "width": 2 }, "children": [
+                    { "id": "main-stage", "type": "block", "content": { "tab": "active" } },
+                    { "id": "second-stage", "type": "block", "content": { "tab": "active" } }
+                ] }
+            ] }
+        ]
+    });
+    let root = |value| serde_json::from_value::<Node>(value).unwrap();
+    let offset = |node: &Node, id: &str| top_edge_offset_in_column(node, id, 1.0, &|_| 40.);
+    assert_eq!(offset(&root(layout.clone()), "main-stage"), None);
+
+    layout["children"][0]["hidden"] = json!(true);
+    let visible = root(layout.clone());
+    assert_eq!(offset(&visible, "main-stage"), Some(0.));
+    assert_eq!(offset(&visible, "second-stage"), Some(47.));
+    assert_eq!(offset(&visible, "inactive"), None);
+    assert_eq!(offset(&visible, "workbench-header"), None);
+
+    let stack_header = &mut layout["children"][1]["header"];
+    *stack_header = json!({ "content": "tabs" });
+    assert_eq!(offset(&root(layout.clone()), "main-stage"), None);
+
+    layout["children"][1]["header"]["reveal"] = json!("hover");
+    assert_eq!(offset(&root(layout.clone()), "main-stage"), Some(0.));
+    layout["children"][1]["header"] = json!({ "content": "tabs", "position": "bottom" });
+    assert_eq!(offset(&root(layout), "main-stage"), Some(0.));
+}
+
+#[test]
+fn pane_safe_left_insets_follow_the_shown_bsp_top_edge() {
+    use super::compute_pane_safe_left_insets;
+    use crate::layout::{Axis, Node};
+    use crate::model::{Tab, pane};
+    use std::collections::HashMap;
+
+    let a = pane("a", "term-a");
+    let b = pane("b", "term-b");
+    let c = pane("c", "term-c");
+    let d = pane("d", "term-d");
+    let row = Node::container("row", Axis::Row, vec![a.clone(), b.clone()]);
+    let column = Node::container("column", Axis::Column, vec![a.clone(), c.clone()]);
+    let grid = Node::container(
+        "grid",
+        Axis::Row,
+        vec![
+            column.clone(),
+            Node::container("right", Axis::Column, vec![b, d]),
+        ],
+    );
+    let insets = |shown: &Node, root: &Node, widths: &[(&str, f32)]| {
+        let widths = widths
+            .iter()
+            .map(|(id, width)| (id.to_string(), *width))
+            .collect();
+        compute_pane_safe_left_insets(shown, &root.panes(), 110.0, 6.0, &widths)
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    };
+    let expected = |pairs: &[(&str, f32)]| {
+        pairs
+            .iter()
+            .map(|(id, width)| (id.to_string(), *width))
+            .collect::<HashMap<_, _>>()
+    };
+    assert_eq!(insets(&a, &a, &[]), expected(&[("a", 110.0)]));
+    assert_eq!(
+        insets(&row, &row, &[("a", 200.0)]),
+        expected(&[("a", 110.0), ("b", 0.0)])
+    );
+    assert_eq!(
+        insets(&row, &row, &[("a", 40.0)]),
+        expected(&[("a", 110.0), ("b", 64.0)])
+    );
+    assert_eq!(
+        insets(&row, &row, &[]),
+        expected(&[("a", 110.0), ("b", 0.0)])
+    );
+    assert_eq!(
+        insets(&column, &column, &[]),
+        expected(&[("a", 110.0), ("c", 0.0)])
+    );
+    assert_eq!(
+        insets(&grid, &grid, &[("column", 40.0)]),
+        expected(&[("a", 110.0), ("b", 64.0), ("c", 0.0), ("d", 0.0)]),
+    );
+
+    let mut tab = Tab::new("tab", "", "a", "term-a");
+    tab.root = grid;
+    tab.zoomed = Some("d".into());
+    assert_eq!(
+        insets(tab.shown(), &tab.root, &[]),
+        expected(&[("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 110.0)]),
+    );
 }

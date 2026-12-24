@@ -623,6 +623,13 @@ The tab block says how each pane of the shown tab is wrapped:
   the selected pane or when zoomed. The shipped `pane`
   mod keeps its divider on the terminal-facing edge and reads the frame
   position from `layout()`.
+- Set `"window_drag": true` on a non-overlay pane or stack header to move
+  the window by dragging empty header space. Double-click that space to
+  maximize or restore it.
+- A pane header on the column's top edge can use `.safe_left_inset()`
+  to clear pinned window controls. It receives the column's share of the
+  root `safe_left` clearance, reduced by the pane's horizontal offset within
+  that column. Bottom headers and panes below the top edge get zero inset.
 - `lone: true` frames a tab's only pane too (default: only when split).
   Set `"focus_lone": false` in the pane frame to keep the regular border
   when the tab has one pane or a pane is zoomed. The header and the rest

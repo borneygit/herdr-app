@@ -134,3 +134,362 @@ fn pane_frame_split_selection(cx: &mut gpui::TestAppContext) {
     run("pane.close", "p1", cx);
     assert_eq!(painted("p2", cx), normal);
 }
+
+const HEADER_PROBE: &str = r##"
+import { View, div } from "gpui-kit";
+import { setShared } from "herdr";
+
+export default class HeaderProbe extends View {
+  render() {
+    return div().size_full().flex().safe_left_inset().child(
+      div().id("control").size(12).flex_none().bg("#fa06db")
+        .on_mouse_down("left", (_event, cx) => {
+          setShared("header.control.pressed", true);
+          cx.stop_propagation();
+        })
+    );
+  }
+}
+"##;
+
+fn add_header_test_tab(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) {
+    view.update_in(cx, |this, window, cx| {
+        this.model
+            .add_space("space", "test", "/", super::Tab::new("tab", "", "p1", "t1"));
+        this.sync(window, cx);
+    });
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(360.)));
+}
+
+fn assert_pane_header_inset(
+    view: &gpui::Entity<super::AppWindow>,
+    pane: &str,
+    expected: f32,
+    cx: &mut gpui::VisualTestContext,
+) {
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let app = view.read(cx);
+        assert!(app.copies[&format!("{pane}#frame")].root.is_some());
+        let bounds = app.bounds.borrow()[pane].scale(window.scale_factor());
+        let marker = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| {
+                quad.background == super::c("#fa06db").into()
+                    && bounds.contains(&quad.bounds.center())
+            })
+            .expect("pane header mod drew its control");
+        let inset = (marker.bounds.left() - bounds.left()).0 / window.scale_factor();
+        assert_eq!(inset, expected, "{pane} rendered inset");
+    });
+}
+
+#[test]
+fn active_pane_header_owns_the_inset_when_other_contexts_are_inactive() {
+    in_own_process("pane_header_active_context_inset");
+}
+
+#[gpui::test]
+fn pane_header_active_context_inset(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+
+    if !running_alone("pane_header_active_context_inset") {
+        return;
+    }
+    let content = json!({ "tab": "active", "pane": { "lone": true,
+        "header": { "content": { "mod": "header-probe" } }
+    } });
+    let layout = json!({
+        "id": "root", "type": "row", "padding": 3, "titlebar": "none",
+        "safe_left": { "px": 113 },
+        "children": [
+            { "id": "stage", "type": "stack", "active": "main", "children": [
+                { "id": "main", "type": "block", "content": content },
+                { "id": "inactive", "type": "block", "content": content }
+            ] },
+            { "id": "hidden", "type": "block", "hidden": true, "content": content }
+        ]
+    });
+    let (view, cx) = open_window(cx, "header-probe", HEADER_PROBE, layout);
+    add_header_test_tab(&view, cx);
+    assert_pane_header_inset(&view, "p1", 110., cx);
+}
+
+#[test]
+fn pane_header_inset_clears_when_the_top_row_is_covered() {
+    in_own_process("pane_header_covered_top_row");
+}
+
+#[gpui::test]
+fn pane_header_covered_top_row(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+
+    if !running_alone("pane_header_covered_top_row") {
+        return;
+    }
+    let layout = json!({
+        "id": "root", "type": "column", "titlebar": "none", "safe_left": { "px": 113 },
+        "children": [
+            { "id": "top-bar", "type": "block", "size": { "px": 30 },
+              "content": { "mod": "header-probe" }, "hidden": true },
+            { "id": "workbench-body", "type": "row", "padding": 3, "children": [
+                { "id": "main-stage", "type": "block", "content": {
+                    "tab": "active", "pane": { "lone": true,
+                        "header": { "content": { "mod": "header-probe" } } }
+                } }
+            ] }
+        ]
+    });
+    let (view, cx) = open_window(cx, "header-probe", HEADER_PROBE, layout);
+    add_header_test_tab(&view, cx);
+    assert_pane_header_inset(&view, "p1", 110., cx);
+
+    for (command, expected) in [("layout.show", 0.), ("layout.hide", 110.)] {
+        view.update_in(cx, |app, window, cx| {
+            app.run(command, json!({ "id": "top-bar" }), window, cx);
+        });
+        assert_pane_header_inset(&view, "p1", expected, cx);
+    }
+}
+
+#[test]
+fn pane_header_inset_accounts_for_nested_row_siblings() {
+    in_own_process("pane_header_nested_row_inset");
+}
+
+#[gpui::test]
+fn pane_header_nested_row_inset(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+
+    if !running_alone("pane_header_nested_row_inset") {
+        return;
+    }
+    let layout = json!({
+        "id": "root", "type": "row", "padding": 3, "titlebar": "none",
+        "safe_left": { "px": 113 },
+        "children": [{ "id": "col-main", "type": "column", "children": [
+            { "id": "stage-row", "type": "row", "gap": 5, "divider": { "width": 2 }, "children": [
+                { "id": "local-nav", "type": "block", "size": { "px": 36 }, "min": 40,
+                  "content": { "mod": "header-probe" } },
+                { "id": "main-stage", "type": "block", "content": {
+                    "tab": "active", "pane": { "lone": true,
+                        "header": { "content": { "mod": "header-probe" } } }
+                } }
+            ] }
+        ] }]
+    });
+    let (view, cx) = open_window(cx, "header-probe", HEADER_PROBE, layout);
+    add_header_test_tab(&view, cx);
+    assert_pane_header_inset(&view, "p1", 63., cx);
+
+    view.update_in(cx, |app, window, cx| {
+        app.run("layout.hide", json!({ "id": "local-nav" }), window, cx);
+    });
+    assert_pane_header_inset(&view, "p1", 110., cx);
+}
+
+#[test]
+fn pane_header_mod_receives_safe_left_inset_for_the_shown_panes() {
+    in_own_process("pane_header_safe_left");
+}
+
+#[gpui::test]
+fn pane_header_safe_left(cx: &mut gpui::TestAppContext) {
+    use gpui::VisualTestContext;
+    use serde_json::json;
+
+    if !running_alone("pane_header_safe_left") {
+        return;
+    }
+    let layout = json!({
+        "id": "root", "type": "column", "padding": 0, "titlebar": "none",
+        "safe_left": { "px": 113 },
+        "children": [
+            { "id": "workbench-body", "type": "row", "padding": 3, "gap": 3, "children": [
+                { "id": "col-left", "type": "column", "size": { "px": 224 }, "children": [] },
+                { "id": "col-main", "type": "column", "children": [
+                    { "id": "workbench-header", "type": "block", "size": { "px": 30 },
+                      "hidden": true, "content": { "mod": "header-probe" } },
+                    { "id": "main-stage", "type": "block", "content": {
+                        "tab": "active", "pane": { "lone": true, "gap": 6,
+                            "header": { "content": { "mod": "header-probe" } } }
+                    } }
+                ] }
+            ] },
+            { "id": "workbench-statusbar", "type": "block", "size": { "px": 18 },
+              "content": { "mod": "header-probe" } }
+        ]
+    });
+    let (view, cx) = open_window(cx, "header-probe", HEADER_PROBE, layout.clone());
+    add_header_test_tab(&view, cx);
+
+    let check = |pane: &str, expected, cx: &mut VisualTestContext| {
+        assert_pane_header_inset(&view, pane, expected, cx);
+    };
+    let run = |name, args, cx: &mut VisualTestContext| {
+        view.update_in(cx, |this, window, cx| this.run(name, args, window, cx));
+    };
+    let split = |axis, id, address, cx: &mut VisualTestContext| {
+        view.update_in(cx, |this, window, cx| {
+            let tab = this.model.tab_mut("tab").unwrap();
+            assert!(tab.root.split(
+                "p1",
+                axis,
+                crate::model::pane(id, address),
+                format!("split-{id}")
+            ));
+            this.sync(window, cx);
+        });
+    };
+
+    check("p1", 0., cx);
+    run("layout.hide", json!({"id": "col-left"}), cx);
+    check("p1", 110., cx);
+    run("layout.show", json!({"id": "col-left"}), cx);
+    check("p1", 0., cx);
+    run("layout.hide", json!({"id": "col-left"}), cx);
+
+    split(super::Axis::Row, "p2", "t2", cx);
+    check("p1", 110., cx);
+    check("p2", 0., cx);
+    split(super::Axis::Column, "p3", "t3", cx);
+    check("p1", 110., cx);
+    check("p3", 0., cx);
+    run("pane.zoom", json!({"pane": "p3"}), cx);
+    check("p3", 110., cx);
+
+    run("layout.show", json!({"id": "workbench-header"}), cx);
+    check("p3", 0., cx);
+    run("layout.hide", json!({"id": "workbench-header"}), cx);
+    check("p3", 110., cx);
+    let mut bottom = layout;
+    bottom["children"][0]["children"][0]["hidden"] = json!(true);
+    bottom["children"][0]["children"][1]["children"][1]["content"]["pane"]["header"]["position"] =
+        json!("bottom");
+    run("layout.set", json!({"layout": bottom}), cx);
+    check("p3", 0., cx);
+    run("pane.zoom", json!({"pane": "p3"}), cx);
+    for pane in ["p1", "p2", "p3"] {
+        check(pane, 0., cx);
+    }
+}
+
+#[test]
+fn pane_and_stack_header_drag_preserves_child_mouse_handlers() {
+    in_own_process("pane_header_drag");
+}
+
+#[gpui::test]
+fn pane_header_drag(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, VisualTestContext, point, px};
+    use serde_json::json;
+
+    if !running_alone("pane_header_drag") {
+        return;
+    }
+    let mut layout = json!({
+        "id": "root", "type": "block", "titlebar": "none",
+        "content": { "tab": "active", "pane": { "lone": true, "header": {
+            "content": { "mod": "header-probe" }, "height": 30, "window_drag": true
+        } } }
+    });
+    let (view, cx) = open_window(cx, "header-probe", HEADER_PROBE, layout.clone());
+    add_header_test_tab(&view, cx);
+    view.update_in(cx, |this, window, cx| {
+        let tab = this.model.tab_mut("tab").unwrap();
+        assert!(tab.root.split(
+            "p1",
+            super::Axis::Row,
+            crate::model::pane("p2", "t2"),
+            "split".into()
+        ));
+        this.sync(window, cx);
+    });
+    let bounds = |id, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.read(cx).bounds.borrow()[id]
+        })
+    };
+    let set_layout = |layout, cx: &mut VisualTestContext| {
+        view.update_in(cx, |this, window, cx| {
+            this.run("layout.set", json!({"layout": layout}), window, cx)
+        });
+    };
+    let down = |at, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    };
+    let up = |at, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    };
+    let drag_from = |cx: &mut VisualTestContext| view.read_with(cx, |app, _| app.drag_from);
+
+    let pane = bounds("p1", cx);
+    let blank = point(pane.left() + px(60.), pane.top() + px(10.));
+    down(blank, cx);
+    assert_eq!(drag_from(cx), Some(blank), "non-overlay pane header");
+    cx.simulate_event(MouseDownEvent {
+        position: blank,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    assert_eq!(
+        drag_from(cx),
+        None,
+        "double-click clears pending window drag"
+    );
+    up(blank, cx);
+
+    let control = point(pane.left() + px(6.), pane.top() + px(6.));
+    down(control, cx);
+    assert_eq!(
+        crate::mods::shared("header.control.pressed"),
+        Some(json!(true))
+    );
+    assert_eq!(drag_from(cx), None, "header control stopped propagation");
+    up(control, cx);
+
+    let grip = point(pane.center().x, pane.top() + px(15.));
+    cx.simulate_mouse_move(grip, None, Modifiers::default());
+    bounds("p1", cx);
+    down(grip, cx);
+    view.read_with(cx, |app, _| {
+        assert!(app.pane_drag.is_some(), "pane grip received the press");
+        assert_eq!(app.drag_from, None, "pane grip stopped propagation");
+    });
+    up(grip, cx);
+
+    for reveal in ["hover", "focus"] {
+        layout["content"]["pane"]["header"]["reveal"] = json!(reveal);
+        set_layout(layout.clone(), cx);
+        let pane = bounds("p1", cx);
+        let overlay = point(pane.left() + px(60.), pane.top() + px(10.));
+        cx.simulate_mouse_move(overlay, None, Modifiers::default());
+        bounds("p1", cx);
+        down(overlay, cx);
+        assert_eq!(drag_from(cx), None, "{reveal} overlay");
+        up(overlay, cx);
+    }
+
+    let mut stack = json!({
+        "id": "stack", "type": "stack", "titlebar": "none",
+        "header": { "content": { "mod": "header-probe" }, "height": 30, "window_drag": true },
+        "children": [{ "id": "stage", "type": "block", "content": { "tab": "active" } }]
+    });
+    for reveal in ["always", "hover", "focus"] {
+        stack["header"]["reveal"] = json!(reveal);
+        set_layout(stack.clone(), cx);
+        let bounds = bounds("stack", cx);
+        let blank = point(bounds.left() + px(60.), bounds.top() + px(10.));
+        down(blank, cx);
+        assert_eq!(
+            drag_from(cx),
+            (reveal == "always").then_some(blank),
+            "{reveal} stack header"
+        );
+        up(blank, cx);
+    }
+}
