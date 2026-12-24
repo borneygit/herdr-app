@@ -560,6 +560,11 @@ The tab block says how each pane of the shown tab is wrapped:
 
 - The look applies to every pane; `focus` replaces the border while the
   pane has the keyboard; `gap` is the space between panes.
+- `divider` accepts the same `{ width, color, hover, active, handle_width, grip }`
+  object as row and column dividers and applies to split containers inside this
+  tab that do not define their own `divider`. Its `width` adds to `gap`; omit
+  `gap` (or set it to `0`) for a flush 1px edge-to-edge split divider, such as
+  `{ "width": 1, "color": "#00000000", "hover": "focus_ring", "active": "focus_ring" }`.
 - `unfocused_background` sets the fill for unselected panes in an unzoomed
   split. The selected pane keeps its fill when a dialog or other control takes
   the keyboard. When a frame opts in, solid colors (theme tokens or hex values)

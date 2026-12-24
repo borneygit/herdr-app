@@ -322,6 +322,103 @@ fn divider_interaction(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
+fn pane_split_dividers_highlight_on_hover_and_drag() {
+    in_own_process("pane_split_divider_interaction");
+}
+
+#[gpui::test]
+fn pane_split_divider_interaction(cx: &mut gpui::TestAppContext) {
+    use gpui::{Background, Modifiers, MouseButton, VisualTestContext, point, px, size};
+    use serde_json::json;
+    if !running_alone("pane_split_divider_interaction") {
+        return;
+    }
+    let (view, cx) = open_window(
+        cx,
+        "unused",
+        "",
+        json!({
+            "id": "chrome", "type": "row", "titlebar": "none",
+            "children": [
+                { "id": "sidebar", "type": "block", "size": { "px": 160 }, "content": { "mod": "unused" } },
+                { "id": "tabs", "type": "block", "content": {
+                    "tab": "active",
+                    "pane": {
+                        "background": "background",
+                        "divider": {
+                            "width": 1,
+                            "color": "#00000000",
+                            "hover": "#2266aa",
+                            "active": "#cc3399"
+                        }
+                    }
+                } }
+            ]
+        }),
+    );
+    view.update_in(cx, |this, window, cx| {
+        let mut tab = crate::model::Tab::new("tab", "test", "a", "t1");
+        assert!(tab.root.split(
+            "a",
+            super::Axis::Column,
+            crate::model::pane("b", "t2"),
+            "split".into(),
+        ));
+        this.model.add_space("sp", "work", "/tmp", tab);
+        this.documents.entry(String::new()).or_default().available = true;
+        this.sync(window, cx);
+    });
+    cx.simulate_resize(size(px(800.), px(400.)));
+
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    };
+    let has_color = |hex: u32, cx: &mut VisualTestContext| {
+        draw(cx);
+        cx.update(|window, _| {
+            let color: Background = gpui::rgb(hex).into();
+            window.painted_quads().iter().any(|quad| quad.background == color)
+        })
+    };
+
+    draw(cx);
+    assert!(!has_color(0x2266aa, cx), "hover color must stay hidden at rest");
+    assert!(!has_color(0xcc3399, cx), "active color must stay hidden at rest");
+
+    let (a, b, sidebar_right) = view.read_with(cx, |this, _| {
+        let bounds = this.bounds.borrow();
+        (bounds["a"], bounds["b"], bounds["sidebar"].right())
+    });
+    let mid = point(a.center().x, (a.bottom() + b.top()) / 2.);
+    cx.simulate_mouse_move(mid, None, Modifiers::default());
+    assert!(has_color(0x2266aa, cx), "hovering the internal split divider paints hover color");
+    assert!(
+        view.read_with(cx, |this, _| this.divider_hover.contains(&("split".into(), 0))),
+        "hovering the internal split divider tracks divider_hover",
+    );
+
+    cx.simulate_mouse_down(mid, MouseButton::Left, Modifiers::default());
+    assert!(has_color(0xcc3399, cx), "pressing the internal split divider paints active color");
+
+    let away = point(a.center().x, a.top() + px(20.));
+    cx.simulate_mouse_up(away, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(away, None, Modifiers::default());
+    assert!(
+        view.read_with(cx, |this, _| this.divider_hover.is_empty()),
+        "moving away clears divider_hover",
+    );
+    assert!(!has_color(0x2266aa, cx));
+    assert!(!has_color(0xcc3399, cx));
+
+    // Outer chrome boundary has no divider configured, so it must stay unhighlighted.
+    cx.simulate_mouse_move(point(sidebar_right, px(80.)), None, Modifiers::default());
+    assert!(!has_color(0x2266aa, cx));
+    assert!(!has_color(0xcc3399, cx));
+    assert!(view.read_with(cx, |this, _| this.divider_hover.is_empty()));
+}
+
+#[test]
 fn dragging_squeezed_layout_blocks_never_crashes() {
     in_own_process("squeezed_layout_drag");
 }

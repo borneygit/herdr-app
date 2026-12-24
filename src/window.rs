@@ -94,7 +94,7 @@ fn node_corner_radius(n: &Node, depth: usize) -> f32 {
     }
 }
 
-fn divider_end_inset(n: &Node, gap: f32, index: usize, zoom: f32) -> f32 {
+fn divider_end_inset(n: &Node, gap: f32, div_spec: Option<&Divider>, index: usize, zoom: f32) -> f32 {
     if gap <= 0.0 {
         return 0.0;
     }
@@ -106,7 +106,7 @@ fn divider_end_inset(n: &Node, gap: f32, index: usize, zoom: f32) -> f32 {
         .fold(0.0_f32, f32::max);
     if r > 0.0 {
         r.clamp(crate::ui_tokens::DIVIDER_INSET_MIN, crate::ui_tokens::DIVIDER_INSET_MAX) * zoom
-    } else if n.divider.as_ref().is_some_and(|d| d.hover.is_some() || d.active.is_some()) {
+    } else if div_spec.is_some_and(|d| d.hover.is_some() || d.active.is_some()) {
         crate::ui_tokens::DIVIDER_INSET_DEFAULT * zoom
     } else {
         0.0
@@ -665,7 +665,7 @@ fn compute_safe_left_insets(
         return visible.into_iter().map(|c| (c.id.clone(), 0.0)).collect();
     }
     let mut left_offset_px = (outer_pad_x + row.padding.map_or(0.0, |p| p.axes().1)) * zoom;
-    let sep_w = pane_size::separator_width(row, pane_size::gap(row, None)) * zoom;
+    let sep_w = pane_size::separator_width(row, None) * zoom;
     let mut out = Vec::with_capacity(visible.len());
     for child in visible {
         let inset = (clearance - left_offset_px).max(0.0);
@@ -708,7 +708,7 @@ fn top_edge_offset_in_column(
                 .iter()
                 .enumerate()
                 .find_map(|(index, child)| offset(child).map(|x| (index, x)))?;
-            let separator = pane_size::separator_width(col, pane_size::gap(col, None)) * zoom;
+            let separator = pane_size::separator_width(col, None) * zoom;
             let preceding_width: f32 = children[..index]
                 .iter()
                 .filter(|child| !child.hidden)
@@ -6699,7 +6699,7 @@ impl AppWindow {
                 let axis = n.axis().unwrap();
                 host = if axis == Axis::Row { host.flex_row() } else { host.flex_col() };
                 let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
-                let gap = pane_size::gap(n, frame.map(|f| f.style));
+                let frame_style = frame.map(|f| f.style);
                 // Weights are shares of what the fixed-size siblings leave, so they always fill it.
                 let total: f32 = shown
                     .iter()
@@ -6709,8 +6709,8 @@ impl AppWindow {
                 for (i, child) in shown.iter().enumerate() {
                     let mut handle = None;
                     if i > 0 {
-                        host = host.child(self.separator_visual(n, axis, gap, i - 1));
-                        handle = self.separator_handle(n, axis, gap, i - 1, rendered_dividers, cx);
+                        host = host.child(self.separator_visual(n, axis, frame_style, i - 1));
+                        handle = self.separator_handle(n, axis, frame_style, i - 1, rendered_dividers, cx);
                     }
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
@@ -7173,7 +7173,7 @@ impl AppWindow {
                     Some((node.id.clone(), f32::from(width)))
                 })
                 .collect();
-            let gap_px = pane_size::gap(&tab.root, Some(frame)) * zoom;
+            let gap_px = pane_size::separator_width(&tab.root, Some(frame)) * zoom;
             compute_pane_safe_left_insets(shown, &all_panes, inset, gap_px, &pane_widths)
         } else {
             all_panes.iter().map(|p| (p.id.clone(), 0.0)).collect()
@@ -7296,24 +7296,25 @@ impl AppWindow {
         out
     }
 
-    fn separator_visual(&self, n: &Node, axis: Axis, gap: f32, index: usize) -> AnyElement {
+    fn separator_visual(&self, n: &Node, axis: Axis, frame: Option<&PaneFrame>, index: usize) -> AnyElement {
         let row = axis == Axis::Row;
         let zoom = settings::zoom();
+        let gap = pane_size::gap(n, frame);
+        let div_spec = pane_size::divider(n, frame);
         let resizable = self.resizable_divider(n, index).is_some();
-        let hover_key = (resizable && n.divider.as_ref().is_some_and(|d| d.hover.is_some()))
+        let hover_key = (resizable && div_spec.is_some_and(|d| d.hover.is_some()))
             .then(|| (n.id.clone(), index));
         let hovered = self.divider_window_hovered && self.drag.is_none()
             && hover_key.as_ref().is_some_and(|key| self.divider_hover.contains(key));
         let dragging = resizable && self.drag.as_ref().is_some_and(|d| d.container == n.id && d.index == index && d.axis == axis);
-        let div_spec = n.divider.as_ref();
         let line = div_spec.map(|d| (d.width * zoom, c(d.color_for(hovered, dragging))));
         let grip = div_spec.is_some_and(|d| d.grip == Some(true)) && (hovered || dragging);
-        let width = pane_size::separator_width(n, gap) * zoom;
+        let width = pane_size::separator_width(n, frame) * zoom;
         let mut sep = div().flex_none().relative().flex().items_center().justify_center();
         sep = if row { sep.w(px(width)).h_full() } else { sep.h(px(width)).w_full() };
         if let Some((w, color)) = line {
             let top = traffic_light_divider_inset(n, axis, index, cfg!(target_os = "macos"), zoom) * zoom;
-            let end_inset = divider_end_inset(n, gap, index, zoom);
+            let end_inset = divider_end_inset(n, gap, div_spec, index, zoom);
             if top > 0.0
                 && let Some(Paint::Color(background)) = n.children().iter().filter(|child| !child.hidden).nth(index).and_then(|child| child.background.as_ref())
             {
@@ -7336,19 +7337,18 @@ impl AppWindow {
         sep.into_any_element()
     }
 
-    fn separator_handle(&self, n: &Node, axis: Axis, gap: f32, index: usize, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn separator_handle(&self, n: &Node, axis: Axis, frame: Option<&PaneFrame>, index: usize, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.resizable_divider(n, index)?;
         let row = axis == Axis::Row;
         let zoom = settings::zoom();
-        let width = pane_size::separator_width(n, gap) * zoom;
-        let hit = n
-            .divider
-            .as_ref()
+        let div_spec = pane_size::divider(n, frame);
+        let width = pane_size::separator_width(n, frame) * zoom;
+        let hit = div_spec
             .and_then(|d| d.handle_width)
             .map(|w| w * zoom)
             .unwrap_or(HANDLE)
             .max(width);
-        let hover_key = n.divider.as_ref().is_some_and(|d| d.hover.is_some())
+        let hover_key = div_spec.is_some_and(|d| d.hover.is_some())
             .then(|| (n.id.clone(), index));
         let container = n.id.clone();
         let on_down = cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -9910,9 +9910,9 @@ mod tests {
         let mut row = Node::container("row", Axis::Row, vec![left, right]);
         row.divider = Some(Divider { width: 2.0, color: "#00000000".into(), hover: Some("accent".into()), active: Some("accent".into()), handle_width: None, grip: None, snap_px: Vec::new(), hud: None });
 
-        assert_eq!(super::divider_end_inset(&row, 0.0, 0, 1.0), 0.0);
-        assert_eq!(super::divider_end_inset(&row, 6.0, 0, 1.0), 10.0);
-        assert_eq!(super::divider_end_inset(&row, 6.0, 0, 1.5), 15.0);
+        assert_eq!(super::divider_end_inset(&row, 0.0, row.divider.as_ref(), 0, 1.0), 0.0);
+        assert_eq!(super::divider_end_inset(&row, 6.0, row.divider.as_ref(), 0, 1.0), 10.0);
+        assert_eq!(super::divider_end_inset(&row, 6.0, row.divider.as_ref(), 0, 1.5), 15.0);
 
         let context = cx.add_empty_window();
         for (is_row, w, h, expected_rect) in [

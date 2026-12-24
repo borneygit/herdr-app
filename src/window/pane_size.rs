@@ -48,8 +48,12 @@ pub(super) fn gap(n: &Node, frame: Option<&PaneFrame>) -> f32 {
     n.gap.or(frame.and_then(|f| f.gap)).unwrap_or(0.0)
 }
 
-pub(super) fn separator_width(n: &Node, gap: f32) -> f32 {
-    gap + n.divider.as_ref().map_or(0.0, |line| line.width)
+pub(super) fn divider<'a>(n: &'a Node, frame: Option<&'a PaneFrame>) -> Option<&'a Divider> {
+    n.divider.as_ref().or_else(|| frame.and_then(|f| f.divider.as_ref()))
+}
+
+pub(super) fn separator_width(n: &Node, frame: Option<&PaneFrame>) -> f32 {
+    gap(n, frame) + divider(n, frame).map_or(0.0, |line| line.width)
 }
 
 pub(super) fn weight(n: &Node) -> f32 {
@@ -123,7 +127,7 @@ fn block_bounds(n: &Node, bounds: Bounds<Pixels>, target: &str, frame: Option<&P
         Kind::Row { children } | Kind::Column { children } => {
             let row = n.axis() == Some(Axis::Row);
             let children: Vec<_> = children.iter().filter(|n| !n.hidden).collect();
-            let separator = separator_width(n, gap(n, frame)) * zoom;
+            let separator = separator_width(n, frame) * zoom;
             let available = f32::from(if row { size.width } else { size.height }) - separator * children.len().saturating_sub(1) as f32;
             for (child, span) in children.iter().zip(shares(&children, available, zoom)) {
                 let size = if row { gpui::size(px(span), size.height) } else { gpui::size(size.width, px(span)) };
@@ -280,6 +284,33 @@ mod tests {
         let frame = TabFrame::new(&style, 2, tab.shown()).unwrap();
         assert_eq!(frame.border(true).unwrap().color, "accent");
         assert_eq!(inner(tab.shown(), frame), gpui::size(px(94.), px(74.)));
+    }
+
+    #[test]
+    fn pane_frame_divider_width_adds_to_gap_in_split_geometry() {
+        let mut tab = Tab::new("tab", "", "a", "t1");
+        let other = Node::block("b", Content::Terminal { terminal: "t2".into() });
+        assert!(tab.root.split("a", Axis::Row, other, "row".into()));
+        let size = gpui::size(px(100.), px(80.));
+
+        let divider_only: PaneFrame = serde_json::from_value(json!({
+            "divider": { "width": 2, "color": "#00000000" }
+        })).unwrap();
+        let frame = TabFrame::new(&divider_only, 2, tab.shown()).unwrap();
+        assert_eq!(
+            pane_size(tab.shown(), size, "a", Some(frame), &HashSet::new(), 1.).unwrap().width,
+            px(49.),
+        );
+
+        let with_gap: PaneFrame = serde_json::from_value(json!({
+            "gap": 4,
+            "divider": { "width": 2, "color": "#00000000" }
+        })).unwrap();
+        let frame = TabFrame::new(&with_gap, 2, tab.shown()).unwrap();
+        assert_eq!(
+            pane_size(tab.shown(), size, "a", Some(frame), &HashSet::new(), 1.).unwrap().width,
+            px(47.),
+        );
     }
 }
 

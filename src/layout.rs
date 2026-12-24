@@ -378,6 +378,9 @@ pub struct PaneFrame {
     /// Space between panes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<f32>,
+    /// Divider drawn between split panes in this tab (when a split container has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divider: Option<Divider>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_hud: bool,
     /// Frame a tab's only pane too (default: only when it's split).
@@ -1515,6 +1518,21 @@ mod tests {
             let frame: PaneFrame = serde_json::from_value(source.clone()).unwrap();
             assert_eq!(serde_json::to_value(frame).unwrap(), source);
         }
+    }
+
+    #[test]
+    fn pane_frame_divider_round_trips_and_is_optional() {
+        let source = serde_json::json!({
+            "divider": {
+                "width": 1.0,
+                "color": "#00000000",
+                "hover": "focus_ring",
+                "active": "focus_ring"
+            }
+        });
+        let frame: PaneFrame = serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(serde_json::to_value(frame).unwrap(), source);
+        assert!(serde_json::to_value(PaneFrame::default()).unwrap().get("divider").is_none());
     }
 
     #[test]

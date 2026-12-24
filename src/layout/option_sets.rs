@@ -138,7 +138,7 @@ fn read_fields(raw: &Value, path: &mut Vec<String>, fields: &mut Vec<Field>) -> 
             ) => true,
             (
                 ["content", "pane"],
-                "gap" | "background" | "shadow" | "border" | "focus" | "focus_lone" | "veil"
+                "gap" | "divider" | "background" | "shadow" | "border" | "focus" | "focus_lone" | "veil"
                 | "radius" | "corners" | "lone",
             ) => true,
             (
@@ -685,6 +685,34 @@ mod tests {
                 error.contains("meter") && error.contains(expected),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn pane_divider_option_validates_fields_and_null() {
+        let mut valid = layout();
+        valid["options"]["meter"]["set"] = json!({
+            "on": { "main": { "content": { "pane": {
+                "divider": { "width": 1, "color": "#00000000", "hover": "focus_ring", "active": "focus_ring" }
+            }}}}
+        });
+        assert!(serde_json::from_value::<Node>(valid).is_ok());
+
+        let mut cleared = layout();
+        cleared["options"]["meter"]["set"] = json!({
+            "on": { "main": { "content": { "pane": { "divider": null }}}}
+        });
+        assert!(serde_json::from_value::<Node>(cleared).is_ok());
+
+        for invalid in [
+            json!({ "width": -1 }),
+            json!({ "unknown": true }),
+        ] {
+            let mut source = layout();
+            source["options"]["meter"]["set"] = json!({
+                "on": { "main": { "content": { "pane": { "divider": invalid }}}}
+            });
+            assert!(serde_json::from_value::<Node>(source).is_err());
         }
     }
 
