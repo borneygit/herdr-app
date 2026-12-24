@@ -662,6 +662,13 @@ pub enum Axis {
     Column,
 }
 
+/// A hidden node with `edge_reveal` paired with its immediate container id.
+#[derive(Clone, Copy, Debug)]
+pub struct HiddenEdgeReveal<'a> {
+    pub parent_id: &'a str,
+    pub node: &'a Node,
+}
+
 impl Node {
     pub fn new(id: impl Into<String>, kind: Kind) -> Node {
         Node {
@@ -874,7 +881,7 @@ impl Node {
 
     /// Hidden nodes with `edge_reveal` reachable under visible containers
     /// (inactive stack children and descendants of hidden nodes are skipped).
-    pub fn hidden_edge_reveals(&self) -> Vec<&Node> {
+    pub fn hidden_edge_reveals(&self) -> Vec<HiddenEdgeReveal<'_>> {
         if self.hidden {
             return vec![];
         }
@@ -890,7 +897,7 @@ impl Node {
                 for c in children {
                     if c.hidden {
                         if c.edge_reveal.is_some() {
-                            out.push(c);
+                            out.push(HiddenEdgeReveal { parent_id: &self.id, node: c });
                         }
                     } else {
                         out.extend(c.hidden_edge_reveals());
@@ -1480,8 +1487,8 @@ mod tests {
         flat_right.edge_reveal = reveal(Edge::Right, "expand-right");
         let flat_root = Node::container("root", Axis::Row, vec![term("main"), flat_right]);
         assert_eq!(
-            flat_root.hidden_edge_reveals().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
-            vec!["col-right"],
+            flat_root.hidden_edge_reveals().iter().map(|r| (r.parent_id, r.node.id.as_str())).collect::<Vec<_>>(),
+            vec![("root", "col-right")],
         );
 
         let mut left = Node::container("col-left", Axis::Column, vec![term("l")]);
@@ -1493,8 +1500,8 @@ mod tests {
         let body = Node::container("workbench-body", Axis::Row, vec![left, term("col-main"), right]);
         let nested_root = Node::container("root", Axis::Column, vec![body, term("statusbar")]);
         assert_eq!(
-            nested_root.hidden_edge_reveals().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
-            vec!["col-left", "col-right"],
+            nested_root.hidden_edge_reveals().iter().map(|r| (r.parent_id, r.node.id.as_str())).collect::<Vec<_>>(),
+            vec![("workbench-body", "col-left"), ("workbench-body", "col-right")],
         );
 
         let mut hidden_body = nested_root.find("workbench-body").unwrap().clone();
@@ -1519,8 +1526,8 @@ mod tests {
             },
         );
         assert_eq!(
-            stack_active.hidden_edge_reveals().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
-            vec!["active-col"],
+            stack_active.hidden_edge_reveals().iter().map(|r| (r.parent_id, r.node.id.as_str())).collect::<Vec<_>>(),
+            vec![("active-page", "active-col")],
         );
     }
 }
