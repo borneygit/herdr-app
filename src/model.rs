@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 pub struct Tab {
     pub id: String,
     pub name: String,
-    /// The arrangement: a row/column tree of terminal blocks. Its id is the tab's.
+    /// The tab's split tree holds pane blocks and stacks of pane tabs.
     pub root: Node,
     pub focused: Option<String>,
     /// Panes focused before, most recent last: closing the focused pane goes back.
@@ -128,6 +128,7 @@ impl Tab {
     /// Focuses a pane and remembers the one it leaves. A zoomed tab shows the
     /// pane it focuses, never a hidden one.
     pub fn focus(&mut self, pane: &str) {
+        self.root.activate_path(pane);
         if self.zoomed.is_some() {
             self.zoomed = Some(pane.to_owned());
         }
@@ -141,9 +142,19 @@ impl Tab {
         self.focused = Some(pane.to_owned());
     }
 
-    /// The focused pane, else the first one.
+    /// The focused pane, else the first visible pane.
     pub fn focused_pane(&self) -> Option<String> {
-        self.focused.clone().filter(|p| self.root.find(p).is_some()).or_else(|| self.root.panes().first().map(|n| n.id.clone()))
+        self.focused
+            .clone()
+            .filter(|p| self.root.find(p).is_some_and(Node::is_pane))
+            .or_else(|| {
+                self.root
+                    .visible_blocks()
+                    .into_iter()
+                    .find(|n| n.is_pane())
+                    .or_else(|| self.root.panes().first().copied())
+                    .map(|n| n.id.clone())
+            })
     }
 
     /// What's drawn: only the zoomed pane when one is zoomed.
@@ -364,7 +375,7 @@ impl Model {
         let container = self.fresh_id_on("s", machine.as_deref());
         let new_pane = block.id.clone();
         let Some(c) = self.tab_of_mut(target) else { return false };
-        if !c.root.split(target, axis, block, container) {
+        if !c.root.split_slot(target, axis, block, container) {
             return false;
         }
         if focus {
@@ -374,31 +385,54 @@ impl Model {
         true
     }
 
-    /// Rearranges existing panes in one tab without changing their terminal addresses.
+    pub fn pane_group_id(&self, pane_id: &str) -> Option<String> {
+        self.tab_of(pane_id)?
+            .root
+            .pane_slot_id(pane_id)
+            .map(str::to_owned)
+    }
+
+    /// Rearranges split slots in one tab without changing their terminal addresses.
     /// No edge swaps their places; an edge places the source beside the target.
-    pub fn move_pane(&mut self, source: &str, target: &str, edge: Option<crate::layout::Edge>) -> bool {
-        if source == target {
+    pub fn move_pane(
+        &mut self,
+        source: &str,
+        target: &str,
+        edge: Option<crate::layout::Edge>,
+    ) -> bool {
+        let Some(tab) = self.tab_of(source) else {
             return false;
-        }
-        let Some(tab) = self.tab_of(source) else { return false };
-        if !tab.root.find(source).is_some_and(Node::is_pane) || !tab.root.find(target).is_some_and(Node::is_pane) {
+        };
+        let (Some(source_slot), Some(target_slot)) = (
+            tab.root.pane_slot_id(source).map(str::to_owned),
+            tab.root.pane_slot_id(target).map(str::to_owned),
+        ) else {
+            return false;
+        };
+        if source_slot == target_slot {
             return false;
         }
         let mut root = tab.root.clone();
         if let Some(edge) = edge {
             use crate::layout::Edge;
-            let mut pane = root.remove(source).unwrap();
-            pane.size = None;
-            let axis = if matches!(edge, Edge::Left | Edge::Right) { Axis::Row } else { Axis::Column };
+            let Some(mut slot) = root.remove(&source_slot) else {
+                return false;
+            };
+            slot.size = None;
+            let axis = if matches!(edge, Edge::Left | Edge::Right) {
+                Axis::Row
+            } else {
+                Axis::Column
+            };
             let machine = self.space_of(source).and_then(|s| s.machine.clone());
             let container = self.fresh_id_on("s", machine.as_deref());
-            if !root.split(target, axis, pane, container) {
+            if !root.split(&target_slot, axis, slot, container) {
                 return false;
             }
-            if matches!(edge, Edge::Left | Edge::Top) {
-                root.swap(source, target);
+            if matches!(edge, Edge::Left | Edge::Top) && !root.swap(&source_slot, &target_slot) {
+                return false;
             }
-        } else if !root.swap(source, target) {
+        } else if !root.swap(&source_slot, &target_slot) {
             return false;
         }
         let tab = self.tab_of_mut(source).unwrap();
@@ -429,13 +463,12 @@ impl Model {
     }
 
     pub fn swap_panes(&mut self, pane: &str, target: &str) -> Result<(), String> {
-        let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.root.find(id)).is_some_and(Node::is_pane);
-        if !is_pane(self, pane) {
+        let Some(slot) = self.pane_group_id(pane) else {
             return Err(format!("no pane {pane:?}"));
-        }
-        if !is_pane(self, target) {
+        };
+        let Some(target_slot) = self.pane_group_id(target) else {
             return Err(format!("no target pane {target:?}"));
-        }
+        };
         if pane == target {
             return Err("pane.swap target is the pane itself".into());
         }
@@ -443,7 +476,14 @@ impl Model {
         if c.root.find(target).is_none() {
             return Err(format!("pane.swap target {target:?} is in another tab"));
         }
-        c.root.swap(pane, target);
+        let (a, b) = if slot == target_slot {
+            (pane, target)
+        } else {
+            (slot.as_str(), target_slot.as_str())
+        };
+        if !c.root.swap(a, b) {
+            return Err("pane.swap cannot swap nested slots".into());
+        }
         Ok(())
     }
 
@@ -458,18 +498,26 @@ impl Model {
             .find_map(|c| c.root.find(pane_id))
             .and_then(|n| self.terminal_folder(n));
         let Some(c) = self.tab_of_mut(pane_id) else { return (false, false) };
-        c.root.remove(pane_id);
-        // One pane left is all there is to show: the zoom ends with the split.
-        if c.zoomed.as_deref() == Some(pane_id) || c.root.panes().len() < 2 {
+        let (removed, replacement) = c.root.remove_pane_node(pane_id);
+        if removed.is_none() {
+            return (false, false);
+        }
+        if c.root.visible_pane_count() < 2 {
             c.zoomed = None;
+        } else if c.zoomed.as_deref() == Some(pane_id) {
+            c.zoomed.clone_from(&replacement);
         }
         if !c.root.panes().is_empty() {
             c.before.retain(|p| p != pane_id);
             if c.focused.as_deref() == Some(pane_id) {
-                // Back to the pane focused before it that's still here, else the first.
-                let here: Vec<String> = c.root.panes().iter().map(|n| n.id.clone()).collect();
-                c.before.retain(|p| here.contains(p));
-                c.focused = c.before.pop().or_else(|| here.first().cloned());
+                c.before
+                    .retain(|p| c.root.find(p).is_some_and(Node::is_pane));
+                c.focused = replacement.or_else(|| c.before.pop());
+                c.focused = c.focused_pane();
+                if let Some(pane) = &c.focused {
+                    c.before.retain(|p| p != pane);
+                    c.root.activate_path(pane);
+                }
             }
             self.preserve_last_folder(pi, departing_folder);
             return (false, false);
@@ -548,12 +596,12 @@ impl Model {
         self.tab_mut(ctx).is_some_and(|c| c.settled.take().is_some())
     }
 
-    /// Zooms a pane, or unzooms it when it's the zoomed one. A tab with one
-    /// pane doesn't zoom. Zooming focuses the pane: a zoomed tab never hides
+    /// Zooms a pane, or unzooms it when it's the zoomed one. Zoom requires
+    /// at least two visible pane slots. Zooming focuses the pane: a zoomed tab never hides
     /// the pane that has the keyboard. Returns whether the pane is now zoomed.
     pub fn toggle_zoom(&mut self, pane_id: &str) -> bool {
         let Some(c) = self.tab_of_mut(pane_id) else { return false };
-        if c.root.panes().len() < 2 {
+        if c.root.visible_pane_count() < 2 {
             return false;
         }
         if c.zoomed.as_deref() == Some(pane_id) {
@@ -692,6 +740,70 @@ impl Model {
 
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the pane tab command and window tickets wire these entry points"
+    )
+)]
+impl Model {
+    pub fn add_pane_tab(&mut self, target: &str, block: Node, focus: bool) -> Option<String> {
+        let machine = self.space_of(target)?.machine.clone();
+        let stack = self.fresh_id_on("g", machine.as_deref());
+        let new_pane = block.id.clone();
+        let c = self.tab_of_mut(target)?;
+        let group = c.root.add_pane_tab(target, block, stack, focus)?;
+        if focus {
+            c.focus(&new_pane);
+        }
+        Some(group)
+    }
+
+    fn pane_slot(&self, pane_id: &str) -> Option<&Node> {
+        let root = &self.tab_of(pane_id)?.root;
+        root.find(root.pane_slot_id(pane_id)?)
+    }
+
+    pub fn pane_tabs(&self, pane_id: &str) -> Option<Vec<String>> {
+        let slot = self.pane_slot(pane_id)?;
+        let panes = if slot.is_pane() {
+            std::slice::from_ref(slot)
+        } else {
+            slot.children()
+        };
+        Some(panes.iter().map(|n| n.id.clone()).collect())
+    }
+
+    pub fn pane_tab_at(&self, pane_id: &str, index: usize) -> Option<String> {
+        self.pane_tabs(pane_id)?
+            .into_iter()
+            .nth(index.checked_sub(1)?)
+    }
+
+    /// Steps from the active pane of the referenced slot.
+    pub fn step_pane_tab(&self, pane_id: &str, delta: isize) -> Option<String> {
+        let slot = self.pane_slot(pane_id)?;
+        if slot.is_pane() {
+            return Some(slot.id.clone());
+        }
+        let panes = slot.children();
+        let active = slot.active_child()?.id.as_str();
+        let index = panes.iter().position(|n| n.id == active)?;
+        let offset = delta.rem_euclid(panes.len() as isize) as usize;
+        Some(panes[(index + offset) % panes.len()].id.clone())
+    }
+
+    pub fn pane_is_active_in_slot(&self, pane_id: &str) -> bool {
+        self.tab_of(pane_id).is_some_and(|c| {
+            c.root
+                .visible_blocks()
+                .iter()
+                .any(|n| n.id == pane_id && n.is_pane())
+        })
+    }
+}
+
 pub fn pane(id: &str, address: &str) -> Node {
     Node::block(id, Content::Terminal { terminal: address.to_owned() })
 }
@@ -788,6 +900,207 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Edge, Kind, Size};
+
+    fn with_stacked_panes() -> Model {
+        let mut m = model_with_one();
+        m.tab_mut("c1").unwrap().root = Node::container(
+            "c1",
+            Axis::Row,
+            vec![Node::new(
+                "g1",
+                Kind::Stack {
+                    children: vec![pane("x1", "t1"), pane("x2", "t2")],
+                    active: Some("x2".into()),
+                    header: None,
+                },
+            )],
+        );
+        m.tab_mut("c1").unwrap().focused = Some("x2".into());
+        m
+    }
+
+    #[test]
+    fn pane_tabs_focus_activates_the_path_and_defaults_to_the_visible_pane() {
+        let mut m = with_stacked_panes();
+        m.tab_mut("c1").unwrap().focused = None;
+        assert_eq!(m.focused_pane().as_deref(), Some("x2"));
+        assert!(m.focus_pane("x1"));
+        assert_eq!(m.tab("c1").unwrap().root.visible_blocks()[0].id, "x1");
+    }
+
+    #[test]
+    fn pane_tabs_do_not_zoom_a_single_slot() {
+        let mut m = with_stacked_panes();
+        assert!(!m.toggle_zoom("x1"));
+        assert_eq!(m.tab("c1").unwrap().zoomed, None);
+        assert_eq!(m.focused_pane().as_deref(), Some("x2"));
+    }
+
+    #[test]
+    fn pane_tabs_add_and_navigate_remote_slots_without_losing_zoom() {
+        let mut m = Model::default();
+        m.add_space(
+            "box/s",
+            "",
+            "/work",
+            Tab::new("box/t", "", "box/p", "box/t1"),
+        );
+        m.space_mut("box/s").unwrap().machine = Some("box".into());
+        assert_eq!(m.pane_group_id("box/p").as_deref(), Some("box/p"));
+        assert_eq!(m.pane_tabs("box/p").unwrap(), ["box/p"]);
+        assert!(m.split("box/p", Axis::Row, "box/other", "box/t2"));
+        assert!(m.toggle_zoom("box/p"));
+        let group = m
+            .add_pane_tab("box/p", pane("box/q", "box/t3"), false)
+            .unwrap();
+        assert!(group.starts_with("box/g"));
+        assert_eq!(m.pane_group_id("box/q").as_deref(), Some(group.as_str()));
+        assert_eq!(m.focused_pane().as_deref(), Some("box/p"));
+        assert!(!m.pane_is_active_in_slot("box/q"));
+        assert_eq!(
+            m.add_pane_tab("box/q", pane("box/r", "box/t4"), true),
+            Some(group)
+        );
+        assert!(m.pane_is_active_in_slot("box/r"));
+        assert!(m.pane_is_active_in_slot("box/other"));
+        assert_eq!(m.focused_pane().as_deref(), Some("box/r"));
+        assert_eq!(m.tab("box/t").unwrap().zoomed.as_deref(), Some("box/r"));
+        assert_eq!(m.pane_tabs("box/q").unwrap(), ["box/p", "box/q", "box/r"]);
+        assert_eq!(m.pane_tab_at("box/q", 2).as_deref(), Some("box/q"));
+        assert_eq!(m.pane_tab_at("box/q", 0), None);
+        assert_eq!(m.pane_tab_at("box/q", 4), None);
+        assert_eq!(m.step_pane_tab("box/q", 1).as_deref(), Some("box/p"));
+        assert_eq!(m.step_pane_tab("box/p", -4).as_deref(), Some("box/q"));
+        assert_eq!(m.remove_pane("box/q"), (false, false));
+        assert_eq!(m.pane_tabs("box/p").unwrap(), ["box/p", "box/r"]);
+        assert_eq!(m.tab("box/t").unwrap().zoomed.as_deref(), Some("box/r"));
+        assert!(m.pane_is_active_in_slot("box/r"));
+        assert_eq!(m.pane_tabs("box/t"), None);
+        assert!(!m.pane_is_active_in_slot("missing"));
+    }
+
+    #[test]
+    fn pane_tabs_split_beside_the_slot_even_when_targeting_a_background_tab() {
+        let mut m = with_stacked_panes();
+        assert!(m.split_terminal_unfocused("x1", Axis::Column, "x3", "t3"));
+        let c = m.tab("c1").unwrap();
+        let parent = c.root.parent_of("g1").unwrap();
+        assert_eq!(parent.axis(), Some(Axis::Column));
+        assert_eq!(parent.children()[1].id, "x3");
+        assert_eq!(c.root.find("g1").unwrap().children()[0].id, "x1");
+        assert_eq!(
+            c.root
+                .visible_blocks()
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            ["x2", "x3"]
+        );
+        assert_eq!(c.focused.as_deref(), Some("x2"));
+    }
+
+    #[test]
+    fn pane_tabs_move_between_slots_as_a_group_for_every_edge() {
+        for edge in [
+            None,
+            Some(Edge::Left),
+            Some(Edge::Right),
+            Some(Edge::Top),
+            Some(Edge::Bottom),
+        ] {
+            let mut m = with_stacked_panes();
+            m.tab_mut("c1")
+                .unwrap()
+                .root
+                .children_mut()
+                .unwrap()
+                .push(pane("x3", "t3"));
+            assert!(m.move_pane("x1", "x3", edge));
+            let c = m.tab("c1").unwrap();
+            let parent = c.root.parent_of("g1").unwrap();
+            let source_first = matches!(edge, Some(Edge::Left | Edge::Top));
+            assert_eq!(parent.children()[usize::from(!source_first)].id, "g1");
+            assert_eq!(parent.children()[usize::from(source_first)].id, "x3");
+            let axis = if matches!(edge, Some(Edge::Top | Edge::Bottom)) {
+                Axis::Column
+            } else {
+                Axis::Row
+            };
+            assert_eq!(parent.axis(), Some(axis));
+            assert_eq!(c.root.find("g1").unwrap().active_child().unwrap().id, "x1");
+            assert_eq!(c.focused.as_deref(), Some("x1"));
+            assert_eq!(m.address_of("x2").as_deref(), Some("t2"));
+        }
+    }
+
+    #[test]
+    fn pane_tabs_move_to_a_sibling_in_the_same_slot_keeps_the_layout_and_focus() {
+        let mut m = with_stacked_panes();
+        let before = m.active_tab().unwrap().root.clone();
+        for edge in [None, Some(Edge::Bottom)] {
+            assert!(!m.move_pane("x1", "x2", edge));
+            assert_eq!(m.active_tab().unwrap().root, before);
+            assert_eq!(m.focused_pane().as_deref(), Some("x2"));
+        }
+    }
+
+    #[test]
+    fn pane_tabs_swap_slots_or_reorder_siblings_while_preserving_active_ids() {
+        let mut m = with_stacked_panes();
+        m.tab_mut("c1")
+            .unwrap()
+            .root
+            .children_mut()
+            .unwrap()
+            .push(pane("x3", "t3"));
+        assert_eq!(m.swap_panes("x1", "x3"), Ok(()));
+        assert_eq!(pane_order(&m, "c1"), ["x3", "x1", "x2"]);
+        assert_eq!(m.swap_panes("x1", "x2"), Ok(()));
+        let c = m.tab("c1").unwrap();
+        assert_eq!(pane_order(&m, "c1"), ["x3", "x2", "x1"]);
+        assert_eq!(c.root.find("g1").unwrap().active_child().unwrap().id, "x2");
+        assert_eq!(c.focused.as_deref(), Some("x2"));
+    }
+
+    #[test]
+    fn pane_tabs_closing_a_focused_tab_prefers_its_sibling_and_transfers_zoom() {
+        let mut m = with_stacked_panes();
+        m.tab_mut("c1")
+            .unwrap()
+            .root
+            .children_mut()
+            .unwrap()
+            .push(pane("x3", "t3"));
+        m.tab_mut("c1").unwrap().root.find_mut("g1").unwrap().size = Some(Size::Px { px: 320. });
+        assert!(m.focus_pane("x3"));
+        assert!(m.toggle_zoom("x2"));
+        assert_eq!(m.remove_pane("x2"), (false, false));
+        let c = m.tab("c1").unwrap();
+        assert_eq!(c.focused.as_deref(), Some("x1"));
+        assert_eq!(c.zoomed.as_deref(), Some("x1"));
+        assert_eq!(c.root.children()[0].id, "x1");
+        assert_eq!(c.root.children()[0].size, Some(Size::Px { px: 320. }));
+        assert_eq!(m.remove_pane("x1"), (false, false));
+        assert_eq!(m.tab("c1").unwrap().root.children()[0].id, "x3");
+        assert_eq!(m.focused_pane().as_deref(), Some("x3"));
+        assert_eq!(m.tab("c1").unwrap().zoomed, None);
+    }
+
+    #[test]
+    fn pane_tabs_closing_the_other_slot_clears_zoom_even_with_background_tabs() {
+        let mut m = with_stacked_panes();
+        m.tab_mut("c1")
+            .unwrap()
+            .root
+            .children_mut()
+            .unwrap()
+            .push(pane("x3", "t3"));
+        assert!(m.toggle_zoom("x2"));
+        assert_eq!(m.remove_pane("x3"), (false, false));
+        assert_eq!(m.focused_pane().as_deref(), Some("x2"));
+        assert_eq!(m.tab("c1").unwrap().zoomed, None);
+    }
 
     #[test]
     fn folders_name_as_in_herdr_on_every_system() {

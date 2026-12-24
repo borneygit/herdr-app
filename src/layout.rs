@@ -892,6 +892,31 @@ impl Node {
         (p.len() >= 2).then(|| self.find(&p[p.len() - 2])).flatten()
     }
 
+    /// The split slot occupied by this pane, shared with its sibling tabs.
+    pub fn pane_slot_id(&self, pane_id: &str) -> Option<&str> {
+        let pane = self.find(pane_id).filter(|n| n.is_pane())?;
+        let slot = self
+            .parent_of(pane_id)
+            .filter(|n| matches!(n.kind, Kind::Stack { .. }))
+            .unwrap_or(pane);
+        Some(&slot.id)
+    }
+
+    pub fn activate_path(&mut self, target: &str) -> bool {
+        let Some(path) = self.path_to(target) else {
+            return false;
+        };
+        let mut node = self;
+        for next in path.into_iter().skip(1) {
+            if let Kind::Stack { active, .. } = &mut node.kind {
+                *active = Some(next.clone());
+            }
+            let children = node.children_mut().unwrap();
+            node = children.iter_mut().find(|n| n.id == next).unwrap();
+        }
+        true
+    }
+
     /// Terminal blocks in tree order.
     pub fn terminals(&self) -> Vec<&Node> {
         self.walk().into_iter().filter(|n| n.terminal().is_some()).collect()
@@ -915,6 +940,13 @@ impl Node {
             },
             Kind::Row { children } | Kind::Column { children } => children.iter().flat_map(|c| c.visible_blocks()).collect(),
         }
+    }
+
+    pub fn visible_pane_count(&self) -> usize {
+        self.visible_blocks()
+            .into_iter()
+            .filter(|n| n.is_pane())
+            .count()
     }
 
     /// Hidden nodes with `edge_reveal` reachable under visible containers
@@ -952,6 +984,45 @@ impl Node {
         let removed = remove_inner(self, id)?;
         collapse(self);
         Some(removed)
+    }
+
+    pub fn remove_pane_node(&mut self, id: &str) -> (Option<Node>, Option<String>) {
+        let Some(slot) = self.pane_slot_id(id).map(str::to_owned) else {
+            return (None, None);
+        };
+        if self.id == id {
+            let empty = Node::container(slot, Axis::Row, vec![]);
+            return (Some(std::mem::replace(self, empty)), None);
+        }
+        let removed = remove_inner(self, id);
+        let sibling = self
+            .find(&slot)
+            .and_then(Node::active_child)
+            .map(|n| n.id.clone());
+        self.collapse_pane_stacks();
+        (removed, sibling)
+    }
+
+    /// Simplifies pane slots while preserving the tab's outer split container.
+    pub fn collapse_pane_stacks(&mut self) {
+        if let Some(children) = self.children_mut() {
+            for child in children.iter_mut() {
+                child.collapse_pane_stacks();
+                if child.children().len() == 1 {
+                    child.unwrap_only_child();
+                }
+            }
+            children.retain(|n| n.content().is_some() || !n.children().is_empty());
+        }
+        if matches!(self.kind, Kind::Stack { .. }) && self.children().len() == 1 {
+            self.unwrap_only_child();
+        }
+    }
+
+    fn unwrap_only_child(&mut self) {
+        let mut only = self.children_mut().unwrap().remove(0);
+        only.size = self.size;
+        *self = only;
     }
 
     /// Removes a composition slot without simplifying the authored layout.
@@ -995,6 +1066,59 @@ impl Node {
         wrapper.size = slot_size;
         *t = wrapper;
         true
+    }
+
+    pub fn split_slot(
+        &mut self,
+        target: &str,
+        axis: Axis,
+        new: Node,
+        container_id: String,
+    ) -> bool {
+        self.pane_slot_id(target)
+            .map(str::to_owned)
+            .is_some_and(|slot| self.split(&slot, axis, new, container_id))
+    }
+
+    /// Adds a pane to the target's slot and returns the stack's ID.
+    pub fn add_pane_tab(
+        &mut self,
+        target: &str,
+        mut new: Node,
+        stack_id: String,
+        focus: bool,
+    ) -> Option<String> {
+        if !new.is_pane() {
+            return None;
+        }
+        let slot_id = self.pane_slot_id(target)?.to_owned();
+        let slot = self.find_mut(&slot_id)?;
+        new.size = None;
+        let new_id = new.id.clone();
+        if let Kind::Stack {
+            children, active, ..
+        } = &mut slot.kind
+        {
+            children.push(new);
+            if focus {
+                *active = Some(new_id);
+            }
+            return Some(slot_id);
+        }
+        let old_id = slot.id.clone();
+        let size = slot.size.take();
+        let wrapper = Node::new(
+            stack_id,
+            Kind::Stack {
+                children: vec![],
+                active: Some(if focus { new_id } else { old_id }),
+                header: None,
+            },
+        );
+        let old = std::mem::replace(slot, wrapper);
+        slot.size = size;
+        slot.children_mut().unwrap().extend([old, new]);
+        Some(slot.id.clone())
     }
 
     /// Resets weighted children across every nested row/column to equal shares,
@@ -1126,6 +1250,121 @@ pub fn snap(x: f32, y: f32, w: f32, h: f32) -> (Edge, Align) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::pane;
+
+    #[test]
+    fn pane_tabs_wrap_then_append_without_losing_the_slot_size() {
+        let mut root = Node::container("t", Axis::Row, vec![pane("p", "term-p")]);
+        root.children_mut().unwrap()[0].size = Some(Size::Px { px: 240. });
+        let mut q = pane("q", "term-q");
+        q.size = Some(Size::Weight { weight: 0.5 });
+        assert_eq!(root.pane_slot_id("p"), Some("p"));
+        assert_eq!(root.pane_slot_id("t"), None);
+        assert_eq!(
+            root.add_pane_tab("t", q.clone(), "unused".into(), true),
+            None
+        );
+        assert_eq!(
+            root.add_pane_tab("p", q, "g1".into(), false).as_deref(),
+            Some("g1")
+        );
+        assert_eq!(
+            root.add_pane_tab("q", pane("r", "term-r"), "unused".into(), true)
+                .as_deref(),
+            Some("g1")
+        );
+        let group = root.find("g1").unwrap();
+        let Kind::Stack {
+            children,
+            active,
+            header: None,
+        } = &group.kind
+        else {
+            panic!("expected a pane stack");
+        };
+        assert_eq!(group.size, Some(Size::Px { px: 240. }));
+        assert!(children.iter().all(|n| n.size.is_none()));
+        assert_eq!(
+            children.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["p", "q", "r"]
+        );
+        assert_eq!(active.as_deref(), Some("r"));
+        assert_eq!(root.pane_slot_id("q"), Some("g1"));
+        assert_eq!(root.visible_pane_count(), 1);
+
+        let (removed, replacement) = root.remove_pane_node("q");
+        assert_eq!(removed.unwrap().terminal(), Some("term-q"));
+        assert_eq!(replacement.as_deref(), Some("r"));
+        let (_, replacement) = root.remove_pane_node("r");
+        assert_eq!(replacement.as_deref(), Some("p"));
+        assert_eq!(root.children()[0].id, "p");
+        assert_eq!(root.children()[0].size, Some(Size::Px { px: 240. }));
+    }
+
+    #[test]
+    fn pane_tabs_activate_every_stack_on_the_path() {
+        let inner = Node::new(
+            "inner",
+            Kind::Stack {
+                children: vec![pane("p", "term-p"), pane("q", "term-q")],
+                active: Some("p".into()),
+                header: None,
+            },
+        );
+        let mut root = Node::new(
+            "outer",
+            Kind::Stack {
+                children: vec![pane("r", "term-r"), inner],
+                active: Some("r".into()),
+                header: None,
+            },
+        );
+        let before = root.clone();
+        assert!(!root.activate_path("missing"));
+        assert_eq!(root, before);
+        assert!(root.activate_path("q"));
+        assert_eq!(root.active_child().unwrap().id, "inner");
+        assert_eq!(root.visible_blocks()[0].id, "q");
+    }
+
+    #[test]
+    fn pane_tabs_collapse_a_root_stack_and_can_remove_its_last_pane() {
+        let mut root = pane("p", "term-p");
+        assert!(
+            root.add_pane_tab("p", pane("q", "term-q"), "g1".into(), true)
+                .is_some()
+        );
+        assert_eq!(root.remove_pane_node("q").1.as_deref(), Some("p"));
+        assert_eq!(root.terminal(), Some("term-p"));
+        assert_eq!(root.remove_pane_node("p").0.unwrap().id, "p");
+        assert_eq!(root.visible_pane_count(), 0);
+    }
+
+    #[test]
+    fn pane_tabs_collapse_empty_containers_and_keep_the_outer_split_size() {
+        let mut nested = Node::container(
+            "col",
+            Axis::Column,
+            vec![
+                Node::new(
+                    "empty",
+                    Kind::Stack {
+                        children: vec![],
+                        active: None,
+                        header: None,
+                    },
+                ),
+                Node::container("row", Axis::Row, vec![pane("p", "term-p")]),
+            ],
+        );
+        nested.size = Some(Size::Weight { weight: 3. });
+        let mut root = Node::container("t", Axis::Row, vec![nested, pane("q", "term-q")]);
+        root.collapse_pane_stacks();
+        assert_eq!(root.children()[0].id, "p");
+        assert_eq!(root.children()[0].size, Some(Size::Weight { weight: 3. }));
+        assert_eq!(root.children()[1].id, "q");
+        assert_eq!(root.id, "t");
+    }
 
     #[test]
     fn layout_options_resolve_only_matching_values() {

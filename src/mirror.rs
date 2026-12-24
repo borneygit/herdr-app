@@ -228,13 +228,21 @@ impl View {
             s.active = self.spaces.get(&s.id).cloned().flatten().filter(|id| s.tab(id).is_some()).or_else(|| s.tabs.first().map(|t| t.id.clone()));
             for t in &mut s.tabs {
                 if let Some(v) = self.tabs.get(&t.id) {
-                    t.focused = v.focused.clone().filter(|id| t.root.find(id).is_some());
-                    t.zoomed = v.zoomed.as_ref().filter(|id| t.root.panes().len() >= 2 && t.root.find(id).is_some()).cloned();
+                    t.focused.clone_from(&v.focused);
+                    t.zoomed = v
+                        .zoomed
+                        .as_ref()
+                        .filter(|id| {
+                            t.root.visible_pane_count() >= 2
+                                && t.root.find(id).is_some_and(Node::is_pane)
+                        })
+                        .cloned();
                     t.before = v.before.iter().filter(|id| t.root.find(id).is_some()).cloned().collect();
                     t.settled = v.settled;
                 }
-                if t.focused.is_none() {
-                    t.focused = t.root.panes().first().map(|n| n.id.clone());
+                t.focused = t.focused_pane();
+                if let Some(focused) = &t.focused {
+                    t.root.activate_path(focused);
                 }
             }
         }
@@ -256,6 +264,82 @@ mod tests {
         let mut m = Model::default();
         m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
         m
+    }
+
+    fn pane_tabs_document(split: bool) -> Document {
+        let mut slots = vec![serde_json::json!({
+            "id": "g1", "type": "stack", "active": "p2", "children": [
+                {"id": "p1", "type": "block", "content": {"terminal": "term-1"}},
+                {"id": "p2", "type": "block", "content": {"terminal": "term-2"}}
+            ]
+        })];
+        if split {
+            slots.push(
+                serde_json::json!({"id": "p3", "type": "block", "content": {"terminal": "term-3"}}),
+            );
+        }
+        serde_json::from_value(serde_json::json!({"spaces": [{"id": "s", "tabs": [{
+            "id": "t", "root": {"id": "t", "type": "row", "children": slots}
+        }]}]}))
+        .unwrap()
+    }
+
+    #[test]
+    fn pane_tabs_round_trip_with_visible_default_focus_and_machine_local_ids() {
+        for machine in [None, Some("box")] {
+            let id = |value| qualify(value, machine);
+            let document = pane_tabs_document(true);
+            let mut original = Model::default();
+            document.replace(&mut original, machine);
+            let captured = Document::capture(&original, machine);
+            assert_eq!(captured, document);
+
+            let mut restored = Model::default();
+            let persisted: Document =
+                serde_json::from_str(&serde_json::to_string(&captured).unwrap()).unwrap();
+            persisted.replace(&mut restored, machine);
+            let c = restored.tab(&id("t")).unwrap();
+            let group = c.root.find(&id("g1")).unwrap();
+            let Kind::Stack {
+                children,
+                active,
+                header: None,
+            } = &group.kind
+            else {
+                panic!("expected a pane stack");
+            };
+            assert_eq!(children[0].id, id("p1"));
+            assert_eq!(children[1].id, id("p2"));
+            assert_eq!(active.as_ref(), Some(&id("p2")));
+            assert_eq!(restored.address_of(&id("p1")), Some(id("term-1")));
+            assert_eq!(restored.address_of(&id("p2")), Some(id("term-2")));
+            assert_eq!(c.root.visible_blocks()[0].id, id("p2"));
+            assert_eq!(c.focused, Some(id("p2")), "{machine:?}");
+        }
+    }
+
+    #[test]
+    fn pane_tabs_restore_focus_to_an_inactive_tab_and_zoom_only_with_two_slots() {
+        for machine in [None, Some("box")] {
+            let id = |value| qualify(value, machine);
+            let mut original = Model::default();
+            pane_tabs_document(true).replace(&mut original, machine);
+            assert!(original.toggle_zoom(&id("p1")));
+            let view: View =
+                serde_json::from_str(&serde_json::to_string(&View::capture(&original)).unwrap())
+                    .unwrap();
+
+            for split in [true, false] {
+                let mut restored = Model::default();
+                // A different screen last selected p2 in the shared document.
+                pane_tabs_document(split).replace(&mut restored, machine);
+                view.apply_machine(&mut restored, machine);
+                let c = restored.tab(&id("t")).unwrap();
+                assert_eq!(c.zoomed, split.then(|| id("p1")), "{machine:?}");
+                assert_eq!(c.focused, Some(id("p1")));
+                assert_eq!(c.root.visible_blocks()[0].id, id("p1"));
+            }
+        }
     }
     #[test]
     fn focus_zoom_and_settle_are_private() {
