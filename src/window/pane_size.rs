@@ -20,7 +20,7 @@ pub(super) struct TabFrame<'a> {
 
 impl<'a> TabFrame<'a> {
     pub(super) fn for_tab(style: &'a PaneFrame, tab: &Tab) -> Option<Self> {
-        Self::new(style, tab.root.panes().len(), tab.shown())
+        Self::new(style, tab.root.visible_pane_count(), tab.shown())
     }
 
     pub(super) fn new(style: &'a PaneFrame, panes: usize, shown: &Node) -> Option<Self> {
@@ -132,10 +132,23 @@ fn block_bounds(n: &Node, bounds: Bounds<Pixels>, target: &str, frame: Option<&P
             }
             None
         }
-        Kind::Stack { header, .. } => {
+        Kind::Stack {
+            children, header, ..
+        } => {
+            let child = children
+                .iter()
+                .find(|child| !child.hidden && child.find(target).is_some())
+                .or_else(|| n.active_child())?;
             let height = header.as_ref().map_or(0.0, header_height) * zoom;
             if header.as_ref().is_some_and(|h| !h.bottom()) { origin.y += px(height); }
-            block_bounds(n.active_child()?, Bounds::new(origin, inset(size, 0.0, height)), target, frame, focused, zoom)
+            block_bounds(
+                child,
+                Bounds::new(origin, inset(size, 0.0, height)),
+                target,
+                frame,
+                focused,
+                zoom,
+            )
         }
         _ => None,
     }
@@ -168,6 +181,27 @@ mod tests {
     use gpui::px;
     use serde_json::json;
     use std::collections::HashSet;
+
+    #[test]
+    fn inactive_pane_tab_uses_its_stack_body_size() {
+        let root: Node = serde_json::from_value(json!({
+            "id": "row", "type": "row", "gap": 10, "children": [
+                { "id": "left", "type": "block", "content": { "terminal": "t1" } },
+                { "id": "right", "type": "stack", "active": "front", "size": { "px": 60 },
+                  "header": { "height": 12, "content": "tabs" }, "children": [
+                    { "id": "front", "type": "block", "content": { "terminal": "t2" } },
+                    { "id": "back", "type": "block", "content": { "terminal": "t3" } },
+                    { "id": "hidden", "type": "block", "hidden": true,
+                      "content": { "terminal": "t4" } }
+                ] }
+            ]
+        }))
+        .unwrap();
+        let available = gpui::size(px(200.), px(100.));
+        let measure = |pane| pane_size(&root, available, pane, None, &HashSet::new(), 1.);
+        assert_eq!(measure("back"), Some(gpui::size(px(60.), px(88.))));
+        assert_eq!(measure("hidden"), None);
+    }
 
     #[test]
     fn overlay_headers_leave_the_pane_size_unchanged() {
@@ -265,16 +299,22 @@ pub(super) enum HiddenFit {
 impl AppWindow {
     pub(super) fn initial_size(&self, root: &Node, pane: &str, window: &Window) -> Option<(u16, u16)> {
         let focused = root.path_to(pane)?.into_iter().collect();
-        self.displayed_size(root, root.panes().len(), pane, &focused, window)
+        self.displayed_size(root, root.visible_pane_count(), pane, &focused, window)
     }
 
     /// The grid `pane` gets when `tab` is the one shown.
     pub(super) fn shown_size(&self, tab: &Tab, pane: &str, window: &Window) -> Option<(u16, u16)> {
         let focused = tab.focused_pane().and_then(|f| tab.root.path_to(&f)).unwrap_or_default().into_iter().collect();
-        self.displayed_size(tab.shown(), tab.root.panes().len(), pane, &focused, window)
+        self.displayed_size(
+            tab.shown(),
+            tab.root.visible_pane_count(),
+            pane,
+            &focused,
+            window,
+        )
     }
 
-    /// `shown`: the tree on screen; `panes`: how many the tab has (its frame needs more than one, or `lone`).
+    /// Frames depend on the number of visible slots in the tab before zoom.
     fn displayed_size(&self, shown: &Node, panes: usize, pane: &str, focused: &HashSet<String>, window: &Window) -> Option<(u16, u16)> {
         let (context, area) = self.context_area()?;
         let frame = match context.content() {
@@ -295,7 +335,7 @@ impl AppWindow {
         let frame = match context.content() {
             Some(Content::Context {
                 pane: Some(frame), ..
-            }) if frame.lone || tab.root.panes().len() > 1 => Some(frame.as_ref()),
+            }) if frame.lone || tab.root.visible_pane_count() > 1 => Some(frame.as_ref()),
             _ => None,
         };
         let zoom = settings::zoom();
@@ -316,7 +356,7 @@ impl AppWindow {
         (size.width > px(0.0) && size.height > px(0.0)).then_some((context, size))
     }
 
-    /// Terminals in hidden tabs keep the size they last had on screen, so a tab shown
+    /// Terminals in hidden space or pane tabs keep the size they last had on screen, so a tab shown
     /// after the window changed size draws its old screens, then jumps once the programs
     /// redraw. Once the window settles (the same at two ticks), they are sized as their
     /// panes would be, so the programs redraw out of sight.
@@ -336,11 +376,17 @@ impl AppWindow {
         let active = self.model.active_tab().map(|t| t.id.clone());
         for tab in self.model.tabs() {
             let is_active = Some(&tab.id) == active.as_ref();
-            for pane in tab.shown().panes() {
-                if self
-                    .presentation
-                    .own_terminal_is_visible(&pane.id, is_active)
-                {
+            let shown = tab.shown();
+            let visible_blocks: HashSet<_> = shown
+                .visible_blocks()
+                .into_iter()
+                .map(|node| node.id.as_str())
+                .collect();
+            for pane in shown.panes() {
+                if self.presentation.own_terminal_is_visible(
+                    &pane.id,
+                    is_active && visible_blocks.contains(pane.id.as_str()),
+                ) {
                     continue;
                 }
                 if let Some(t) = self.terms.get(&pane.id)

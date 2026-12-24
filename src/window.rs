@@ -763,7 +763,18 @@ fn compute_pane_safe_left_insets(
                         + gap_px;
                 }
             }
-            Kind::Stack { .. } => {}
+            Kind::Stack { .. } => {
+                if let Some(child) = node.active_child() {
+                    collect_top_insets(
+                        child,
+                        left_offset_px,
+                        col_inset,
+                        gap_px,
+                        pane_widths,
+                        top_insets,
+                    );
+                }
+            }
         }
     }
 
@@ -2839,12 +2850,24 @@ impl AppWindow {
         let mut panes = Vec::new();
         for pr in &m.spaces {
             for (ci, ctx) in pr.tabs.iter().enumerate() {
+                let visible_in_tab: HashSet<_> = ctx
+                    .root
+                    .visible_blocks()
+                    .into_iter()
+                    .map(|node| node.id.as_str())
+                    .collect();
                 for p in ctx.root.panes() {
+                    let group = ctx.root.pane_slot_id(&p.id).unwrap_or(&p.id);
+                    let active = visible_in_tab.contains(p.id.as_str());
                     let focused = m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str());
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
                     // A mod pane: what it shows, no terminal.
                     if let Some(Content::Mod { name, .. }) = p.content() {
-                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
+                        panes.push(json!({
+                            "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id,
+                            "group": group, "active": active, "title": name, "name": p.title,
+                            "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
+                        }));
                         continue;
                     }
                     let Some(addr) = p.terminal() else { continue };
@@ -2855,6 +2878,7 @@ impl AppWindow {
                     let info = m.folder_info.get(addr);
                     panes.push(json!({
                         "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
+                        "group": group, "active": active,
                         "cwd": self.cwds.get(addr),
                         "branch": info.and_then(|f| f.branch.clone()),
                         "worktree": info.and_then(|f| f.worktree.map(model::WorktreeKind::as_str)),
@@ -6414,7 +6438,7 @@ impl AppWindow {
     fn is_unfocused_split_pane(&self, pane: &str) -> bool {
         self.model.active_tab().is_some_and(|tab| {
             tab.zoomed.is_none()
-                && tab.root.panes().len() > 1
+                && tab.root.visible_pane_count() > 1
                 && tab.focused_pane().is_some_and(|focused| focused != pane)
         })
     }

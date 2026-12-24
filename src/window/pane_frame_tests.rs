@@ -135,6 +135,135 @@ fn pane_frame_split_selection(cx: &mut gpui::TestAppContext) {
     assert_eq!(painted("p2", cx), normal);
 }
 
+#[test]
+fn panes_snapshot_reports_slot_activity_independently_of_zoom() {
+    in_own_process("pane_slot_snapshot");
+}
+
+#[gpui::test]
+fn pane_slot_snapshot(cx: &mut gpui::TestAppContext) {
+    use crate::layout::{Content, Node};
+    use crate::model::{Tab, pane};
+    use gpui::VisualTestContext;
+    use serde_json::json;
+
+    if !running_alone("pane_slot_snapshot") {
+        return;
+    }
+    let (view, cx) = open_window(
+        cx,
+        "snapshot-probe",
+        r#"
+import { View, div } from "gpui-kit";
+import { panes, setShared } from "herdr";
+export default class extends View {
+  render() {
+    setShared("probe.panes", panes().map(p => [p.pane, p.group, p.active, p.zoomed]));
+    return div().size_full();
+  }
+}
+"#,
+        json!({"id":"root", "type":"column", "children":[
+            {"id":"probe", "type":"block", "content":{"mod":"snapshot-probe"}},
+            {"id":"context", "type":"block", "content":{"tab":"active"}}
+        ]}),
+    );
+    let snapshot = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        crate::mods::shared("probe.panes").unwrap()
+    };
+    view.update_in(cx, |this, window, cx| {
+        this.model
+            .add_space("space", "test", "/", Tab::new("tab", "", "p1", "t1"));
+        this.sync(window, cx);
+    });
+    assert_eq!(snapshot(cx), json!([["p1", "p1", true, false]]));
+
+    let group = view.update_in(cx, |this, window, cx| {
+        let tab = this.model.tab_mut("tab").unwrap();
+        assert!(
+            tab.root
+                .split("p1", super::Axis::Row, pane("p3", "t3"), "row".into())
+        );
+        this.model
+            .add_pane_tab("p1", pane("p2", "t2"), false)
+            .unwrap();
+        let panel = Node::block(
+            "panel",
+            Content::Mod {
+                name: "unused".into(),
+                props: json!({}),
+            },
+        );
+        let group = this.model.add_pane_tab("p1", panel, true).unwrap();
+        this.sync(window, cx);
+        group
+    });
+    let mut expected = json!([
+        ["p1", group, false, false],
+        ["p2", group, false, false],
+        ["panel", group, true, false],
+        ["p3", "p3", true, false],
+    ]);
+    assert_eq!(snapshot(cx), expected);
+
+    view.update_in(cx, |this, window, cx| {
+        this.run("pane.zoom", json!({"pane":"p3"}), window, cx);
+    });
+    expected[3][3] = json!(true);
+    assert_eq!(snapshot(cx), expected);
+}
+
+#[test]
+fn inactive_pane_tab_resizes_with_the_active_space_tab() {
+    in_own_process("inactive_pane_tab_resize");
+}
+
+#[gpui::test]
+fn inactive_pane_tab_resize(cx: &mut gpui::TestAppContext) {
+    use gpui::{VisualTestContext, px, size};
+    use serde_json::json;
+
+    if !running_alone("inactive_pane_tab_resize") {
+        return;
+    }
+    let layout = json!({
+        "id": "context", "type": "block", "titlebar": "none", "content": {
+            "tab": "active", "pane": { "border": { "width": 14, "color": "border" } }
+        }
+    });
+    let (view, cx) = open_window(cx, "unused", "", layout);
+    add_header_test_tab(&view, cx);
+    view.update_in(cx, |this, window, cx| {
+        this.model
+            .add_pane_tab("p1", crate::model::pane("p2", "t2"), false)
+            .unwrap();
+        this.sync(window, cx);
+    });
+    let resize = |width, height, cx: &mut VisualTestContext| {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.update_in(cx, |this, window, cx| {
+            this.fit_hidden_tabs(window, cx);
+            this.fit_hidden_tabs(window, cx);
+            let size = |pane| this.terms[pane].view.read(cx).dimensions();
+            (size("p1"), size("p2"))
+        })
+    };
+    let (small_visible, small_hidden) = resize(400., 240., cx);
+    let (large_visible, large_hidden) = resize(720., 420., cx);
+    assert!(large_visible.0 > small_visible.0 && large_visible.1 > small_visible.1);
+    assert_eq!(
+        large_hidden, large_visible,
+        "inactive tab's grid after resize"
+    );
+    assert_eq!(small_hidden, small_visible);
+    view.update_in(cx, |this, window, _| {
+        let root = &this.model.active_tab().unwrap().root;
+        assert_eq!(this.initial_size(root, "p2", window), Some(large_visible));
+    });
+}
+
 const HEADER_PROBE: &str = r##"
 import { View, div } from "gpui-kit";
 import { setShared } from "herdr";
@@ -288,6 +417,86 @@ fn pane_header_nested_row_inset(cx: &mut gpui::TestAppContext) {
         app.run("layout.hide", json!({ "id": "local-nav" }), window, cx);
     });
     assert_pane_header_inset(&view, "p1", 110., cx);
+}
+
+#[test]
+fn a_lone_pane_stack_uses_the_resting_frame() {
+    in_own_process("lone_stack_pane_frame");
+}
+
+#[gpui::test]
+fn lone_stack_pane_frame(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+
+    if !running_alone("lone_stack_pane_frame") {
+        return;
+    }
+    let layout = json!({
+        "id": "context", "type": "block", "content": { "tab": "active", "pane": {
+            "lone": true, "focus_lone": false,
+            "border": { "width": 1, "color": "border" },
+            "focus": { "width": 3, "color": "accent" }
+        } }
+    });
+    let (view, cx) = open_window(cx, "unused", "", layout);
+    add_header_test_tab(&view, cx);
+    view.update_in(cx, |this, window, cx| {
+        this.model
+            .add_pane_tab("p1", crate::model::pane("p2", "t2"), false)
+            .unwrap();
+        this.sync(window, cx);
+        let tab = this.model.active_tab().unwrap();
+        assert_eq!(tab.root.visible_pane_count(), 1);
+        let border = this.pane_frame().unwrap().border(true).unwrap();
+        assert_eq!(
+            (this.is_unfocused_split_pane("p2"), border.color.as_str()),
+            (false, "border"),
+        );
+    });
+}
+
+#[test]
+fn pane_header_inset_follows_the_active_tab_in_the_left_split_slot() {
+    in_own_process("pane_header_stack_inset");
+}
+
+#[gpui::test]
+fn pane_header_stack_inset(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+
+    if !running_alone("pane_header_stack_inset") {
+        return;
+    }
+    let layout = json!({
+        "id": "root", "type": "row", "padding": 3, "titlebar": "none",
+        "safe_left": { "px": 113 },
+        "children": [{ "id": "context", "type": "block", "content": {
+            "tab": "active", "pane": { "header": { "content": { "mod": "header-probe" } } }
+        } }]
+    });
+    let (view, cx) = open_window(cx, "header-probe", HEADER_PROBE, layout);
+    add_header_test_tab(&view, cx);
+    view.update_in(cx, |this, window, cx| {
+        let tab = this.model.tab_mut("tab").unwrap();
+        assert!(tab.root.split(
+            "p1",
+            super::Axis::Row,
+            crate::model::pane("p3", "t3"),
+            "row".into()
+        ));
+        this.model
+            .add_pane_tab("p1", crate::model::pane("p2", "t2"), false)
+            .unwrap();
+        this.sync(window, cx);
+    });
+    assert_pane_header_inset(&view, "p1", 110., cx);
+    assert_pane_header_inset(&view, "p3", 0., cx);
+
+    view.update_in(cx, |this, window, cx| {
+        this.run("pane.tab.next", json!({"pane":"p1"}), window, cx);
+    });
+    assert_pane_header_inset(&view, "p2", 110., cx);
+    assert_pane_header_inset(&view, "p3", 0., cx);
 }
 
 #[test]

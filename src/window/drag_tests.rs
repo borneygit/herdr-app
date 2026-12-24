@@ -40,6 +40,97 @@ fn v4_snap_px_collapse_damping_and_ease_out() {
 }
 
 #[test]
+fn pane_drag_moves_whole_slots_only_when_the_tab_is_split() {
+    in_own_process("pane_drag_slots");
+}
+
+#[gpui::test]
+fn pane_drag_slots(cx: &mut gpui::TestAppContext) {
+    use super::{Axis, Kind};
+    use crate::model::{Tab, pane};
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point, px, size};
+    use serde_json::json;
+
+    if !running_alone("pane_drag_slots") {
+        return;
+    }
+    let layout = json!({"id":"context", "type":"block", "titlebar":"none",
+        "content":{"tab":"active"}});
+    let (view, cx) = open_window(cx, "unused", "", layout);
+    let left = view.update_in(cx, |this, window, cx| {
+        this.model
+            .add_space("space", "test", "/", Tab::new("tab", "", "p1", "t1"));
+        let left = this
+            .model
+            .add_pane_tab("p1", pane("p2", "t2"), false)
+            .unwrap();
+        this.sync(window, cx);
+        assert!(!this.pane_movable("p1"), "a lone slot gets no drag grip");
+        left
+    });
+    let right = view.update_in(cx, |this, window, cx| {
+        assert!(
+            this.model
+                .split_terminal_unfocused("p1", Axis::Row, "p3", "t3")
+        );
+        let right = this
+            .model
+            .add_pane_tab("p3", pane("p4", "t4"), false)
+            .unwrap();
+        this.sync(window, cx);
+        right
+    });
+    cx.simulate_resize(size(px(640.), px(360.)));
+
+    let drag = |cx: &mut VisualTestContext, top_edge: bool| {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (start, end) = view.read_with(cx, |this, _| {
+            let bounds = this.bounds.borrow();
+            let (source, target) = (bounds["p1"], bounds["p3"]);
+            let start = point(source.center().x, source.top() + px(9.));
+            let end = if top_edge {
+                point(target.center().x, target.top() + target.size.height * 0.1)
+            } else {
+                target.center()
+            };
+            (start, end)
+        });
+        let modifiers = Modifiers::default();
+        cx.simulate_mouse_move(start, None, modifiers);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+    };
+    let check_slots = |cx: &mut VisualTestContext, axis, expected: [&str; 2]| {
+        view.read_with(cx, |this, _| {
+            let root = &this.model.active_tab().unwrap().root;
+            let split = root.parent_of(&left).unwrap();
+            assert_eq!(split.axis(), Some(axis));
+            assert_eq!(
+                split
+                    .children()
+                    .iter()
+                    .map(|n| n.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+            for (id, panes) in [(&left, ["p1", "p2"]), (&right, ["p3", "p4"])] {
+                let slot = root.find(id).unwrap();
+                assert!(matches!(slot.kind, Kind::Stack { .. }));
+                assert!(slot.children().iter().all(super::Node::is_pane));
+                assert_eq!(this.model.pane_tabs(panes[0]).unwrap(), panes);
+                assert_eq!(slot.active_child().unwrap().id, panes[0]);
+            }
+        });
+    };
+    drag(cx, false);
+    check_slots(cx, Axis::Row, [&right, &left]);
+    drag(cx, true);
+    check_slots(cx, Axis::Column, [&left, &right]);
+}
+
+#[test]
 fn bsp_split_hud_tracks_pointer_drags_until_release() {
     in_own_process("split_hud_drag");
 }
