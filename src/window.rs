@@ -6630,7 +6630,7 @@ impl AppWindow {
 
     fn render_edge_reveals(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
-        for child in self.shown_chrome().children() {
+        for child in self.shown_chrome().hidden_edge_reveals() {
             if !child.hidden {
                 continue;
             }

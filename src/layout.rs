@@ -872,6 +872,35 @@ impl Node {
         }
     }
 
+    /// Hidden nodes with `edge_reveal` reachable under visible containers
+    /// (inactive stack children and descendants of hidden nodes are skipped).
+    pub fn hidden_edge_reveals(&self) -> Vec<&Node> {
+        if self.hidden {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        match &self.kind {
+            Kind::Block { .. } => {}
+            Kind::Stack { children, active, .. } => {
+                if let Some(c) = active_child(children, active.as_deref()) {
+                    out.extend(c.hidden_edge_reveals());
+                }
+            }
+            Kind::Row { children } | Kind::Column { children } => {
+                for c in children {
+                    if c.hidden {
+                        if c.edge_reveal.is_some() {
+                            out.push(c);
+                        }
+                    } else {
+                        out.extend(c.hidden_edge_reveals());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Removes the node `id`. A row/column left with one child is replaced by
     /// that child (which takes its slot's size); stacks are kept even empty.
     pub fn remove(&mut self, id: &str) -> Option<Node> {
@@ -1439,5 +1468,59 @@ mod tests {
         let ids: Vec<_> = n.children().iter().map(|c| c.id.clone()).collect();
         assert_eq!(ids, ["c", "b", "a"]);
         assert_eq!(n.children()[0].size, Some(Size::Px { px: 100.0 }));
+    }
+
+    #[test]
+    fn hidden_edge_reveals_finds_flat_and_nested_hidden_columns() {
+        let reveal = |edge: Edge, cmd: &str| {
+            Some(EdgeReveal { edge, command: cmd.into(), width: Some(6.0) })
+        };
+        let mut flat_right = Node::container("col-right", Axis::Column, vec![term("r")]);
+        flat_right.hidden = true;
+        flat_right.edge_reveal = reveal(Edge::Right, "expand-right");
+        let flat_root = Node::container("root", Axis::Row, vec![term("main"), flat_right]);
+        assert_eq!(
+            flat_root.hidden_edge_reveals().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            vec!["col-right"],
+        );
+
+        let mut left = Node::container("col-left", Axis::Column, vec![term("l")]);
+        left.hidden = true;
+        left.edge_reveal = reveal(Edge::Left, "expand-left");
+        let mut right = Node::container("col-right", Axis::Column, vec![term("r")]);
+        right.hidden = true;
+        right.edge_reveal = reveal(Edge::Right, "expand-right");
+        let body = Node::container("workbench-body", Axis::Row, vec![left, term("col-main"), right]);
+        let nested_root = Node::container("root", Axis::Column, vec![body, term("statusbar")]);
+        assert_eq!(
+            nested_root.hidden_edge_reveals().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            vec!["col-left", "col-right"],
+        );
+
+        let mut hidden_body = nested_root.find("workbench-body").unwrap().clone();
+        hidden_body.hidden = true;
+        let hidden_parent_root = Node::container("root", Axis::Column, vec![hidden_body, term("statusbar")]);
+        assert!(hidden_parent_root.hidden_edge_reveals().is_empty());
+
+        let mut active_hidden = term("active-col");
+        active_hidden.hidden = true;
+        active_hidden.edge_reveal = reveal(Edge::Left, "expand-active");
+        let mut inactive_hidden = term("inactive-col");
+        inactive_hidden.hidden = true;
+        inactive_hidden.edge_reveal = reveal(Edge::Right, "expand-inactive");
+        let inactive_page = Node::container("inactive-page", Axis::Row, vec![inactive_hidden]);
+        let active_page = Node::container("active-page", Axis::Row, vec![term("shown"), active_hidden]);
+        let stack_active = Node::new(
+            "stack",
+            Kind::Stack {
+                children: vec![active_page, inactive_page],
+                active: Some("active-page".into()),
+                header: None,
+            },
+        );
+        assert_eq!(
+            stack_active.hidden_edge_reveals().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            vec!["active-col"],
+        );
     }
 }
