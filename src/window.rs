@@ -3299,15 +3299,17 @@ impl AppWindow {
                 .or_else(|| rec.get("pid").and_then(Value::as_u64).filter(|_| !addr.contains('/') && crate::wsl::active().is_none()).and_then(crate::process_cwd::read).map(|p| p.to_string_lossy().into_owned()))
                 .or_else(|| rec.get("cwd").and_then(Value::as_str).map(str::to_owned));
             let Some(cwd) = cwd else { continue };
+            let on = addr.split_once('/').map(|(m, _)| m.to_owned());
+            let local = on.is_none() && crate::wsl::active().is_none();
             let busy = busy(rec);
             let last = self.folders_checked.get_mut(addr);
-            if recheck(last.as_deref(), &cwd, busy, self.window_active) {
+            if recheck(last.as_deref(), &cwd, busy, self.window_active, local) {
                 moved |= self.cwds.get(addr) != Some(&cwd);
                 self.cwds.insert(addr.clone(), cwd.clone());
                 let repo = last.as_ref().is_none_or(|l| l.cwd != cwd || l.repo); // until git says otherwise
                 self.folders_checked.insert(addr.clone(), FolderCheck { at: Instant::now(), cwd: cwd.clone(), busy, repo });
                 // Another machine's terminal (`vps/t7`): git runs there.
-                todo.entry((addr.split_once('/').map(|(m, _)| m.to_owned()), cwd)).or_insert_with(Vec::new).push(addr.clone());
+                todo.entry((on, cwd)).or_insert_with(Vec::new).push(addr.clone());
             } else if let Some(last) = last {
                 last.busy = busy;
             }
@@ -7720,8 +7722,12 @@ struct FolderCheck {
 }
 
 /// Changes made outside Herdr (a commit in another app): looked for this often,
-/// in repos, while the window is in front.
+/// in remote/WSL repos, while the window is in front.
 const FOLDER_FALLBACK: Duration = Duration::from_secs(60);
+/// Local repos read `.git/HEAD` directly without spawning `git`, so fast commands
+/// (`git checkout --detach`, branch switches) are picked up cheaply.
+const LOCAL_FOLDER_FALLBACK: Duration = Duration::from_secs(1);
+const LOCAL_INACTIVE_FOLDER_FALLBACK: Duration = Duration::from_secs(2);
 
 /// An agent working, or a program other than the shell in front (an agent
 /// between turns isn't, even started from a shell).
@@ -7730,12 +7736,23 @@ fn busy(rec: &Value) -> bool {
     rec["status"] == "working" || !(program("shell") || program("agent"))
 }
 
-/// Whether to ask a terminal's folder for its repo and branch again: only when
-/// the answer could have changed. It moved, a command or an agent's turn just
-/// ended there (a checkout, a commit), or a repo's fallback is due.
-fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool) -> bool {
+/// Whether to ask a terminal's folder for its repo and branch again: when it
+/// moved, a command or an agent's turn just ended there, or a repo's fallback
+/// interval elapsed (1s/2s locally without forking `git`; 60s active-only remotely).
+fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool, local: bool) -> bool {
     let Some(last) = last else { return true };
-    last.cwd != cwd || (last.busy && !busy) || (active && last.repo && last.at.elapsed() > FOLDER_FALLBACK)
+    if last.cwd != cwd || (last.busy && !busy) {
+        return true;
+    }
+    if !last.repo {
+        return false;
+    }
+    let elapsed = last.at.elapsed();
+    if local {
+        elapsed >= if active { LOCAL_FOLDER_FALLBACK } else { LOCAL_INACTIVE_FOLDER_FALLBACK }
+    } else {
+        active && elapsed > FOLDER_FALLBACK
+    }
 }
 
 /// Set once the app starts quitting, the OS ending the session included: the
@@ -13669,18 +13686,23 @@ export default class Probe extends View { render() { return div().child("probe")
 
     #[test]
     fn a_folder_is_asked_again_only_when_its_answer_could_have_changed() {
-        use super::{FOLDER_FALLBACK, FolderCheck, recheck};
+        use super::{FOLDER_FALLBACK, FolderCheck, LOCAL_FOLDER_FALLBACK, LOCAL_INACTIVE_FOLDER_FALLBACK, recheck};
         use std::time::{Duration, Instant};
         let checked = |busy, repo, ago: Duration| FolderCheck { at: Instant::now() - ago, cwd: "/src".into(), busy, repo };
         let (now, later) = (Duration::ZERO, FOLDER_FALLBACK + Duration::from_secs(1));
-        assert!(recheck(None, "/src", false, false), "never asked");
-        assert!(!recheck(Some(&checked(false, true, now)), "/src", false, true), "nothing happened");
-        assert!(recheck(Some(&checked(false, true, now)), "/elsewhere", false, false), "it moved");
-        assert!(recheck(Some(&checked(true, true, now)), "/src", false, false), "a command or turn ended");
-        assert!(!recheck(Some(&checked(false, true, now)), "/src", true, true), "one started");
-        assert!(recheck(Some(&checked(false, true, later)), "/src", false, true), "a repo, a minute on, in front");
-        assert!(!recheck(Some(&checked(false, true, later)), "/src", false, false), "not while the window is behind");
-        assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true), "not a repo: never on a timer");
+        assert!(recheck(None, "/src", false, false, false), "never asked");
+        assert!(!recheck(Some(&checked(false, true, now)), "/src", false, true, false), "remote nothing happened");
+        assert!(recheck(Some(&checked(false, true, now)), "/elsewhere", false, false, false), "it moved");
+        assert!(recheck(Some(&checked(true, true, now)), "/src", false, false, false), "a command or turn ended");
+        assert!(!recheck(Some(&checked(false, true, now)), "/src", true, true, false), "remote one started");
+        assert!(recheck(Some(&checked(false, true, later)), "/src", false, true, false), "remote repo, a minute on, in front");
+        assert!(!recheck(Some(&checked(false, true, later)), "/src", false, false, false), "remote not while the window is behind");
+        assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true, false), "remote not a repo: never on a timer");
+        assert!(!recheck(Some(&checked(false, true, Duration::from_millis(500))), "/src", false, true, true), "local before 1s");
+        assert!(recheck(Some(&checked(false, true, LOCAL_FOLDER_FALLBACK + Duration::from_millis(10))), "/src", false, true, true), "local active after 1s");
+        assert!(!recheck(Some(&checked(false, true, LOCAL_FOLDER_FALLBACK + Duration::from_millis(10))), "/src", false, false, true), "local inactive before 2s");
+        assert!(recheck(Some(&checked(false, true, LOCAL_INACTIVE_FOLDER_FALLBACK + Duration::from_millis(10))), "/src", false, false, true), "local inactive after 2s");
+        assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true, true), "local not a repo: never on a timer");
     }
 
     #[test]
