@@ -7799,7 +7799,7 @@ impl AppWindow {
                 if raw_b < thresh.min(b_min) {
                     collapsing = Some(b.id.clone());
                     danger = true;
-                    hud_label = Some("松手收起".into());
+                    hud_label = Some("Release to collapse".into());
                 } else if div_hud {
                     hud_label = Some(format!("{}px", preview_b.round() as i32));
                 }
@@ -7810,7 +7810,7 @@ impl AppWindow {
                 if raw_a < thresh.min(a_min) {
                     collapsing = Some(a.id.clone());
                     danger = true;
-                    hud_label = Some("松手收起".into());
+                    hud_label = Some("Release to collapse".into());
                 } else if div_hud {
                     hud_label = Some(format!("{}px", preview_a.round() as i32));
                 }
@@ -7856,7 +7856,7 @@ impl AppWindow {
                 if desired < thresh.min(target_min) {
                     collapsing = Some(target.id.clone());
                     danger = true;
-                    hud_label = Some("松手收起".into());
+                    hud_label = Some("Release to collapse".into());
                 } else if div_hud {
                     hud_label = Some(format!("{}px", target_min.round() as i32));
                 }
