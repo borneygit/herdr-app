@@ -660,19 +660,32 @@ fn with_clipped_path(path: &NSBezierPath, draw: impl FnOnce()) {
     ctx.restoreGraphicsState();
 }
 
-unsafe extern "C" {
-    fn CGContextSaveGState(c: *mut std::ffi::c_void);
-    fn CGContextRestoreGState(c: *mut std::ffi::c_void);
-    fn CGContextSetAlpha(c: *mut std::ffi::c_void, alpha: f64);
-    fn CGContextBeginTransparencyLayer(c: *mut std::ffi::c_void, auxiliary_info: *const std::ffi::c_void);
-    fn CGContextEndTransparencyLayer(c: *mut std::ffi::c_void);
-    fn CGContextTranslateCTM(c: *mut std::ffi::c_void, tx: f64, ty: f64);
+#[repr(C)]
+struct CGContext {
+    _private: [u8; 0],
 }
 
-fn current_cg_context() -> Option<*mut std::ffi::c_void> {
+// SAFETY: CoreGraphics defines `CGContextRef` as a pointer to the opaque `struct CGContext`,
+// whose Objective-C runtime encoding on Apple platforms is `^{CGContext=}`.
+unsafe impl objc2::encode::RefEncode for CGContext {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGContext", &[]));
+}
+
+unsafe extern "C" {
+    fn CGContextSaveGState(c: *mut CGContext);
+    fn CGContextRestoreGState(c: *mut CGContext);
+    fn CGContextSetAlpha(c: *mut CGContext, alpha: f64);
+    fn CGContextBeginTransparencyLayer(c: *mut CGContext, auxiliary_info: *const std::ffi::c_void);
+    fn CGContextEndTransparencyLayer(c: *mut CGContext);
+    fn CGContextTranslateCTM(c: *mut CGContext, tx: f64, ty: f64);
+}
+
+fn current_cg_context() -> Option<*mut CGContext> {
     let ctx = NSGraphicsContext::currentContext()?;
-    // SAFETY: `-[NSGraphicsContext CGContext]` returns a valid `CGContextRef` while inside `drawRect:`.
-    let cg: *mut std::ffi::c_void = unsafe { msg_send![&*ctx, CGContext] };
+    // SAFETY: `-[NSGraphicsContext CGContext]` returns a valid `CGContextRef` (`^{CGContext=}`)
+    // while inside `drawRect:` or an active bitmap graphics context.
+    let cg: *mut CGContext = unsafe { msg_send![&*ctx, CGContext] };
     (!cg.is_null()).then_some(cg)
 }
 
@@ -1357,5 +1370,42 @@ mod tests {
         );
         hover.update(&RenderState::Hidden, None, false);
         assert_eq!(hover, HoverState::default());
+    }
+
+    #[test]
+    fn current_cg_context_matches_objc_cgcontext_encoding() {
+        use objc2_app_kit::{NSBitmapImageRep, NSCalibratedRGBColorSpace};
+
+        // SAFETY: Passing `null_mut()` for `planes` instructs AppKit to allocate and own the
+        // 4x4 RGBA backing buffer; `NSCalibratedRGBColorSpace` is a valid AppKit constant.
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                4,
+                4,
+                8,
+                4,
+                true,
+                false,
+                NSCalibratedRGBColorSpace,
+                16,
+                32,
+            )
+        }
+        .expect("bitmap image rep");
+        let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)
+            .expect("graphics context for bitmap rep");
+
+        struct RestoreContext(Option<Retained<NSGraphicsContext>>);
+        impl Drop for RestoreContext {
+            fn drop(&mut self) {
+                NSGraphicsContext::setCurrentContext(self.0.as_deref());
+            }
+        }
+        let _restore = RestoreContext(NSGraphicsContext::currentContext());
+        NSGraphicsContext::setCurrentContext(Some(&ctx));
+
+        assert!(current_cg_context().is_some());
     }
 }
