@@ -853,3 +853,36 @@ fn collect_parent_groups_prefers_report_msg_survives_done_and_ignores_adopted_ki
     // Non-Antigravity report.msg (codex) must not be promoted to a task title per ADR-0003.
     assert_eq!(by_addr["t-exp"].children[0].name, "Sub-agent");
 }
+
+#[test]
+fn collect_parent_groups_identifies_freehand_from_versioned_python_program() {
+    let mut model = Model::default();
+    let mut live: HashMap<String, Value> = HashMap::new();
+    let live_titles: HashMap<String, String> = HashMap::new();
+
+    add_pane(&mut model, "s-fh", "herdr-app", "tab-fh", "", "p-fh", "fh1");
+    set_agent(&mut model, "fh1", Some("working"), None, true, 1);
+    let program = crate::programs::of(
+        None,
+        &[
+            "/opt/uv/bin/python3.12".to_owned(),
+            "/Users/me/.local/bin/freehand".to_owned(),
+        ],
+    );
+    live.insert(
+        "fh1".into(),
+        json!({
+            "program": program,
+            "labels": {
+                "herdr.session": "/Users/me/.freehand/sessions/sid-99/log/journal.jsonl",
+                "herdr.title": "Audit Freehand Hooks",
+                "herdr.title_source": "explicit",
+            }
+        }),
+    );
+
+    let groups = collect_parent_groups(&model, &live, &live_titles, &HashMap::new(), "/Users/test");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].parent.app.as_deref(), Some("freehand"));
+    assert_eq!(groups[0].parent.name, "Audit Freehand Hooks");
+}

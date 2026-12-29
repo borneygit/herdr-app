@@ -126,6 +126,7 @@ mod tests {
             Some("claude-code"),
             Some("codex"),
             Some("pi"),
+            Some("freehand"),
             Some("unknown-agent"),
             None,
         ] {
@@ -136,10 +137,11 @@ mod tests {
             assert_eq!(cached.image.representations().len(), 1);
         }
 
-        assert_eq!(cache.entries.len(), 4);
+        assert_eq!(cache.entries.len(), 5);
         assert!(cache.entries.contains_key(&("claude".to_owned(), 36)));
         assert!(cache.entries.contains_key(&("codex".to_owned(), 36)));
         assert!(cache.entries.contains_key(&("pi".to_owned(), 36)));
+        assert!(cache.entries.contains_key(&("freehand".to_owned(), 36)));
         assert!(cache.entries.contains_key(&("agent".to_owned(), 36)));
 
         let first_ptr =
@@ -147,6 +149,6 @@ mod tests {
         let second_ptr =
             std::ptr::from_ref(&*cache.get_or_load(Some("claude"), 18.0).unwrap().image);
         assert_eq!(first_ptr, second_ptr);
-        assert_eq!(cache.entries.len(), 4);
+        assert_eq!(cache.entries.len(), 5);
     }
 }

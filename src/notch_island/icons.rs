@@ -183,4 +183,35 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn rasterize_freehand_icon_preserves_gradients_and_white_mark() {
+        let renderer = gpui::SvgRenderer::new(Arc::new(()));
+        let icon = rasterize_agent_icon_rgba(&renderer, Some("freehand"), 36)
+            .expect("expected rasterized Freehand icon");
+        assert_eq!(icon.key, "freehand");
+        assert_eq!(icon.tile_rgb, [0x1c, 0x1d, 0x21]);
+        assert_eq!((icon.width, icon.height), (36, 36));
+        assert_eq!(icon.rgba[3], 0, "expected transparent rounded corner (0,0)");
+
+        let pixels = icon.rgba.as_chunks::<4>().0;
+        assert!(
+            pixels
+                .iter()
+                .any(|px| px[3] > 220 && px[0] >= 245 && px[1] >= 245 && px[2] >= 245),
+            "expected white calligraphic mark pixels"
+        );
+        assert!(
+            pixels
+                .iter()
+                .any(|px| px[3] > 200 && px[0] > 180 && px[2] < 180),
+            "expected warm gradient pixels"
+        );
+        assert!(
+            pixels
+                .iter()
+                .any(|px| px[3] > 200 && px[2] > 160 && px[0] < 180),
+            "expected cool gradient pixels"
+        );
+    }
 }

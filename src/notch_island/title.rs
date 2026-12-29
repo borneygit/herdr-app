@@ -45,6 +45,7 @@ const IDENTITY_ALIAS_GROUPS: &[&[&str]] = &[
     &["antigravity", "agy", "antigravity-cli"],
     &["claude", "claude code", "claude-code", "claude_code"],
     &["codex", "codex-cli"],
+    &["freehand", "freehand-cli", "freehand-ai"],
     &["gemini", "gemini cli"],
     &["opencode", "oc"],
     &["cursor", "cursor-agent", "agent"],
@@ -519,6 +520,13 @@ fn infer_session_agent_from_path(session_path: &str) -> Option<&'static str> {
     }
     if raw.contains("/.pi/agent/sessions/") {
         return Some("pi");
+    }
+    if let Some((_, rest)) = raw.split_once("/.freehand/sessions/")
+        && let Some(sid) = rest.strip_suffix("/log/journal.jsonl")
+        && !sid.is_empty()
+        && !sid.contains('/')
+    {
+        return Some("freehand");
     }
     None
 }
@@ -1325,5 +1333,86 @@ mod tests {
             }),
             "Sub-agent"
         );
+    }
+
+    #[test]
+    fn freehand_identity_aliases_and_session_path_inference() {
+        for alias in ["Freehand", "freehand", "freehand-cli", "freehand-ai"] {
+            assert!(
+                is_agent_identity(alias, Some("freehand")),
+                "expected {alias:?} to match freehand identity"
+            );
+        }
+        for rejected in ["freehands", "freehands-cli"] {
+            assert!(
+                !is_agent_identity(rejected, Some("freehand")),
+                "expected {rejected:?} NOT to match freehand identity"
+            );
+        }
+
+        assert_eq!(
+            clean_osc_title("Freehand - Fix hook payload", Some("freehand")),
+            "Fix hook payload"
+        );
+        assert_eq!(
+            clean_osc_title("freehand-cli | Fix hook payload", Some("freehand")),
+            "Fix hook payload"
+        );
+        assert_eq!(
+            clean_osc_title("freehand-ai: Fix hook payload", Some("freehand")),
+            "Fix hook payload"
+        );
+        assert_eq!(
+            clean_osc_title("freehand-fix", Some("freehand")),
+            "freehand-fix"
+        );
+
+        let resolve_codex_with_session = |session: &str| {
+            resolve_parent_title(ParentTitleInput {
+                addr: "tf-path",
+                app: Some("codex"),
+                task_name: None,
+                pane_title: None,
+                tab_explicit_name: None,
+                tab_fallback_index: "",
+                many_in_tab: false,
+                herdr_title: Some("Old Freehand Title"),
+                herdr_title_source: Some("explicit"),
+                herdr_title_agent: None,
+                herdr_session: Some(session),
+                report_title: None,
+                report_msg: None,
+                status_state: None,
+                raw_osc_title: Some("Current Codex Title"),
+                live_name: None,
+                live_template: None,
+                space_name: "workspace",
+            })
+        };
+
+        for valid_freehand_path in [
+            "~/.freehand/sessions/sid-1/log/journal.jsonl",
+            "/Users/me/.freehand/sessions/sid-1/log/journal.jsonl",
+            r"C:\Users\me\.freehand\sessions\sid-1\log\journal.jsonl",
+        ] {
+            assert_eq!(
+                resolve_codex_with_session(valid_freehand_path),
+                "Current Codex Title",
+                "expected stale Freehand session path {valid_freehand_path:?} to be rejected for Codex"
+            );
+        }
+
+        for non_freehand_path in [
+            "/Users/me/.freehands/sessions/sid-1/log/journal.jsonl",
+            "/Users/me/.freehand/sessions//log/journal.jsonl",
+            "/Users/me/.freehand/sessions/a/b/log/journal.jsonl",
+            "/Users/me/.freehand/sessions/sid-1/session.json",
+        ] {
+            assert_eq!(
+                resolve_codex_with_session(non_freehand_path),
+                "Old Freehand Title",
+                "expected {non_freehand_path:?} NOT to be inferred as a Freehand session path"
+            );
+        }
     }
 }

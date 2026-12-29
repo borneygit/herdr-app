@@ -295,7 +295,7 @@ fn command_kind(t: &Table, argv: &[String]) -> CommandKind {
         }
         Some(("shell", _)) => CommandKind::Shell,
         Some(("program", _)) => CommandKind::Unknown,
-        Some(_) if interpreted.is_none() && t.interpreters.iter().any(|i| i == first) => {
+        Some(_) if interpreted.is_none() && is_interpreter(t, first) => {
             CommandKind::Unknown
         }
         Some(_) => CommandKind::Tool,
@@ -601,13 +601,30 @@ fn herdr_shell_command<'a>(t: &Table, argv: &'a [String]) -> Option<&'a [String]
     .then(|| &argv[4..])
 }
 
+fn is_versioned_python(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower
+        .strip_prefix("python3.")
+        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_interpreter(t: &Table, name: &str) -> bool {
+    if t.interpreters.iter().any(|i| i.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    is_versioned_python(name)
+        && t.interpreters
+            .iter()
+            .any(|i| i.eq_ignore_ascii_case("python3") || i.eq_ignore_ascii_case("python"))
+}
+
 fn interpreted_program<'a>(
     t: &'a Table,
     first: &str,
     args: &[String],
 ) -> Option<(&'a str, &'a Entry)> {
     // `node .../vite.js dev`, `npx vite`, `uv run pytest`: the program they run, when it's known.
-    if !t.interpreters.iter().any(|i| i == first) {
+    if !is_interpreter(t, first) {
         return None;
     }
     args.iter().filter(|a| !a.starts_with('-')).find_map(|arg| {
@@ -617,7 +634,7 @@ fn interpreted_program<'a>(
             .iter()
             .find_map(|x| name.strip_suffix(x))
             .unwrap_or(name);
-        find(t, stem).filter(|(k, _)| !t.interpreters.iter().any(|i| i == k))
+        find(t, stem).filter(|(k, _)| !is_interpreter(t, k))
     })
 }
 
@@ -992,5 +1009,153 @@ mod tests {
         assert!(claude.iter().any(|t| t == "claude-code"));
 
         assert!(identity_terms("   ").is_empty());
+    }
+
+    #[test]
+    fn freehand_program_entry_and_icon_without_legacy_aliases() {
+        let agents = startable();
+        let first_keys: Vec<&str> = agents
+            .iter()
+            .take(9)
+            .filter_map(|a| a["key"].as_str())
+            .collect();
+        assert_eq!(
+            first_keys,
+            [
+                "claude", "codex", "pi", "opencode", "cursor", "copilot", "amp", "gemini", "grok"
+            ]
+        );
+
+        let entry = agents
+            .iter()
+            .find(|a| a["key"] == "freehand")
+            .expect("freehand should be in startable()");
+        assert_eq!(entry["name"], "Freehand");
+        assert_eq!(entry["icon"], "icons/freehand.svg");
+        assert_eq!(entry["tint"], false);
+        assert_eq!(entry["tile"], "#1c1d21");
+        assert_eq!(entry["color"], "#ffffff");
+        assert_eq!(entry["run"], json!(["freehand"]));
+
+        assert_eq!(
+            of(Some("freehand"), &["/bin/zsh".into()])["key"],
+            "freehand"
+        );
+        assert_eq!(of(None, &["freehand".into()])["key"], "freehand");
+        assert_eq!(agent_name(Some("freehand")), "freehand");
+        assert_eq!(agent_name(Some("freehands")), "other");
+        assert_eq!(of(Some("freehands"), &[])["key"], "agent");
+
+        let spec = agent_icon_spec(Some("freehand"));
+        assert_eq!(spec.key, "freehand");
+        assert_eq!(spec.icon, "icons/freehand.svg");
+        assert!(!spec.tint);
+        assert_eq!(spec.tile.as_deref(), Some("#1c1d21"));
+        assert_eq!(spec.color.as_deref(), Some("#ffffff"));
+
+        let bytes = icon_bytes("icons/freehand.svg").expect("freehand icon bytes");
+        let svg = std::str::from_utf8(&bytes).expect("valid utf-8 svg");
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("radialGradient"));
+
+        let terms = identity_terms("freehand");
+        assert!(terms.iter().any(|t| t == "freehand"));
+        assert!(terms.iter().any(|t| t.eq_ignore_ascii_case("Freehand")));
+        assert!(!terms.iter().any(|t| t.eq_ignore_ascii_case("freehands")));
+    }
+
+    #[test]
+    fn versioned_python_interpreters_unwrap_wrapped_programs() {
+        for argv in [
+            vec!["python", "/Users/me/.local/bin/freehand"],
+            vec!["python3", "/Users/me/.local/bin/freehand"],
+            vec![
+                "python3.12",
+                "/Users/me/.local/bin/freehand",
+                "--model",
+                "x",
+            ],
+            vec![
+                "/Users/me/.local/share/uv/python/cpython-3.12.12-macos-aarch64-none/bin/python3.12",
+                "-u",
+                "/Users/me/.local/bin/freehand",
+            ],
+            vec!["python3.9", "/path/to/freehand.py"],
+            vec!["Python3.13", "/path/to/freehand"],
+            vec![r"C:\Python312\python3.12.exe", r"C:\tools\freehand"],
+            vec![
+                "/bin/zsh",
+                "-lic",
+                "\"$@\"; exec \"$0\" -li",
+                "/bin/zsh",
+                "python3.12",
+                "/Users/me/.local/bin/freehand",
+            ],
+            vec!["env", "python3.12", "/Users/me/.local/bin/freehand"],
+        ] {
+            assert_eq!(key(None, &argv), "freehand", "{argv:?}");
+        }
+
+        assert_eq!(key(None, &["python3.12", "-m", "pytest"]), "pytest");
+
+        for argv in [
+            vec!["python3.12-config", "/Users/me/.local/bin/freehand"],
+            vec!["python3.", "/Users/me/.local/bin/freehand"],
+            vec!["python3.x", "/Users/me/.local/bin/freehand"],
+            vec!["python3.12.1", "/Users/me/.local/bin/freehand"],
+            vec!["python2.7", "/Users/me/.local/bin/freehand"],
+            vec!["python3.12", "-m", "http.server", "8799"],
+        ] {
+            assert_eq!(key(None, &argv), "program", "{argv:?}");
+        }
+
+        let mut personal = t();
+        personal.programs.insert(
+            "python3.12".into(),
+            Entry {
+                name: Some("Pinned Python".into()),
+                ..Entry::default()
+            },
+        );
+        assert_eq!(
+            resolve(&personal, None, &["python3.12".into()])["key"],
+            "python3.12"
+        );
+        assert_eq!(
+            resolve(&personal, None, &["python3.12".into()])["name"],
+            "Pinned Python"
+        );
+    }
+
+    #[test]
+    fn live_agent_unwraps_versioned_python_executables() {
+        assert_eq!(
+            live_agent(&json!({
+                "foreground": { "argv": ["/opt/uv/bin/python3.12", "/Users/me/.local/bin/freehand"] }
+            }))
+            .as_deref(),
+            Some("Freehand")
+        );
+        assert_eq!(
+            live_agent(&json!({
+                "foreground": { "argv": ["python3.12", "unlisted_agent.py"] },
+                "report": { "app": "freehand" }
+            }))
+            .as_deref(),
+            Some("Freehand")
+        );
+        assert_eq!(
+            live_agent(&json!({
+                "foreground": { "argv": ["python3.12", "/tools/pytest"] },
+                "report": { "app": "freehand" }
+            })),
+            None
+        );
+        assert_eq!(
+            live_agent(&json!({
+                "foreground": { "argv": ["python3.12", "script.py"] }
+            })),
+            None
+        );
     }
 }

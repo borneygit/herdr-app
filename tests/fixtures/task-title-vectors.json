@@ -525,5 +525,63 @@
       "rawOscTitle": "⠏ Implement ticket #53 | herdrworks"
     },
     "expected": "Implement ticket #53 | herdrworks"
+  },
+  {
+    "name": "Freehand brand prefix is stripped and identity aliases are skipped",
+    "input": {
+      "addr": "tf1",
+      "isChild": false,
+      "app": "freehand",
+      "programKey": "freehand",
+      "programName": "Freehand",
+      "paneTitle": "freehand-cli",
+      "rawOscTitle": "freehand-ai: Audit Freehand hooks"
+    },
+    "expected": "Audit Freehand hooks"
+  },
+  {
+    "name": "Matching Freehand herdr.session path honors explicit herdr.title at P3",
+    "input": {
+      "addr": "tf2",
+      "isChild": false,
+      "app": "freehand",
+      "programKey": "freehand",
+      "programName": "Freehand",
+      "herdrTitle": "Audit Freehand Hooks",
+      "herdrTitleSource": "explicit",
+      "herdrSession": "/Users/me/.freehand/sessions/sid-42/log/journal.jsonl",
+      "rawOscTitle": "Freehand - Older OSC title"
+    },
+    "expected": "Audit Freehand Hooks"
+  },
+  {
+    "name": "Stale Freehand herdr.session path without herdr.title_agent is ignored for Codex",
+    "input": {
+      "addr": "tf3",
+      "isChild": false,
+      "app": "codex",
+      "programKey": "codex",
+      "programName": "Codex",
+      "herdrTitle": "Old Freehand Task",
+      "herdrTitleSource": "explicit",
+      "herdrSession": "/Users/me/.freehand/sessions/sid-42/log/journal.jsonl",
+      "rawOscTitle": "Codex - Current Codex Task"
+    },
+    "expected": "Current Codex Task"
+  },
+  {
+    "name": "Stale Codex herdr.session path without herdr.title_agent is ignored for Freehand",
+    "input": {
+      "addr": "tf4",
+      "isChild": false,
+      "app": "freehand",
+      "programKey": "freehand",
+      "programName": "Freehand",
+      "herdrTitle": "Old Codex Task",
+      "herdrTitleSource": "explicit",
+      "herdrSession": "/Users/me/.codex/sessions/2026/12/29/rollout.jsonl",
+      "rawOscTitle": "freehand-cli | Current Freehand Task"
+    },
+    "expected": "Current Freehand Task"
   }
 ]
