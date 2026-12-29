@@ -45,13 +45,11 @@ const IDENTITY_ALIAS_GROUPS: &[&[&str]] = &[
     &["antigravity", "agy", "antigravity-cli"],
     &["claude", "claude code", "claude-code", "claude_code"],
     &["codex", "codex-cli"],
-    &["freehands", "freehands-cli"],
     &["gemini", "gemini cli"],
     &["opencode", "oc"],
     &["cursor", "cursor-agent", "agent"],
     &["copilot", "github-copilot"],
     &["grok", "grok-build"],
-    &["dsh-tui", "deepseek harness"],
     &["kimi", "kimi-code", "kimicodecli"],
     &["kiro", "kiro-cli"],
     &["mastracode", "mastra code"],
@@ -521,9 +519,6 @@ fn infer_session_agent_from_path(session_path: &str) -> Option<&'static str> {
     }
     if raw.contains("/.pi/agent/sessions/") {
         return Some("pi");
-    }
-    if raw.contains("/.freehands/sessions/") && raw.ends_with("/log/journal.jsonl") {
-        return Some("freehands");
     }
     None
 }

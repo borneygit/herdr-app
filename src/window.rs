@@ -15462,9 +15462,9 @@ export default class Probe extends View {
         assert!(super::can_shell_ctrl_l_clear(None));
         assert!(super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh"}))));
         assert!(super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh", "foreground": {"name": "-zsh"}}))));
-        assert!(!super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh", "foreground": {"name": "freehands"}}))));
+        assert!(!super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh", "foreground": {"name": "codex"}}))));
         assert!(!super::can_shell_ctrl_l_clear(Some(&json!({"agent": "zsh", "foreground": {"name": "pi"}}))));
-        assert!(!super::can_shell_ctrl_l_clear(Some(&json!({"agent": "freehands"}))));
+        assert!(!super::can_shell_ctrl_l_clear(Some(&json!({"agent": "claude"}))));
     }
 
     #[test]

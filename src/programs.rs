@@ -289,10 +289,7 @@ fn command_kind(t: &Table, argv: &[String]) -> CommandKind {
     match entry {
         Some((key, entry))
             if !entry.run.is_empty()
-                || matches!(
-                    key,
-                    "agent" | "command-code" | "prime-agent" | "ollama" | "freehands"
-                ) =>
+                || matches!(key, "agent" | "command-code" | "prime-agent" | "ollama") =>
         {
             CommandKind::Agent(entry.name.clone().unwrap_or_else(|| key.to_owned()))
         }
@@ -302,7 +299,6 @@ fn command_kind(t: &Table, argv: &[String]) -> CommandKind {
             CommandKind::Unknown
         }
         Some(_) => CommandKind::Tool,
-        None if first.eq_ignore_ascii_case("freehands") => CommandKind::Agent("freehands".into()),
         None => CommandKind::Unknown,
     }
 }
@@ -708,7 +704,6 @@ mod tests {
             ),
             (json!({"foreground": {"name": "prime-agent"}}), "Prime"),
             (json!({"foreground": {"name": "ollama"}}), "Ollama"),
-            (json!({"foreground": {"name": "freehands"}}), "freehands"),
             (
                 json!({"foreground": {"argv": ["zsh", "-lic", "\"$@\"; exec \"$0\" -li", "zsh", "codex"]}}),
                 "Codex",
@@ -741,7 +736,6 @@ mod tests {
                 json!({"foreground": {"name": "internal-tool"}, "report": {"app": "Team Agent"}}),
                 "Team Agent",
             ),
-            (json!({"report": {"app": "freehands"}}), "freehands"),
             (json!({"foreground": null, "argv": ["pi"]}), "Pi"),
             (
                 json!({"argv": ["zsh", "-lic", "\"$@\"; exec \"$0\" -li", "zsh", "codex"]}),
@@ -832,8 +826,6 @@ mod tests {
     fn agents_shells_tools_and_what_interpreters_run() {
         assert_eq!(key(Some("claude-code"), &["/bin/zsh"]), "claude");
         assert_eq!(key(Some("grok-build"), &["/bin/zsh"]), "grok");
-        assert_eq!(key(Some("dsh-tui"), &["/bin/zsh"]), "dsh-tui");
-        assert_eq!(key(None, &["dsh-tui"]), "dsh-tui");
         assert_eq!(key(Some("goose"), &["/bin/zsh"]), "goose");
         assert_eq!(key(None, &["goose"]), "goose");
         assert_eq!(key(None, &["agent"]), "cursor");
