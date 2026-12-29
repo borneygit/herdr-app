@@ -602,10 +602,10 @@ fn herdr_shell_command<'a>(t: &Table, argv: &'a [String]) -> Option<&'a [String]
 }
 
 fn is_versioned_python(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower
-        .strip_prefix("python3.")
-        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+    let bytes = name.as_bytes();
+    bytes.len() > 8
+        && bytes[..8].eq_ignore_ascii_case(b"python3.")
+        && bytes[8..].iter().all(u8::is_ascii_digit)
 }
 
 fn is_interpreter(t: &Table, name: &str) -> bool {

@@ -1263,6 +1263,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   An explicit key still wins over another entry's `match`, so a personal
   `"python3": { "name": "…" }` keeps its name; only the generic `agent`
   fallback yields to a `match` (Cursor's process is `agent`).
+  Interpreter matching is ASCII case-insensitive and also unwraps versioned
+  `python3.<digits>` executables when `python` or `python3` is in `interpreters`.
   On remote Unix machines, both the installed-agent check and launcher load
   that user's login/interactive shell for sh, bash, zsh, dash, ksh and fish, so
   its PATH includes shell-configured tools. Other shells keep the sh launcher.
