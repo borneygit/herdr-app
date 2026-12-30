@@ -274,6 +274,8 @@ features = [
     "UNNotificationContent",
     "UNNotificationRequest",
     "UNNotificationResponse",
+    # HERDR: query UNUserNotificationCenter authorization status before delivery.
+    "UNNotificationSettings",
     "UNNotificationTrigger",
     "UNUserNotificationCenter",
 ]

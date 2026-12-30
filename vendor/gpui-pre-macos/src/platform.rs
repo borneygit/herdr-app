@@ -1131,17 +1131,20 @@ impl Platform for MacPlatform {
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
+        self.deliver_system_notification(notification).detach();
+    }
+
+    // HERDR: expose async delivery result so callers can report auth/delivery failures.
+    fn deliver_system_notification(
+        &self,
+        notification: gpui::SystemNotification,
+    ) -> Task<Result<(), gpui::SharedString>> {
         let mut state = self.0.lock();
         let foreground_executor = state.foreground_executor.clone();
         let background_executor = state.background_executor.clone();
         state
             .system_notifications
-            .send(
-                &foreground_executor,
-                &background_executor,
-                NotificationCommand::Show(notification),
-            )
-            .detach();
+            .deliver(&foreground_executor, &background_executor, notification)
     }
 
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
