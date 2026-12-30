@@ -1,5 +1,8 @@
 mod automation;
+mod config;
 mod delegate;
+mod dialogs;
+mod download;
 mod popup;
 
 use super::{
@@ -8,21 +11,12 @@ use super::{
 };
 use delegate::Delegate;
 use objc2::{
-    MainThreadMarker, MainThreadOnly,
-    ffi::NSInteger,
-    msg_send,
-    rc::Retained,
-    runtime::{AnyObject, ProtocolObject},
-    sel,
+    MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::ProtocolObject, sel,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
-use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 use serde_json::json;
 use std::{collections::BTreeMap, ffi::c_void, path::PathBuf, ptr::NonNull};
-
-// Verified against Apple WebKit / objc2-web-kit 0.3.2:
-// WKInactiveSchedulingPolicySuspend = 0, Throttle = 1, None = 2.
-const WK_INACTIVE_SCHEDULING_POLICY_SUSPEND: NSInteger = 0;
 
 pub struct MacWkWebViewHost {
     marker: MainThreadMarker,
@@ -31,17 +25,20 @@ pub struct MacWkWebViewHost {
     views: BTreeMap<String, Retained<WKWebView>>,
     visible: BTreeMap<String, bool>,
     popups: popup::PopupRegistry,
+    downloads: download::DownloadRegistry,
 }
 
 impl MacWkWebViewHost {
     pub fn new(events: async_channel::Sender<BrowserEvent>, marker: MainThreadMarker) -> Self {
+        let downloads = download::DownloadRegistry::default();
         Self {
             marker,
             events,
             delegates: BTreeMap::new(),
             views: BTreeMap::new(),
             visible: BTreeMap::new(),
-            popups: popup::PopupRegistry::default(),
+            popups: popup::PopupRegistry::new(downloads.clone()),
+            downloads,
         }
     }
 
@@ -56,34 +53,20 @@ impl MacWkWebViewHost {
         // SAFETY: The host's MainThreadMarker confines creation and configuration to the main thread.
         let view = unsafe {
             let configuration = WKWebViewConfiguration::new(self.marker);
-            let store = WKWebsiteDataStore::defaultDataStore(self.marker);
-            configuration.setWebsiteDataStore(&store);
-            // SAFETY: `preferences` is a main-thread `WKPreferences` returned by `WKWebViewConfiguration`;
-            // selector availability is checked before calling `setInactiveSchedulingPolicy:` (macOS 14+).
-            let preferences: Option<Retained<AnyObject>> = msg_send![&*configuration, preferences];
-            if let Some(preferences) = preferences {
-                let can_suspend: bool = msg_send![
-                    &*preferences,
-                    respondsToSelector: sel!(setInactiveSchedulingPolicy:)
-                ];
-                if can_suspend {
-                    let (): () = msg_send![
-                        &*preferences,
-                        setInactiveSchedulingPolicy: WK_INACTIVE_SCHEDULING_POLICY_SUSPEND
-                    ];
-                }
-            }
+            config::configure_web_view_configuration(&configuration, self.marker);
             WKWebView::initWithFrame_configuration(
                 WKWebView::alloc(self.marker),
                 NSRect::new(NSPoint::new(0., 0.), NSSize::new(1., 1.)),
                 &configuration,
             )
         };
+        config::configure_web_view(&view);
         let delegate = Delegate::new(
             id,
             generation,
             self.events.clone(),
             self.popups.clone(),
+            self.downloads.clone(),
             self.marker,
         );
         // SAFETY: Both protocol implementations match WebKit; the host retains the delegate until both weak delegate properties are cleared.
@@ -97,6 +80,7 @@ impl MacWkWebViewHost {
     }
 
     fn teardown(&mut self, id: &str, view: &WKWebView) {
+        self.downloads.cancel_for_parent(id);
         self.popups.close_for_parent(id);
         // SAFETY: The retained view remains live on the main thread throughout teardown.
         unsafe { view.stopLoading() };
@@ -240,6 +224,7 @@ impl BrowserHost for MacWkWebViewHost {
 
 impl Drop for MacWkWebViewHost {
     fn drop(&mut self) {
+        self.downloads.cancel_all();
         self.popups.close_all();
         self.visible.clear();
         let views = std::mem::take(&mut self.views);

@@ -847,6 +847,11 @@ The main ones:
   itself if that directory is too broad. Protected broad directories cannot
   be loaded directly. Non-file pages cannot navigate to `file://` URLs.
   `target="_blank"` and `window.open` navigate in the same instance.
+  On macOS, the embedded `WKWebView` advertises a standard Safari desktop
+  User-Agent, enables Web Inspector and HTML fullscreen, and supports native
+  JavaScript dialogs (`alert`/`confirm`/`prompt`), file upload pickers, and
+  `http`/`https`/`blob`/`data` downloads via Save Panel (blocking local
+  `file://` downloads).
   `browser.focus` returns an error if the instance is hidden or pending
   destruction. Three control-socket-only commands (`orbit do <command>` over the
   owner-only `0600` local socket; rejected from mods and key bindings) support

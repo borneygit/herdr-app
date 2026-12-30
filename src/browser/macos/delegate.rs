@@ -1,16 +1,21 @@
 use super::super::{BrowserEvent, BrowserPageState, BrowserPageUpdate, policy};
+use super::dialogs;
+use super::download::{self, DownloadRegistry};
 use super::popup::{self, PopupRegistry};
 use block2::DynBlock;
 use objc2::{
-    DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
+    DefinedClass, MainThreadOnly, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, Bool},
 };
 use objc2_foundation::{
-    NSDictionary, NSError, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObject,
+    NSArray, NSDictionary, NSError, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObject,
     NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSString, NSURL,
 };
 use objc2_web_kit::{
-    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+    WKDownload, WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
+    WKOpenPanelParameters, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 use std::{cell::RefCell, ffi::c_void, ptr};
 
@@ -25,6 +30,7 @@ pub struct DelegateIvars {
     events: async_channel::Sender<BrowserEvent>,
     file_gate: RefCell<policy::FileNavigationGate>,
     popups: PopupRegistry,
+    downloads: DownloadRegistry,
 }
 
 define_class!(
@@ -55,6 +61,15 @@ define_class!(
                 )
             };
             let target_url = url_string(request.URL());
+            if download::should_perform_download(navigation_action) {
+                if download::is_download_url_allowed(target_url.as_deref()) {
+                    decision_handler.call((WKNavigationActionPolicy::Download,));
+                } else {
+                    decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                    self.emit_error(web_view, "download URL is not allowed".into());
+                }
+                return;
+            }
             if target_frame.is_none() {
                 if navigation_type == WKNavigationType::LinkActivated {
                     decision_handler.call((WKNavigationActionPolicy::Cancel,));
@@ -129,6 +144,47 @@ define_class!(
             self.navigation_failed(web_view, navigation, error);
         }
 
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_response_policy(
+            &self,
+            web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            decision_handler: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            if let Err(error) =
+                download::decide_navigation_response(navigation_response, decision_handler)
+            {
+                // SAFETY: WebKit supplies a live WKNavigationResponse on the main thread.
+                if unsafe { navigation_response.isForMainFrame() } {
+                    self.emit_error(web_view, error);
+                }
+            }
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            self.ivars()
+                .downloads
+                .register(&self.ivars().id, download, self.mtm());
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            self.ivars()
+                .downloads
+                .register(&self.ivars().id, download, self.mtm());
+        }
+
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, web_view: &WKWebView) {
             self.clear_file_authorization();
@@ -149,6 +205,51 @@ define_class!(
             window_features: &WKWindowFeatures,
         ) -> Option<Retained<WKWebView>> {
             self.handle_create_web_view(web_view, configuration, navigation_action, window_features)
+        }
+
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_js_alert(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn()>,
+        ) {
+            dialogs::run_js_alert(self.mtm(), message, frame, completion_handler);
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_js_confirm(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(Bool)>,
+        ) {
+            dialogs::run_js_confirm(self.mtm(), message, frame, completion_handler);
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn run_js_prompt(
+            &self,
+            _web_view: &WKWebView,
+            prompt: &NSString,
+            default_text: Option<&NSString>,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(*mut NSString)>,
+        ) {
+            dialogs::run_js_prompt(self.mtm(), prompt, default_text, frame, completion_handler);
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            &self,
+            _web_view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            dialogs::run_open_panel(self.mtm(), parameters, completion_handler);
         }
     }
 
@@ -174,6 +275,7 @@ impl Delegate {
         generation: u64,
         events: async_channel::Sender<BrowserEvent>,
         popups: PopupRegistry,
+        downloads: DownloadRegistry,
         marker: objc2::MainThreadMarker,
     ) -> Retained<Self> {
         let this = Self::alloc(marker).set_ivars(DelegateIvars {
@@ -182,6 +284,7 @@ impl Delegate {
             events,
             file_gate: RefCell::default(),
             popups,
+            downloads,
         });
         // SAFETY: NSObject's init initializes the allocated subclass after its Rust ivars are set.
         unsafe { msg_send![super(this), init] }

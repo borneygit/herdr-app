@@ -1,20 +1,24 @@
 //! Native macOS popup windows for script-opened `WKWebView` flows (such as OAuth).
 
 use super::super::policy;
+use super::config;
+use super::dialogs;
+use super::download::{self, DownloadRegistry};
 use block2::DynBlock;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, ProtocolObject},
+    runtime::{AnyObject, Bool, ProtocolObject},
 };
 use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask};
 use objc2_foundation::{
-    NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSNotification, NSObject,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
-    NSURL, NSURLRequest,
+    NSArray, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSNotification,
+    NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString, NSURL, NSURLRequest,
 };
 use objc2_web_kit::{
-    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType,
+    WKDownload, WKFrameInfo, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+    WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters,
     WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 use std::{cell::RefCell, ffi::c_void, ptr, rc::Rc};
@@ -62,12 +66,20 @@ impl PopupEntry {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct PopupRegistry {
     store: Rc<RefCell<PopupStore>>,
+    downloads: DownloadRegistry,
 }
 
 impl PopupRegistry {
+    pub(super) fn new(downloads: DownloadRegistry) -> Self {
+        Self {
+            store: Rc::new(RefCell::new(PopupStore::default())),
+            downloads,
+        }
+    }
+
     pub(super) fn open(
         &self,
         parent_id: &str,
@@ -133,7 +145,14 @@ impl PopupRegistry {
                 configuration,
             )
         };
-        let delegate = PopupDelegate::new(popup_id, parent_id, self.clone(), marker);
+        config::configure_web_view(&view);
+        let delegate = PopupDelegate::new(
+            popup_id,
+            parent_id,
+            self.clone(),
+            self.downloads.clone(),
+            marker,
+        );
         delegate.observe(&view);
         // SAFETY: Delegate implements WKNavigationDelegate, WKUIDelegate, and NSWindowDelegate
         // and is retained inside PopupEntry until teardown clears all weak delegate pointers.
@@ -204,6 +223,7 @@ pub(super) struct PopupDelegateIvars {
     popup_id: u64,
     parent_id: String,
     registry: PopupRegistry,
+    downloads: DownloadRegistry,
 }
 
 define_class!(
@@ -234,6 +254,15 @@ define_class!(
                 )
             };
             let target_url = url_string(request.URL());
+            if download::should_perform_download(navigation_action) {
+                let policy = if download::is_download_url_allowed(target_url.as_deref()) {
+                    WKNavigationActionPolicy::Download
+                } else {
+                    WKNavigationActionPolicy::Cancel
+                };
+                decision_handler.call((policy,));
+                return;
+            }
             if target_frame.is_none() {
                 if navigation_type == WKNavigationType::LinkActivated {
                     decision_handler.call((WKNavigationActionPolicy::Cancel,));
@@ -264,6 +293,40 @@ define_class!(
             };
             decision_handler.call((policy,));
         }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_response_policy(
+            &self,
+            _web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            decision_handler: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let _ = download::decide_navigation_response(navigation_response, decision_handler);
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            self.ivars()
+                .downloads
+                .register(&self.ivars().parent_id, download, self.mtm());
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            self.ivars()
+                .downloads
+                .register(&self.ivars().parent_id, download, self.mtm());
+        }
     }
 
     // SAFETY: Selectors and parameter types match WKUIDelegate on the main thread.
@@ -284,6 +347,51 @@ define_class!(
         #[unsafe(method(webViewDidClose:))]
         fn web_view_did_close(&self, _web_view: &WKWebView) {
             let _keep_alive = self.ivars().registry.close_popup(self.ivars().popup_id, true);
+        }
+
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_js_alert(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn()>,
+        ) {
+            dialogs::run_js_alert(self.mtm(), message, frame, completion_handler);
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_js_confirm(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(Bool)>,
+        ) {
+            dialogs::run_js_confirm(self.mtm(), message, frame, completion_handler);
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn run_js_prompt(
+            &self,
+            _web_view: &WKWebView,
+            prompt: &NSString,
+            default_text: Option<&NSString>,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(*mut NSString)>,
+        ) {
+            dialogs::run_js_prompt(self.mtm(), prompt, default_text, frame, completion_handler);
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            &self,
+            _web_view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            dialogs::run_open_panel(self.mtm(), parameters, completion_handler);
         }
     }
 
@@ -331,12 +439,14 @@ impl PopupDelegate {
         popup_id: u64,
         parent_id: &str,
         registry: PopupRegistry,
+        downloads: DownloadRegistry,
         marker: MainThreadMarker,
     ) -> Retained<Self> {
         let this = Self::alloc(marker).set_ivars(PopupDelegateIvars {
             popup_id,
             parent_id: parent_id.to_owned(),
             registry,
+            downloads,
         });
         // SAFETY: NSObject init initializes the subclass after Rust ivars are set.
         unsafe { msg_send![super(this), init] }
