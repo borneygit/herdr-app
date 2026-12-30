@@ -5707,13 +5707,23 @@ impl AppWindow {
     }
 
     fn error_notice(&mut self, title: &str, body: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let spec = json!({"kind":"toast", "notification":{"title":title, "body":body, "level":"error"}});
-        self.open_overlay(mods::new_overlay_id(), spec, window, cx);
+        self.error_notice_with_delivery(title, body, true, window, cx);
     }
 
     fn in_app_error_notice(&mut self, title: &str, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.error_notice_with_delivery(title, body, false, window, cx);
+    }
+
+    fn error_notice_with_delivery(
+        &mut self,
+        title: &str,
+        body: &str,
+        allow_system_toast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let spec = json!({"kind":"toast", "notification":{"title":title, "body":body, "level":"error"}});
-        self.open_overlay_with_delivery(mods::new_overlay_id(), spec, false, window, cx);
+        self.open_overlay_with_delivery(mods::new_overlay_id(), spec, allow_system_toast, window, cx);
     }
 
     fn open_overlay(&mut self, id: String, spec: Value, window: &mut Window, cx: &mut Context<Self>) {

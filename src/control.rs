@@ -27,8 +27,8 @@ fn reply_timeout(cmd: &Value) -> Duration {
             return Duration::from_secs(45);
         }
         if action == "app.test_notification" {
-            // Exceeds the macOS notification authorization prompt timeout (25s).
-            return Duration::from_secs(35);
+            // Exceeds the worst-case macOS notification pipeline: settings (10s) + auth (25s) + add (10s).
+            return Duration::from_secs(50);
         }
     }
     control_timeout(cmd)
@@ -449,6 +449,6 @@ mod tests {
 
     #[test]
     fn reply_timeout_allows_test_notification_permission_prompt() {
-        assert!(reply_timeout(&json!({ "do": "app.test_notification" })) >= Duration::from_secs(30));
+        assert!(reply_timeout(&json!({ "do": "app.test_notification" })) >= Duration::from_secs(45));
     }
 }
