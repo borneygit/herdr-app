@@ -470,6 +470,13 @@ impl TestAppContext {
         self.test_platform.dismissed_system_notifications()
     }
 
+    // HERDR: inject a one-shot error for the next deliver_system_notification call.
+    /// Configures a one-shot error returned by the next `deliver_system_notification` call.
+    pub fn set_next_system_notification_error(&self, error: impl Into<Option<SharedString>>) {
+        self.test_platform
+            .set_system_notification_error(error.into());
+    }
+
     /// Simulates the user activating a system notification.
     pub fn simulate_system_notification_response(&self, response: SystemNotificationResponse) {
         self.test_platform

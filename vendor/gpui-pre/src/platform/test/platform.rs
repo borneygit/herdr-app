@@ -109,6 +109,8 @@ pub(crate) struct TestSystemNotifications {
     pub(crate) shown: Vec<SystemNotification>,
     pub(crate) delivered: Vec<SystemNotification>,
     pub(crate) dismissed: Vec<SharedString>,
+    // HERDR: inject one-shot delivery errors in tests without reaching OS notification APIs.
+    pub(crate) next_delivery_error: Option<SharedString>,
     response_callback: Option<Box<dyn FnMut(SystemNotificationResponse)>>,
 }
 
@@ -448,6 +450,12 @@ impl TestPlatform {
         self.system_notifications.borrow().dismissed.clone()
     }
 
+    // HERDR: inject a one-shot error returned by the next deliver_system_notification call.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_system_notification_error(&self, error: Option<SharedString>) {
+        self.system_notifications.borrow_mut().next_delivery_error = error;
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_system_notification_response(
         &self,
@@ -731,6 +739,23 @@ impl Platform for TestPlatform {
             system_notifications.delivered.push(notification.clone());
         }
         system_notifications.shown.push(notification);
+    }
+
+    // HERDR: return injected delivery errors without recording the notification as shown.
+    fn deliver_system_notification(
+        &self,
+        notification: SystemNotification,
+    ) -> Task<Result<(), SharedString>> {
+        let error = self
+            .system_notifications
+            .borrow_mut()
+            .next_delivery_error
+            .take();
+        if let Some(error) = error {
+            return Task::ready(Err(error));
+        }
+        self.show_system_notification(notification);
+        Task::ready(Ok(()))
     }
 
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {

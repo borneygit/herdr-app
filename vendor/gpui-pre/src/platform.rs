@@ -577,6 +577,16 @@ pub trait Platform: 'static {
         _ = notification;
     }
 
+    // HERDR: awaitable delivery result so callers can surface authorization and delivery errors.
+    /// Posts a notification and completes once authorization and delivery finish.
+    fn deliver_system_notification(
+        &self,
+        notification: SystemNotification,
+    ) -> Task<Result<(), SharedString>> {
+        self.show_system_notification(notification);
+        Task::ready(Ok(()))
+    }
+
     /// Removes the delivered or pending notification with this tag.
     ///
     /// Best-effort: some platforms cannot retract a notification once shown,
