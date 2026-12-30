@@ -26,6 +26,10 @@ fn reply_timeout(cmd: &Value) -> Duration {
             // Two folders, each with a possible shell fallback, at up to 10s per call.
             return Duration::from_secs(45);
         }
+        if action == "app.test_notification" {
+            // Exceeds the macOS notification authorization prompt timeout (25s).
+            return Duration::from_secs(35);
+        }
     }
     control_timeout(cmd)
 }
@@ -441,5 +445,10 @@ mod tests {
         assert!(raise_running_at(&path));
         assert_eq!(asked.join().unwrap(), json!({ "raise": true }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_timeout_allows_test_notification_permission_prompt() {
+        assert!(reply_timeout(&json!({ "do": "app.test_notification" })) >= Duration::from_secs(30));
     }
 }

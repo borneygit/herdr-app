@@ -113,6 +113,21 @@ Split a pane (default: the focused one) "right" or "down" with a new terminal, o
 | `mod` | no |
 | `props` | no |
 
+## `pane.tab.new`
+
+Add a terminal or mod tab in the same slot as the target pane (default: focused).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `name` | no |
+| `folder` | no |
+| `argv` | no |
+| `task` | no |
+| `mod` | no |
+| `props` | no |
+| `focus` | no |
+
 ## `pane.close`
 
 Close a pane and end its terminal. Keys and clicks ask for confirmation if closing would end a live agent. Scripts and confirmed: true close immediately.
@@ -233,6 +248,31 @@ No arguments.
 Show the previous tab.
 
 No arguments.
+
+## `pane.tab.select`
+
+Focus a pane tab by id or by its 1-based index in the target pane's slot.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `index` | no |
+
+## `pane.tab.next`
+
+Focus the next pane tab in the slot, wrapping.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `pane.tab.prev`
+
+Focus the previous pane tab in the slot, wrapping.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
 
 ## `pane.zoom`
 
@@ -600,7 +640,7 @@ No arguments.
 
 ## `app.test_notification`
 
-Send a test system notification now (macOS asks for permission the first time).
+Send a test system notification now, waiting for authorization and reporting any permission or delivery error.
 
 No arguments.
 

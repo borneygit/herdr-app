@@ -344,6 +344,51 @@ test("Alerts shows Notch island only on macOS and toggles the default setting", 
   }
 });
 
+test("Alerts shows test notification progress, inline error, and success from nextCommand", async () => {
+  const waiters: Array<(command: string) => void> = [];
+  const dispatched: string[] = [];
+  record = true;
+  section = "alerts";
+  mock.module("herdr", () => ({
+    ...values,
+    nextCommand: () => {
+      commandWaits++;
+      return new Promise<string>((resolve) => { waiters.push(resolve); });
+    },
+    run: (cmd: string) => { dispatched.push(cmd); },
+  }));
+  const view = new Settings();
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    spawn: (task: (context: unknown) => Promise<void>) => { void task(cx); },
+    notify: () => {},
+  };
+  try {
+    view.init({}, cx);
+    const send = control(view.alerts({}), "st-test-notification");
+    expect(send).toBeDefined();
+    send!.click!(null, cx);
+    expect(dispatched).toEqual(["app.test_notification"]);
+    expect([...renderedItems(view.alerts({}))]).toContain("Sending test notification...");
+
+    waiters.shift()!("test-notification:error:system notification authorization denied");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect([...renderedItems(view.alerts({}))]).toContain("system notification authorization denied");
+
+    waiters.shift()!("test-notification:ok");
+    await Promise.resolve();
+    await Promise.resolve();
+    const afterOk = [...renderedItems(view.alerts({}))];
+    expect(afterOk).toContain("Test notification sent.");
+    expect(afterOk).not.toContain("system notification authorization denied");
+  } finally {
+    record = false;
+    section = "look";
+    mock.module("herdr", () => values);
+  }
+});
+
 type Choice = (value: string, cx: unknown) => void;
 
 function captureChoice(view: InstanceType<typeof Settings>, render: () => void) {

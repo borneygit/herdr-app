@@ -4437,6 +4437,10 @@ impl AppWindow {
         if name.starts_with("browser.") {
             return self.run_browser_command(window, name, &args, reply, cx);
         }
+        if name == "app.test_notification" {
+            self.start_test_notification(person, reply.take(), window, cx);
+            return Some(json!({ "ok": true }));
+        }
         self.dispatch(name, &args, person, window, cx);
         self.flush_documents(false, window, cx);
         Some(self.reply.take().unwrap_or_else(|| json!({ "ok": true })))
@@ -5372,7 +5376,6 @@ impl AppWindow {
                     return self.fail(error);
                 }
             }
-            "app.test_notification" => cx.show_system_notification(crate::alert::test_notification()),
             "app.update_core" => {
                 if crate::update::disabled_by_env() {
                     return self.fail("updates are disabled by ORBIT_NO_UPDATE");
@@ -5661,19 +5664,80 @@ impl AppWindow {
         }
     }
 
+    fn start_test_notification(
+        &mut self,
+        person: bool,
+        control_reply: Option<std::sync::mpsc::Sender<Value>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.deliver_system_notification(crate::alert::test_notification());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            match result {
+                Ok(()) => {
+                    if let Some(tx) = control_reply {
+                        let _ = tx.send(json!({ "ok": true }));
+                    }
+                    let _ = this.update_in(cx, |this, _window, _cx| {
+                        this.send_settings_command("test-notification:ok");
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!("test notification failed: {error}");
+                    if let Some(tx) = control_reply {
+                        let _ = tx.send(json!({ "error": error.as_ref() }));
+                    }
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.send_settings_command(&format!("test-notification:error:{error}"));
+                        if person {
+                            this.in_app_error_notice("Test notification failed", error.as_ref(), window, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn send_settings_command(&self, command: &str) {
+        if let Some(copy) = self.copies.get("overlay:settings") {
+            mods::send_command_to(copy.id, command);
+        }
+    }
+
     fn error_notice(&mut self, title: &str, body: &str, window: &mut Window, cx: &mut Context<Self>) {
         let spec = json!({"kind":"toast", "notification":{"title":title, "body":body, "level":"error"}});
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
     }
 
+    fn in_app_error_notice(&mut self, title: &str, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let spec = json!({"kind":"toast", "notification":{"title":title, "body":body, "level":"error"}});
+        self.open_overlay_with_delivery(mods::new_overlay_id(), spec, false, window, cx);
+    }
+
     fn open_overlay(&mut self, id: String, spec: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_overlay_with_delivery(id, spec, true, window, cx);
+    }
+
+    fn open_overlay_with_delivery(
+        &mut self,
+        id: String,
+        spec: Value,
+        allow_system_toast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let kind = match spec.get("kind").and_then(Value::as_str) {
             Some("popup") => OverlayKind::Popup,
             Some("toast") => OverlayKind::Toast,
             Some("window") => OverlayKind::Window,
             _ => OverlayKind::Dialog,
         };
-        if kind == OverlayKind::Toast && self.person.notifications == settings::NotificationDelivery::System {
+        if allow_system_toast
+            && kind == OverlayKind::Toast
+            && self.person.notifications == settings::NotificationDelivery::System
+        {
             let note = &spec["notification"];
             let tag = format!("{}{id}", self.notification_prefix);
             self.take_notification_action(&id);
@@ -5683,13 +5747,23 @@ impl AppWindow {
             {
                 cx.dismiss_system_notification(&format!("{}{old_id}", self.notification_prefix)).detach();
             }
+            let overlay_id = id.clone();
             self.notification_actions.push_back((id, note["action"].clone()));
-            cx.show_system_notification(gpui::SystemNotification {
-                tag: tag.into(),
+            let task = cx.deliver_system_notification(gpui::SystemNotification {
+                tag: tag.clone().into(),
                 title: note["title"].as_str().unwrap_or_default().to_owned().into(),
                 body: note["body"].as_str().unwrap_or_default().to_owned().into(),
                 actions: Vec::new(),
             });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Err(error) = task.await {
+                    tracing::warn!(tag = %tag, "system notification failed: {error}");
+                    let _ = this.update_in(cx, |this, _window, _cx| {
+                        this.take_notification_action(&overlay_id);
+                    });
+                }
+            })
+            .detach();
             return;
         }
         let key = spec.get("key").and_then(Value::as_str).filter(|k| !k.is_empty() && kind == OverlayKind::Window).map(str::to_owned);
@@ -5972,7 +6046,16 @@ impl AppWindow {
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Orbit")),
             Request::SetBadge(text) => self.dock_badge.apply_mod(text),
-            Request::SystemNotify(notification) => cx.show_system_notification(notification),
+            Request::SystemNotify(notification) => {
+                let tag = notification.tag.to_string();
+                let task = cx.deliver_system_notification(notification);
+                cx.spawn_in(window, async move |_this, _cx| {
+                    if let Err(error) = task.await {
+                        tracing::warn!(tag = %tag, "system notification failed: {error}");
+                    }
+                })
+                .detach();
+            }
             Request::WithdrawSystemNotification(tag) => cx.dismiss_system_notification(&tag).detach(),
             Request::StartKeyCapture { reply } => self.start_key_capture(reply, window),
             Request::CancelKeyCapture => self.cancel_key_capture(),
@@ -11553,6 +11636,62 @@ export default class extends View {
         cx.simulate_system_notification_response(click(&sent.tag));
         assert!(cx.dismissed_system_notifications().contains(&sent.tag));
         cx.update(|_, cx| assert!(view.read(cx).overlays.iter().any(|o| o.id == "settings")));
+    }
+
+    #[test]
+    fn test_notification_reports_control_and_in_app_errors() {
+        in_own_process("test_notification_diagnostics");
+    }
+
+    #[gpui::test]
+    fn test_notification_diagnostics(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("test_notification_diagnostics") {
+            return;
+        }
+        cx.update(|cx| {
+            cx.set_app_identity("dev.herdr.test", "Herdr");
+            super::follow_notification_clicks(cx);
+        });
+        let (view, cx) = open_window(cx, "notes", "", json!({ "id": "notes", "type": "block", "content": { "mod": "notes" } }));
+        cx.run_until_parked();
+
+        let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.run_control("app.test_notification", serde_json::Value::Null, ok_tx, window, cx);
+        }));
+        cx.run_until_parked();
+        assert_eq!(ok_rx.try_recv().unwrap(), json!({ "ok": true }));
+
+        let err_message = "system notification authorization denied";
+        cx.set_next_system_notification_error(Some(err_message.into()));
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.run_control("app.test_notification", serde_json::Value::Null, err_tx, window, cx);
+        }));
+        cx.run_until_parked();
+        assert_eq!(err_rx.try_recv().unwrap(), json!({ "error": err_message }));
+
+        let shown_before = cx.shown_system_notifications().len();
+        cx.set_next_system_notification_error(Some(err_message.into()));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.person.notifications = crate::settings::NotificationDelivery::System;
+            this.run("app.test_notification", serde_json::Value::Null, window, cx);
+        }));
+        cx.run_until_parked();
+        assert_eq!(cx.shown_system_notifications().len(), shown_before, "error notice must not re-enter system notifications");
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(
+                this.overlays.iter().any(|o| {
+                    o.kind == super::OverlayKind::Toast
+                        && this.copies.get(&o.slot).is_some_and(|c| {
+                            c.inst.props["body"].as_str() == Some(err_message)
+                        })
+                }),
+                "expected in-app error toast overlay for test notification failure"
+            );
+        });
     }
 
     #[test]

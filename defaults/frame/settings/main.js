@@ -37,12 +37,23 @@ export default class Settings extends View {
     this.hookError = null;
     this.hookBusy = {};
     this.hookNotice = null;
+    this.testNotificationStatus = null;
     this.selectSection(props()?.section ?? "look", cx);
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
         if (command === "focus") this.focus(cx);
         else if (command.startsWith("section:")) this.selectSection(command.slice(8), cx);
+        else if (command === "test-notification:ok") {
+          this.testNotificationStatus = { kind: "sent", message: "Test notification sent." };
+          cx.notify();
+        } else if (command.startsWith("test-notification:error:")) {
+          this.testNotificationStatus = {
+            kind: "error",
+            message: command.slice("test-notification:error:".length),
+          };
+          cx.notify();
+        }
       }
     });
   }
@@ -70,6 +81,7 @@ export default class Settings extends View {
     if (previous !== section) {
       if (previous === "machines") this.leaveHerd();
       if (previous === "updates") this.stopUpdateCheck();
+      if (previous === "alerts") this.testNotificationStatus = null;
       this.section = section;
       this.rootScroll?.release();
       this.rootScroll = ScrollHandle.new();

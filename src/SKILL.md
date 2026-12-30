@@ -209,7 +209,8 @@ Mods can import the host API from `"orbit"` or `"herdr"`.
 
 - Settings > Alerts chooses In-app or System delivery for app and agent
   notifications (`notifications` in settings.json). Use
-  `orbit do app.test_notification` to send a test system notification.
+  `orbit do app.test_notification` to send a test system notification and
+  report authorization or delivery errors.
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;
   `terminal_cell_width` (default 1, 0.8..2) adjusts terminal columns;
   `terminal_scroll_speed` (default 1, 0.1..5) adjusts wheel and trackpad

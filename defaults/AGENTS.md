@@ -1666,7 +1666,10 @@ All of it is in `herdr.d.ts`. In short:
   the click waits until a copy of the mod calls `nextSystemNotificationClick()`.
   Check `window().active` if a mod's notification should only show while the person is away.
   On macOS, run Orbit from an app bundle and use Send a test notification in Settings > Alerts
-  (`app.test_notification`) to request permission the first time.
+  (`app.test_notification`) to request permission the first time. `app.test_notification`
+  waits for authorization and reports permission or delivery errors; local installs via
+  `scripts/install-macos` prefer a local signing certificate (`ORBIT_CODESIGN_IDENTITY`) for
+  reliable macOS 26 Notification Center registration.
 - `notify({ ..., action: { name, args } })` runs the command when clicked. System
   notification actions for `notify()` are available in the session that posted them.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod

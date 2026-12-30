@@ -4,7 +4,27 @@
 set -euo pipefail
 
 app=${1:?usage: mac-sign app-or-dmg}
+entitlements="$(dirname "$0")/macos-entitlements.plist"
+if [[ -n ${ORBIT_CODESIGN_IDENTITY:-} && $ORBIT_CODESIGN_IDENTITY != "-" ]]; then
+  identity="$ORBIT_CODESIGN_IDENTITY"
+  sign_args=(--force)
+  if [[ $app != *.dmg ]]; then
+    # QuickJS uses MAP_JIT; hardened runtime otherwise blocks hot mod code.
+    sign_args+=(--options runtime)
+  fi
+  if [[ $identity == "Developer ID Application:"* ]]; then
+    sign_args+=(--timestamp)
+  fi
+  if [[ $app != *.dmg ]]; then
+    sign_args+=(--entitlements "$entitlements")
+  fi
+  sign_args+=(--sign "$identity" "$app")
+  codesign "${sign_args[@]}"
+  codesign --verify --deep --strict "$app"
+  exit 0
+fi
 if [[ $app != *.dmg && -z ${APPLE_CERTIFICATE_P12:-} && -z ${APPLE_CERTIFICATE_PASSWORD:-} ]]; then
+  echo "mac-sign: ad-hoc signing may block system notifications on macOS 26. Set ORBIT_CODESIGN_IDENTITY or APPLE_CERTIFICATE_P12." >&2
   codesign --force --sign - "$app"
   exit 0
 fi

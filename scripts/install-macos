@@ -2,11 +2,16 @@
 set -euo pipefail
 
 [[ $(uname -s) == Darwin ]] || { echo 'This installer requires macOS.' >&2; exit 1; }
-cd "$(dirname "$0")/.."
-cargo build --release --locked
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+if [[ ${ORBIT_SKIP_BUILD:-0} != 1 ]]; then
+  cargo build --release --locked
+fi
 
-app="/Applications/Orbit.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$HOME/.local/bin"
+app="${ORBIT_INSTALL_APP:-/Applications/Orbit.app}"
+bin_dir="${ORBIT_INSTALL_BIN_DIR:-$HOME/.local/bin}"
+lsregister="${ORBIT_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$bin_dir"
 # Replace atomically so installing does not interrupt a running Orbit.
 cp target/release/orbit "$app/Contents/MacOS/Orbit.new"
 mv -f "$app/Contents/MacOS/Orbit.new" "$app/Contents/MacOS/Orbit"
@@ -34,7 +39,36 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 # Finder does not inherit a login shell's PATH; hc must still be discoverable.
 /usr/libexec/PlistBuddy -c "Add :LSEnvironment:PATH string $HOME/.local/bin:/opt/homebrew/bin:$PATH" "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
-ln -sfn "$app/Contents/MacOS/Orbit" "$HOME/.local/bin/orbit"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+is_developer_id=0
+if [[ -n ${ORBIT_CODESIGN_IDENTITY:-} ]]; then
+  identity="$ORBIT_CODESIGN_IDENTITY"
+  if [[ $identity == "Developer ID Application:"* ]]; then
+    is_developer_id=1
+  fi
+else
+  identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+  identity=$(printf '%s\n' "$identities" | awk '/"Developer ID Application:/ {print $2; exit}')
+  if [[ -n $identity ]]; then
+    is_developer_id=1
+  else
+    identity=$(printf '%s\n' "$identities" | awk '/"Apple Development:/ {print $2; exit}')
+  fi
+  [[ -n $identity ]] || identity="-"
+fi
+
+if [[ $identity == "-" ]]; then
+  echo "Warning: ad-hoc signing may block system notifications on macOS 26. Set ORBIT_CODESIGN_IDENTITY to a Developer ID Application or Apple Development identity." >&2
+  codesign --force --sign - "$app"
+else
+  sign_args=(--force --options runtime)
+  if [[ $is_developer_id == 1 ]]; then
+    sign_args+=(--timestamp)
+  fi
+  # QuickJS uses MAP_JIT; hardened runtime otherwise blocks hot mod code.
+  sign_args+=(--entitlements "$root/scripts/macos-entitlements.plist" --sign "$identity" "$app")
+  codesign "${sign_args[@]}"
+  codesign --verify --deep --strict "$app"
+fi
+ln -sfn "$app/Contents/MacOS/Orbit" "$bin_dir/orbit"
+"$lsregister" -f "$app"
 echo "Installed $app. Quit and reopen Orbit to use the new build."

@@ -404,6 +404,187 @@ printf 'dev PATH added' >> "$3"''')
                 self.assertIn("unexpected build", result.stderr)
                 self.assertNotIn("Intel Macs", result.stderr)
 
+    def make_install_macos_checkout(self):
+        checkout = self.bin / "install-checkout"
+        for path in ("scripts/install-macos", "scripts/macos-entitlements.plist", "assets/icons/Orbit.icns"):
+            destination = checkout / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / path, destination)
+        release = checkout / "target/release"
+        release.mkdir(parents=True, exist_ok=True)
+        binary = release / "orbit"
+        binary.write_bytes(b"test orbit binary")
+        binary.chmod(0o755)
+        return checkout
+
+    def setup_signing_stubs(self, identities_output):
+        codesign_log = self.bin / "codesign.log"
+        codesign_log.unlink(missing_ok=True)
+        lsreg_log = self.bin / "lsregister.log"
+        lsreg_log.unlink(missing_ok=True)
+        self.stub("codesign", f'printf "%s\\n" "$*" >> "{codesign_log}"\nexit 0')
+        self.stub("lsregister", f'printf "%s\\n" "$*" >> "{lsreg_log}"\nexit 0')
+        identities_file = self.bin / "identities.txt"
+        identities_file.write_text(identities_output)
+        self.stub("security", f'''if [ "$1" = find-identity ]; then
+  cat "{identities_file}"
+  exit 0
+fi
+echo "unexpected security call: $*" >&2
+exit 97''')
+        return codesign_log, lsreg_log
+
+    def test_install_macos_prefers_developer_id_then_apple_development(self):
+        checkout = self.make_install_macos_checkout()
+        app = self.bin / "out/Orbit.app"
+        bin_dir = self.bin / "out/bin"
+        cases = (
+            (
+                "developer_id_preferred",
+                '  1) 1111111111111111111111111111111111111111 "Apple Development: Test (AAA)"\n'
+                '  2) 2222222222222222222222222222222222222222 "Developer ID Application: Test (BBB)"\n'
+                '     2 valid identities found\n',
+                "2222222222222222222222222222222222222222",
+                True,
+            ),
+            (
+                "apple_development_fallback",
+                '  1) 3333333333333333333333333333333333333333 "Apple Development: Test (AAA)"\n'
+                '     1 valid identities found\n',
+                "3333333333333333333333333333333333333333",
+                False,
+            ),
+        )
+        for label, identities, expected_id, expect_timestamp in cases:
+            with self.subTest(label=label):
+                codesign_log, lsreg_log = self.setup_signing_stubs(identities)
+                result = self.run_script(
+                    checkout / "scripts/install-macos", "Darwin", "arm64",
+                    ORBIT_INSTALL_APP=str(app),
+                    ORBIT_INSTALL_BIN_DIR=str(bin_dir),
+                    ORBIT_SKIP_BUILD="1",
+                    ORBIT_LSREGISTER=str(self.bin / "lsregister"),
+                    ORBIT_CODESIGN_IDENTITY=None,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = codesign_log.read_text().splitlines()
+                self.assertEqual(len(calls), 2, calls)
+                self.assertIn("--options runtime", calls[0])
+                self.assertIn("--entitlements", calls[0])
+                self.assertIn("macos-entitlements.plist", calls[0])
+                self.assertIn(f"--sign {expected_id} {app}", calls[0])
+                self.assertEqual("--timestamp" in calls[0], expect_timestamp)
+                self.assertEqual(calls[1], f"--verify --deep --strict {app}")
+                self.assertEqual(lsreg_log.read_text().splitlines(), [f"-f {app}"])
+
+    def test_install_macos_falls_back_to_adhoc_with_macos26_warning(self):
+        checkout = self.make_install_macos_checkout()
+        app = self.bin / "out/Orbit.app"
+        bin_dir = self.bin / "out/bin"
+        codesign_log, _ = self.setup_signing_stubs("     0 valid identities found\n")
+        result = self.run_script(
+            checkout / "scripts/install-macos", "Darwin", "arm64",
+            ORBIT_INSTALL_APP=str(app),
+            ORBIT_INSTALL_BIN_DIR=str(bin_dir),
+            ORBIT_SKIP_BUILD="1",
+            ORBIT_LSREGISTER=str(self.bin / "lsregister"),
+            ORBIT_CODESIGN_IDENTITY=None,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(codesign_log.read_text().splitlines(), [f"--force --sign - {app}"])
+        self.assertIn("macOS 26", result.stderr)
+        self.assertIn("ORBIT_CODESIGN_IDENTITY", result.stderr)
+
+    def test_install_macos_respects_explicit_identity_override(self):
+        checkout = self.make_install_macos_checkout()
+        app = self.bin / "out/Orbit.app"
+        bin_dir = self.bin / "out/bin"
+        identities = (
+            '  1) 2222222222222222222222222222222222222222 "Developer ID Application: Test (BBB)"\n'
+            '     1 valid identities found\n'
+        )
+        with self.subTest(override="explicit_identity"):
+            codesign_log, _ = self.setup_signing_stubs(identities)
+            result = self.run_script(
+                checkout / "scripts/install-macos", "Darwin", "arm64",
+                ORBIT_INSTALL_APP=str(app),
+                ORBIT_INSTALL_BIN_DIR=str(bin_dir),
+                ORBIT_SKIP_BUILD="1",
+                ORBIT_LSREGISTER=str(self.bin / "lsregister"),
+                ORBIT_CODESIGN_IDENTITY="CUSTOM_HASH",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = codesign_log.read_text().splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn("--options runtime", calls[0])
+            self.assertNotIn("--timestamp", calls[0])
+            self.assertIn(f"--sign CUSTOM_HASH {app}", calls[0])
+            self.assertEqual(calls[1], f"--verify --deep --strict {app}")
+
+        with self.subTest(override="force_adhoc"):
+            codesign_log, _ = self.setup_signing_stubs(identities)
+            result = self.run_script(
+                checkout / "scripts/install-macos", "Darwin", "arm64",
+                ORBIT_INSTALL_APP=str(app),
+                ORBIT_INSTALL_BIN_DIR=str(bin_dir),
+                ORBIT_SKIP_BUILD="1",
+                ORBIT_LSREGISTER=str(self.bin / "lsregister"),
+                ORBIT_CODESIGN_IDENTITY="-",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(codesign_log.read_text().splitlines(), [f"--force --sign - {app}"])
+            self.assertIn("macOS 26", result.stderr)
+
+    def test_mac_sign_supports_local_identity_and_preserves_adhoc_default(self):
+        app = self.bin / "Orbit.app"
+        app.mkdir(exist_ok=True)
+        with self.subTest(mode="default_adhoc"):
+            codesign_log, _ = self.setup_signing_stubs("")
+            result = self.run_script(
+                "scripts/mac-sign", "Darwin", "arm64", str(app),
+                APPLE_CERTIFICATE_P12=None,
+                APPLE_CERTIFICATE_PASSWORD=None,
+                ORBIT_CODESIGN_IDENTITY=None,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(codesign_log.read_text().splitlines(), [f"--force --sign - {app}"])
+            self.assertIn("ORBIT_CODESIGN_IDENTITY", result.stderr)
+
+        with self.subTest(mode="local_apple_development"):
+            codesign_log, _ = self.setup_signing_stubs("")
+            identity = "Apple Development: Test (AAA)"
+            result = self.run_script(
+                "scripts/mac-sign", "Darwin", "arm64", str(app),
+                APPLE_CERTIFICATE_P12=None,
+                APPLE_CERTIFICATE_PASSWORD=None,
+                ORBIT_CODESIGN_IDENTITY=identity,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = codesign_log.read_text().splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn("--options runtime", calls[0])
+            self.assertNotIn("--timestamp", calls[0])
+            self.assertIn("macos-entitlements.plist", calls[0])
+            self.assertIn(f"--sign {identity} {app}", calls[0])
+            self.assertEqual(calls[1], f"--verify --deep --strict {app}")
+
+        with self.subTest(mode="local_developer_id"):
+            codesign_log, _ = self.setup_signing_stubs("")
+            identity = "Developer ID Application: Test (BBB)"
+            result = self.run_script(
+                "scripts/mac-sign", "Darwin", "arm64", str(app),
+                APPLE_CERTIFICATE_P12=None,
+                APPLE_CERTIFICATE_PASSWORD=None,
+                ORBIT_CODESIGN_IDENTITY=identity,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = codesign_log.read_text().splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn("--options runtime", calls[0])
+            self.assertIn("--timestamp", calls[0])
+            self.assertIn(f"--sign {identity} {app}", calls[0])
+            self.assertEqual(calls[1], f"--verify --deep --strict {app}")
+
 
 if __name__ == "__main__":
     unittest.main()

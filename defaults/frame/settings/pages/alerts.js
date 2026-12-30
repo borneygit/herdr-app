@@ -4,11 +4,12 @@ import { MONO } from "../ui.js";
 import { playSound, run, window } from "herdr";
 
 export const alertsPage = {
-  alerts(t) {
+  alerts(t, cx) {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
     const dockBadge = this.person.dock_badge !== false;
     const notchIsland = this.person.notch_island !== false;
+    const testStatus = this.testNotificationStatus;
     const file = (f) => (f ? div().font_family(MONO).child(f.split(/[\\/]/).pop()) : "Herdr's sound");
     return v_flex().w_full().gap(26)
       .child(this.group(t, "Sounds", [
@@ -41,9 +42,19 @@ export const alertsPage = {
           window()?.platform === "macos"
             ? "macOS may ask for permission the first time."
             : "See how a notification shows outside Herdr.",
-          this.button(t, "st-test-notification", "Send", () => run("app.test_notification")),
+          this.button(t, "st-test-notification", "Send", (_e, eventCx) => {
+            this.testNotificationStatus = { kind: "sending", message: "Sending test notification..." };
+            (eventCx ?? cx)?.notify?.();
+            run("app.test_notification");
+          }),
         ),
-      ]))
+      ]).when(Boolean(testStatus), (el) => el.child(
+        testStatus.kind === "error"
+          ? div().mt(8).px(12).py(8).rounded(8)
+            .border_1().border_color(t.blocked + "45").bg(t.blocked + "12")
+            .child(this.notice(t, testStatus.message))
+          : this.caption(t, testStatus.message),
+      )))
       .when(window()?.platform === "macos", (el) => el.child(this.group(t, "Dock badge", [
         this.row(
           t,
