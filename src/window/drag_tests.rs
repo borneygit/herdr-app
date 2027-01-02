@@ -836,6 +836,363 @@ fn workbench_animated_column_commands(cx: &mut gpui::TestAppContext) {
     });
 }
 
+fn open_vertical_dock_deck(
+    cx: &mut gpui::TestAppContext,
+) -> (gpui::Entity<super::AppWindow>, &mut gpui::VisualTestContext) {
+    let layout = json!({
+        "id": "deck",
+        "type": "column",
+        "titlebar": "none",
+        "safe_left": { "px": 72, "macos": 72 },
+        "divider": { "width": 1, "handle_width": 9 },
+        "children": [
+            {
+                "id": "workspace",
+                "type": "row",
+                "divider": { "width": 1, "handle_width": 9 },
+                "children": [
+                    {
+                        "id": "sidebar",
+                        "type": "block",
+                        "size": { "px": 224 },
+                        "default_size": 260,
+                        "min": 160,
+                        "max": 420,
+                        "content": { "mod": "anim-probe" }
+                    },
+                    {
+                        "id": "main",
+                        "type": "block",
+                        "min": 320,
+                        "content": { "mod": "anim-probe" }
+                    },
+                    {
+                        "id": "right-panel",
+                        "type": "block",
+                        "size": { "px": 280 },
+                        "default_size": 300,
+                        "min": 200,
+                        "max": 520,
+                        "content": { "mod": "anim-probe" }
+                    }
+                ]
+            },
+            {
+                "id": "bottom-dock",
+                "type": "block",
+                "size": { "px": 396 },
+                "default_size": 280,
+                "min": 120,
+                "max": 600,
+                "content": { "mod": "anim-probe" }
+            }
+        ]
+    });
+    let (view, cx) = open_window(cx, "anim-probe", "export default () => null;", layout);
+    cx.simulate_resize(size(px(1440.0), px(900.0)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    (view, cx)
+}
+
+#[test]
+fn column_axis_toggle_show_hide_animations_measure_height() {
+    in_own_process("column_axis_toggle_show_hide");
+}
+
+#[gpui::test]
+fn column_axis_toggle_show_hide(cx: &mut gpui::TestAppContext) {
+    use std::time::{Duration, Instant};
+    if !running_alone("column_axis_toggle_show_hide") {
+        return;
+    }
+    let (view, cx) = open_vertical_dock_deck(cx);
+
+    // Confirm realistic asymmetric bounds: full window width (~1440) vs configured height (396).
+    view.read_with(cx, |this, _| {
+        let dock = this.bounds.borrow()["bottom-dock"];
+        assert!((f32::from(dock.size.width) - 1440.0).abs() < 1.0, "dock width={:?}", dock.size.width);
+        assert!((f32::from(dock.size.height) - 396.0).abs() < 1.0, "dock height={:?}", dock.size.height);
+    });
+
+    // 1. Collapsing visible Axis::Column dock seeds from rendered height (396), never width (1440).
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.toggle", json!({ "id": "bottom-dock", "animate": true }), window, cx);
+        let anim = this.col_anims.get("bottom-dock").expect("collapse animation started");
+        assert!((anim.from - 396.0).abs() < 1.0, "collapse from={} expected ~396.0", anim.from);
+        assert_eq!(anim.to, 0.0);
+        assert_eq!(anim.target_px, 396.0);
+        assert!(anim.hide_on_finish);
+    });
+
+    // 2. Reversing mid-flight continues from the active interpolated height instead of resetting.
+    view.update_in(cx, |this, window, cx| {
+        let anim = this.col_anims.get_mut("bottom-dock").expect("in-flight collapse");
+        anim.start = Instant::now() - Duration::from_millis(100);
+        let mid = anim.current();
+        assert!(mid > 10.0 && mid < 380.0, "mid-flight extent should be strictly interior, got {mid}");
+        this.run("layout.toggle", json!({ "id": "bottom-dock", "animate": true }), window, cx);
+        let reversed = this.col_anims.get("bottom-dock").expect("reversed expand animation");
+        assert!((reversed.from - mid).abs() < 5.0, "reversed from={} expected ~{mid}", reversed.from);
+        assert_eq!(reversed.to, 396.0);
+        assert_eq!(reversed.target_px, 396.0);
+        assert!(!reversed.hide_on_finish);
+    });
+
+    // 3. Showing an already-visible dock at its target height must not start a bogus width->height animation.
+    view.update_in(cx, |this, _, _| {
+        this.col_anims.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.show", json!({ "id": "bottom-dock", "animate": true }), window, cx);
+        assert!(!this.col_anims.contains_key("bottom-dock"), "already-visible dock at 396px should not animate");
+    });
+
+    // 4. Expanding a hidden Axis::Column dock starts from 0 to its configured height (396).
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.hide", json!({ "id": "bottom-dock" }), window, cx);
+        assert!(this.chrome.find("bottom-dock").is_some_and(|n| n.hidden));
+        this.run("layout.show", json!({ "id": "bottom-dock", "animate": true }), window, cx);
+        let anim = this.col_anims.get("bottom-dock").expect("expand animation started");
+        assert_eq!(anim.from, 0.0);
+        assert_eq!(anim.to, 396.0);
+        assert_eq!(anim.target_px, 396.0);
+        assert!(!anim.hide_on_finish);
+    });
+
+    // 5. Missing cached bounds fall back cleanly to configured pixel height on layout.hide.
+    view.update_in(cx, |this, window, cx| {
+        this.col_anims.clear();
+        this.bounds.borrow_mut().remove("bottom-dock");
+        this.run("layout.hide", json!({ "id": "bottom-dock", "animate": true }), window, cx);
+        let anim = this.col_anims.get("bottom-dock").expect("fallback hide animation");
+        assert_eq!(anim.from, 396.0);
+        assert_eq!(anim.to, 0.0);
+        assert_eq!(anim.target_px, 396.0);
+        assert!(anim.hide_on_finish);
+    });
+}
+
+#[test]
+fn column_axis_resize_and_divider_reset_measure_height_across_zoom() {
+    in_own_process("column_axis_resize_and_reset");
+}
+
+#[gpui::test]
+fn column_axis_resize_and_reset(cx: &mut gpui::TestAppContext) {
+    use gpui::{MouseButton, MouseDownEvent};
+    use std::time::{Duration, Instant};
+    if !running_alone("column_axis_resize_and_reset") {
+        return;
+    }
+    let (view, cx) = open_vertical_dock_deck(cx);
+
+    // 1. Programmatic animated layout.resize at zoom 1.0 seeds from height (396), not width (1440).
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.resize", json!({ "id": "bottom-dock", "px": 320, "animate": true }), window, cx);
+        let anim = this.col_anims.get("bottom-dock").expect("resize animation started");
+        assert!((anim.from - 396.0).abs() < 1.0, "resize from={} expected ~396.0", anim.from);
+        assert_eq!(anim.to, 320.0);
+        assert_eq!(anim.target_px, 320.0);
+        assert!(!anim.hide_on_finish);
+    });
+
+    // 2. Interrupting an in-flight resize continues from the active interpolated height.
+    view.update_in(cx, |this, window, cx| {
+        let anim = this.col_anims.get_mut("bottom-dock").expect("in-flight resize");
+        anim.start = Instant::now() - Duration::from_millis(100);
+        let mid = anim.current();
+        assert!(mid > 322.0 && mid < 394.0, "mid-flight resize should be strictly between 320 and 396, got {mid}");
+        this.run("layout.resize", json!({ "id": "bottom-dock", "px": 360, "animate": true }), window, cx);
+        let next = this.col_anims.get("bottom-dock").expect("interrupted resize animation");
+        assert!((next.from - mid).abs() < 5.0, "interrupted resize from={} expected ~{mid}", next.from);
+        assert_eq!(next.to, 360.0);
+        assert_eq!(next.target_px, 360.0);
+    });
+
+    // 3. Double-clicking the horizontal divider resets bottom-dock to default_size (280) from height (360).
+    view.update_in(cx, |this, _, _| {
+        this.col_anims.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let divider_pos = view.read_with(cx, |this, _| {
+        let bounds = this.bounds.borrow();
+        let workspace = bounds["workspace"];
+        let dock = bounds["bottom-dock"];
+        assert!((f32::from(dock.size.height) - 360.0).abs() < 1.0, "dock height before reset={:?}", dock.size.height);
+        point(workspace.center().x, workspace.bottom())
+    });
+    cx.simulate_event(MouseDownEvent {
+        position: divider_pos,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    view.read_with(cx, |this, _| {
+        let anim = this.col_anims.get("bottom-dock").expect("double-click reset animation");
+        assert!((anim.from - 360.0).abs() < 1.0, "double-click reset from={} expected ~360.0", anim.from);
+        assert_eq!(anim.to, 280.0);
+        assert_eq!(anim.target_px, 280.0);
+        assert!(!anim.hide_on_finish);
+    });
+
+    // 4. Non-default zoom (1.2x): bounds.size.height is 280 * 1.2 = 336; measured extent divides by zoom.
+    view.update_in(cx, |this, window, cx| {
+        this.col_anims.clear();
+        this.run("app.zoom_in", json!({}), window, cx);
+        this.run("app.zoom_in", json!({}), window, cx);
+        assert!((crate::settings::zoom() - 1.2).abs() < 1e-4, "zoom={}", crate::settings::zoom());
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        let dock = this.bounds.borrow()["bottom-dock"];
+        assert!((f32::from(dock.size.height) - 336.0).abs() < 1.5, "scaled dock height={:?}", dock.size.height);
+        this.run("layout.resize", json!({ "id": "bottom-dock", "px": 200, "animate": true }), window, cx);
+        let anim = this.col_anims.get("bottom-dock").expect("zoomed resize animation");
+        assert!((anim.from - 280.0).abs() < 1.0, "zoomed resize from={} expected ~280.0", anim.from);
+        assert_eq!(anim.to, 200.0);
+        assert_eq!(anim.target_px, 200.0);
+    });
+
+    // 5. Non-default zoom (1.2x) toggle/hide also divides measured height by zoom.
+    view.update_in(cx, |this, _, _| {
+        this.col_anims.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        let dock = this.bounds.borrow()["bottom-dock"];
+        assert!((f32::from(dock.size.height) - 240.0).abs() < 1.5, "scaled dock height={:?}", dock.size.height);
+        this.run("layout.hide", json!({ "id": "bottom-dock", "animate": true }), window, cx);
+        let anim = this.col_anims.get("bottom-dock").expect("zoomed hide animation");
+        assert!((anim.from - 200.0).abs() < 1.0, "zoomed hide from={} expected ~200.0", anim.from);
+        assert_eq!(anim.to, 0.0);
+        assert!(anim.hide_on_finish);
+    });
+
+    // 6. Missing cached bounds fall back cleanly to old_px on layout.resize.
+    view.update_in(cx, |this, window, cx| {
+        this.col_anims.clear();
+        this.bounds.borrow_mut().remove("bottom-dock");
+        this.run("layout.resize", json!({ "id": "bottom-dock", "px": 310, "animate": true }), window, cx);
+        let anim = this.col_anims.get("bottom-dock").expect("fallback resize animation");
+        assert_eq!(anim.from, 200.0);
+        assert_eq!(anim.to, 310.0);
+        assert_eq!(anim.target_px, 310.0);
+    });
+}
+
+#[test]
+fn row_axis_toggle_and_resize_continue_measuring_width_across_zoom() {
+    in_own_process("row_axis_toggle_and_resize");
+}
+
+#[gpui::test]
+fn row_axis_toggle_and_resize(cx: &mut gpui::TestAppContext) {
+    use gpui::{MouseButton, MouseDownEvent};
+    if !running_alone("row_axis_toggle_and_resize") {
+        return;
+    }
+    let (view, cx) = open_vertical_dock_deck(cx);
+
+    // Confirm asymmetric horizontal sidebar & right-panel bounds (width != height).
+    view.read_with(cx, |this, _| {
+        let bounds = this.bounds.borrow();
+        let sidebar = bounds["sidebar"];
+        let right = bounds["right-panel"];
+        assert!((f32::from(sidebar.size.width) - 224.0).abs() < 1.0, "sidebar width={:?}", sidebar.size.width);
+        assert!((f32::from(sidebar.size.height) - 503.0).abs() < 2.0, "sidebar height={:?}", sidebar.size.height);
+        assert!((f32::from(right.size.width) - 280.0).abs() < 1.0, "right width={:?}", right.size.width);
+        assert!((f32::from(right.size.height) - 503.0).abs() < 2.0, "right height={:?}", right.size.height);
+    });
+
+    // 1. Axis::Row sidebar toggle, show, and right-panel hide continue measuring width.
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.toggle", json!({ "id": "sidebar", "animate": true }), window, cx);
+        let anim = this.col_anims.get("sidebar").expect("sidebar collapse animation");
+        assert!((anim.from - 224.0).abs() < 1.0, "sidebar collapse from={} expected ~224.0", anim.from);
+        assert_eq!(anim.to, 0.0);
+        assert!(anim.hide_on_finish);
+
+        this.run("layout.hide", json!({ "id": "sidebar" }), window, cx);
+        this.run("layout.show", json!({ "id": "sidebar", "animate": true }), window, cx);
+        let expand = this.col_anims.get("sidebar").expect("sidebar expand animation");
+        assert_eq!(expand.from, 0.0);
+        assert_eq!(expand.to, 224.0);
+        assert!(!expand.hide_on_finish);
+
+        this.run("layout.hide", json!({ "id": "right-panel", "animate": true }), window, cx);
+        let right_anim = this.col_anims.get("right-panel").expect("right-panel hide animation");
+        assert!((right_anim.from - 280.0).abs() < 1.0, "right-panel hide from={} expected ~280.0", right_anim.from);
+        assert_eq!(right_anim.to, 0.0);
+        assert!(right_anim.hide_on_finish);
+    });
+
+    // 2. Animated layout.resize and vertical-divider double-click reset measure width.
+    view.update_in(cx, |this, _, _| {
+        this.col_anims.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.resize", json!({ "id": "sidebar", "px": 300, "animate": true }), window, cx);
+        let anim = this.col_anims.get("sidebar").expect("sidebar resize animation");
+        assert!((anim.from - 224.0).abs() < 1.0, "sidebar resize from={} expected ~224.0", anim.from);
+        assert_eq!(anim.to, 300.0);
+        this.col_anims.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let sidebar_divider = view.read_with(cx, |this, _| {
+        let sidebar = this.bounds.borrow()["sidebar"];
+        assert!((f32::from(sidebar.size.width) - 300.0).abs() < 1.0, "sidebar width={:?}", sidebar.size.width);
+        point(sidebar.right(), sidebar.center().y)
+    });
+    cx.simulate_event(MouseDownEvent {
+        position: sidebar_divider,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    view.read_with(cx, |this, _| {
+        let anim = this.col_anims.get("sidebar").expect("sidebar double-click reset animation");
+        assert!((anim.from - 300.0).abs() < 1.0, "sidebar reset from={} expected ~300.0", anim.from);
+        assert_eq!(anim.to, 260.0);
+        assert_eq!(anim.target_px, 260.0);
+    });
+
+    // 3. Non-default zoom (1.2x) scales Axis::Row measured width consistently.
+    view.update_in(cx, |this, window, cx| {
+        this.col_anims.clear();
+        this.run("app.zoom_in", json!({}), window, cx);
+        this.run("app.zoom_in", json!({}), window, cx);
+        assert!((crate::settings::zoom() - 1.2).abs() < 1e-4);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        let sidebar = this.bounds.borrow()["sidebar"];
+        assert!((f32::from(sidebar.size.width) - 312.0).abs() < 1.5, "scaled sidebar width={:?}", sidebar.size.width);
+        this.run("layout.resize", json!({ "id": "sidebar", "px": 200, "animate": true }), window, cx);
+        let anim = this.col_anims.get("sidebar").expect("zoomed sidebar resize");
+        assert!((anim.from - 260.0).abs() < 1.0, "zoomed sidebar resize from={} expected ~260.0", anim.from);
+        assert_eq!(anim.to, 200.0);
+        this.col_anims.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.toggle", json!({ "id": "sidebar", "animate": true }), window, cx);
+        let anim = this.col_anims.get("sidebar").expect("zoomed sidebar toggle");
+        assert!((anim.from - 200.0).abs() < 1.0, "zoomed sidebar toggle from={} expected ~200.0", anim.from);
+        assert_eq!(anim.to, 0.0);
+        assert!(anim.hide_on_finish);
+    });
+
+    // 4. Root node with no parent falls back to measuring width / zoom (1440 / 1.2 = 1200, not height 750).
+    view.update_in(cx, |this, window, cx| {
+        this.run("layout.resize", json!({ "id": "deck", "px": 900, "animate": true }), window, cx);
+        let anim = this.col_anims.get("deck").expect("root fallback resize");
+        assert!((anim.from - 1200.0).abs() < 1.0, "root fallback from={} expected ~1200.0", anim.from);
+        assert_eq!(anim.to, 900.0);
+    });
+}
+
 #[test]
 fn workbench_sidebars_drag_past_min_and_auto_collapse_on_release() {
     in_own_process("workbench_collapse_drag");

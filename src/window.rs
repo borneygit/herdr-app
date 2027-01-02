@@ -5372,8 +5372,7 @@ impl AppWindow {
                     _ => true,
                 };
                 if animate && matches!(existing.size, Some(Span::Px { .. })) {
-                    let zoom = settings::zoom();
-                    let measured = self.bounds.borrow().get(&id).map(|b| f32::from(b.size.width) / zoom);
+                    let measured = self.measured_anim_extent(&id);
                     let in_flight = self.col_anims.get(&id).map(ColAnim::current);
                     if !will_hide {
                         let from = in_flight.unwrap_or(if was_hidden { 0.0 } else { measured.unwrap_or(target_px) });
@@ -5435,9 +5434,8 @@ impl AppWindow {
                     let target_px = px_val as f32;
                     n.size = Some(Span::Px { px: target_px });
                     if in_chrome && animate {
-                        let zoom = settings::zoom();
                         let from = self.col_anims.get(&id).map(ColAnim::current)
-                            .or_else(|| self.bounds.borrow().get(&id).map(|b| f32::from(b.size.width) / zoom))
+                            .or_else(|| self.measured_anim_extent(&id))
                             .or(old_px)
                             .unwrap_or(target_px);
                         if (from - target_px).abs() > 0.5 {
@@ -7359,6 +7357,18 @@ impl AppWindow {
         if !self.col_anims.is_empty() {
             window.request_animation_frame();
         }
+    }
+
+    fn measured_anim_extent(&self, id: &str) -> Option<f32> {
+        let axis = self.shown_chrome().parent_of(id).and_then(Node::axis);
+        let zoom = settings::zoom();
+        self.bounds.borrow().get(id).map(|b| {
+            let span = match axis {
+                Some(Axis::Column) => b.size.height,
+                Some(Axis::Row) | None => b.size.width,
+            };
+            f32::from(span) / zoom
+        })
     }
 
     fn row_safe_measurements(&self, children: &[Node]) -> RowSafeMeasurements {
