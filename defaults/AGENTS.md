@@ -345,9 +345,9 @@ Properties any node can have:
   top-left and top-right window controls. Orbit distributes each clearance
   across the topmost visible horizontal row (descending through outer vertical
   columns, tracking display zoom, hidden/zoomed columns, and column slide
-  animations). Mod blocks and top stack headers on that edge call
-  `.safe_left_inset()` or `.safe_right_inset()` to raise their corresponding
-  padding to at least the host inset without re-running QuickJS.
+  animations). Mod blocks, top stack headers, and top-edge pane headers on that
+  edge call `.safe_left_inset()` or `.safe_right_inset()` to raise their
+  corresponding padding to at least the host inset without re-running QuickJS.
 - Root only: `"window_blur": true` blurs what's behind the window where the
   system can (macOS, Windows, some Wayland compositors). Colors with alpha
   then show the desktop through frosted glass: make `background` and
@@ -640,10 +640,15 @@ The tab block says how each pane of the shown tab is wrapped:
 - Set `"window_drag": true` on a non-overlay pane or stack header to move
   the window by dragging empty header space. Double-click that space to
   maximize or restore it.
-- A pane header on the column's top edge can use `.safe_left_inset()`
-  to clear pinned window controls. It receives the column's share of the
-  root `safe_left` clearance, reduced by the pane's horizontal offset within
-  that column. Bottom headers and panes below the top edge get zero inset.
+- A pane header on the column's top edge can use `.safe_left_inset()` and/or
+  `.safe_right_inset()` to clear pinned top-left or top-right window controls.
+  Each receives the column's share of the root `safe_left` or `safe_right`
+  clearance, reduced by visible siblings on that side in nested rows and by the
+  pane's horizontal offset from that edge across the shown BSP tree
+  (left-to-right for `safe_left`, right-to-left for `safe_right`, tracking
+  active pane-stack tabs and zoomed panes). Bottom headers, contexts covered by
+  a visible header or sibling above them, and panes below the top edge get zero
+  inset.
 - `lone: true` frames a tab's only pane too (default: only when split).
   Set `"focus_lone": false` in the pane frame to keep the regular border
   when the tab has one pane or a pane is zoomed. The header and the rest
@@ -694,8 +699,8 @@ and occludes clicks and hovers beneath it. If both left- and
 right-anchored coordinates resolve on the current platform,
 left-anchored (`at` / `at_macos`) takes precedence. Pair a root-level
 pinned float with root `safe_left` / `safe_right` and `.safe_left_inset()` /
-`.safe_right_inset()` on top-edge mod blocks and stack headers so underlying
-controls stay clear.
+`.safe_right_inset()` on top-edge mod blocks, stack headers, and pane headers
+so underlying controls stay clear.
 
 A small layout using the retained sidebar and tab mods:
 

@@ -532,3 +532,397 @@ fn safe_right_nested_row_and_padding(cx: &mut gpui::TestAppContext) {
         cx,
     );
 }
+
+#[test]
+fn pane_header_mod_receives_safe_right_inset_across_splits_zoom_cover_and_bottom() {
+    in_own_process("pane_header_safe_right_splits");
+}
+
+#[gpui::test]
+fn pane_header_safe_right_splits(cx: &mut gpui::TestAppContext) {
+    use gpui::VisualTestContext;
+    use serde_json::json;
+
+    if !running_alone("pane_header_safe_right_splits") {
+        return;
+    }
+
+    let layout = json!({
+        "id": "root",
+        "type": "column",
+        "padding": 0,
+        "titlebar": "none",
+        "safe_left": { "px": 76, "macos": 76 },
+        "safe_right": { "px": 44, "macos": 44 },
+        "children": [
+            {
+                "id": "workbench-body",
+                "type": "row",
+                "padding": 3,
+                "gap": 3,
+                "children": [
+                    { "id": "col-left", "type": "column", "size": { "px": 180 }, "children": [] },
+                    {
+                        "id": "col-main",
+                        "type": "column",
+                        "children": [
+                            {
+                                "id": "workbench-header",
+                                "type": "block",
+                                "size": { "px": 30 },
+                                "hidden": true,
+                                "content": {
+                                    "mod": "sr-probe",
+                                    "props": { "leftColor": "#1010aa", "rightColor": "#10aa10" }
+                                }
+                            },
+                            {
+                                "id": "main-stage",
+                                "type": "block",
+                                "content": {
+                                    "tab": "active",
+                                    "pane": {
+                                        "lone": true,
+                                        "gap": 6,
+                                        "header": {
+                                            "content": {
+                                                "mod": "sr-probe",
+                                                "props": { "leftColor": "#0088ff", "rightColor": "#ff1155" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    { "id": "col-right", "type": "column", "size": { "px": 180 }, "children": [] }
+                ]
+            },
+            {
+                "id": "workbench-statusbar",
+                "type": "block",
+                "size": { "px": 18 },
+                "content": {
+                    "mod": "sr-probe",
+                    "props": { "leftColor": "#336699", "rightColor": "#aa22ff" }
+                }
+            }
+        ]
+    });
+
+    let (view, cx) = open_window(cx, "sr-probe", SAFE_RIGHT_PROBE, layout.clone());
+    add_header_test_tab(&view, cx);
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(420.)));
+
+    let check = |pane: &str, expected: (f32, f32), label: &str, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            assert!(
+                view.read(cx).copies[&format!("{pane}#frame")]
+                    .root
+                    .is_some(),
+                "{label}: missing #frame root for {pane}"
+            );
+        });
+        assert_slot_insets(&view, pane, (0x0088ff, 0xff1155), expected, label, cx);
+    };
+    let run = |name, args, cx: &mut VisualTestContext| {
+        view.update_in(cx, |this, window, cx| this.run(name, args, window, cx));
+    };
+    let split = |target: &str, axis, id: &str, address: &str, cx: &mut VisualTestContext| {
+        view.update_in(cx, |this, window, cx| {
+            let tab = this.model.tab_mut("tab").unwrap();
+            assert!(tab.root.split(
+                target,
+                axis,
+                crate::model::pane(id, address),
+                format!("split-{id}")
+            ));
+            this.sync(window, cx);
+        });
+    };
+
+    // Initial: both side columns visible -> p1 stays at base pl(6) / pr(8).
+    check("p1", (6.0, 8.0), "initial both side columns visible", cx);
+
+    let initial_rc = slot_render_count(&view, "p1#frame", cx);
+    // Hide col-right -> p1#frame gets 44 - 3 = 41px right clearance with zero JS re-run.
+    run("layout.hide", json!({ "id": "col-right" }), cx);
+    check("p1", (6.0, 41.0), "col-right hidden", cx);
+    assert_eq!(
+        slot_render_count(&view, "p1#frame", cx),
+        initial_rc,
+        "hiding col-right must not re-run pane header QuickJS"
+    );
+
+    // Hide col-left too -> p1#frame gets both safe_left (73) and safe_right (41).
+    run("layout.hide", json!({ "id": "col-left" }), cx);
+    check("p1", (73.0, 41.0), "both side columns hidden", cx);
+
+    // Show col-right -> safe_right resets to 8 while safe_left remains 73 undisturbed.
+    run("layout.show", json!({ "id": "col-right" }), cx);
+    check(
+        "p1",
+        (73.0, 8.0),
+        "col-right restored preserves safe_left",
+        cx,
+    );
+
+    // Mid-animation col_anims on col-right (narrow 14px + 3px pad + 3px gap = 20px):
+    // p1#frame receives 44 - 20 = 24px right clearance with zero JS re-run.
+    let before_anim_rc = slot_render_count(&view, "p1#frame", cx);
+    view.update_in(cx, |app, _window, cx| {
+        app.col_anims.insert(
+            "col-right".into(),
+            super::ColAnim {
+                from: 14.0,
+                to: 14.0,
+                target_px: 180.0,
+                start: std::time::Instant::now(),
+                duration_ms: 10_000.0,
+                hide_on_finish: false,
+            },
+        );
+        cx.notify();
+    });
+    check(
+        "p1",
+        (73.0, 24.0),
+        "mid-animation spillover into p1#frame",
+        cx,
+    );
+    assert_eq!(
+        slot_render_count(&view, "p1#frame", cx),
+        before_anim_rc,
+        "mid-animation pane header inset must not re-run QuickJS"
+    );
+    view.update_in(cx, |app, _window, cx| {
+        app.col_anims.remove("col-right");
+        cx.notify();
+    });
+
+    // Hide col-right again and test horizontal + vertical BSP splits.
+    run("layout.hide", json!({ "id": "col-right" }), cx);
+    split("p1", super::Axis::Row, "p2", "t2", cx);
+    check(
+        "p1",
+        (73.0, 8.0),
+        "hsplit left pane keeps safe_left only",
+        cx,
+    );
+    check(
+        "p2",
+        (6.0, 41.0),
+        "hsplit right pane gets safe_right only",
+        cx,
+    );
+
+    split("p2", super::Axis::Column, "p3", "t3", cx);
+    check("p1", (73.0, 8.0), "vsplit top-left pane unchanged", cx);
+    check(
+        "p2",
+        (6.0, 41.0),
+        "vsplit top-right pane keeps safe_right",
+        cx,
+    );
+    check(
+        "p3",
+        (6.0, 8.0),
+        "vsplit bottom-right pane gets zero inset",
+        cx,
+    );
+
+    // Zoom lower-row pane p3 -> receives both safe_left and safe_right.
+    run("pane.zoom", json!({ "pane": "p3" }), cx);
+    check("p3", (73.0, 41.0), "zoomed pane gets both edge insets", cx);
+
+    // Showing workbench-header above main-stage covers p3#frame and clears both insets.
+    run("layout.show", json!({ "id": "workbench-header" }), cx);
+    assert_slot_insets(
+        &view,
+        "workbench-header",
+        (0x1010aa, 0x10aa10),
+        (73.0, 41.0),
+        "covering workbench-header takes both insets",
+        cx,
+    );
+    check(
+        "p3",
+        (6.0, 8.0),
+        "covered pane header clears both insets",
+        cx,
+    );
+
+    run("layout.hide", json!({ "id": "workbench-header" }), cx);
+    check(
+        "p3",
+        (73.0, 41.0),
+        "uncovered zoomed pane regains insets",
+        cx,
+    );
+
+    // Bottom pane headers receive zero safe_left and zero safe_right (zoomed and split).
+    let mut bottom = layout;
+    bottom["children"][0]["children"][0]["hidden"] = json!(true);
+    bottom["children"][0]["children"][2]["hidden"] = json!(true);
+    bottom["children"][0]["children"][1]["children"][1]["content"]["pane"]["header"]["position"] =
+        json!("bottom");
+    run("layout.set", json!({ "layout": bottom }), cx);
+    check(
+        "p3",
+        (6.0, 8.0),
+        "zoomed bottom pane header gets zero inset",
+        cx,
+    );
+
+    run("pane.zoom", json!({ "pane": "p3" }), cx);
+    for pane in ["p1", "p2", "p3"] {
+        check(pane, (6.0, 8.0), &format!("split bottom header {pane}"), cx);
+    }
+}
+
+#[test]
+fn pane_header_safe_right_follows_pane_stack_tabs_and_nested_rows() {
+    in_own_process("pane_header_safe_right_stack_and_nested");
+}
+
+#[gpui::test]
+fn pane_header_safe_right_stack_and_nested(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+
+    if !running_alone("pane_header_safe_right_stack_and_nested") {
+        return;
+    }
+
+    let layout = json!({
+        "id": "root",
+        "type": "row",
+        "padding": 3,
+        "titlebar": "none",
+        "safe_left": { "px": 76, "macos": 76 },
+        "safe_right": { "px": 113, "macos": 113 },
+        "children": [
+            {
+                "id": "col-main",
+                "type": "column",
+                "padding": 6,
+                "children": [
+                    {
+                        "id": "stage-row",
+                        "type": "row",
+                        "gap": 5,
+                        "divider": { "width": 2 },
+                        "children": [
+                            {
+                                "id": "main-stage",
+                                "type": "block",
+                                "content": {
+                                    "tab": "active",
+                                    "pane": {
+                                        "lone": true,
+                                        "gap": 6,
+                                        "header": {
+                                            "content": {
+                                                "mod": "sr-probe",
+                                                "props": { "leftColor": "#0088ff", "rightColor": "#ff1155" }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "id": "right-nav",
+                                "type": "block",
+                                "size": { "px": 36 },
+                                "min": 40,
+                                "content": {
+                                    "mod": "sr-probe",
+                                    "props": { "leftColor": "#22aa66", "rightColor": "#cc3399" }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+
+    let (view, cx) = open_window(cx, "sr-probe", SAFE_RIGHT_PROBE, layout);
+    add_header_test_tab(&view, cx);
+    cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(360.)));
+
+    // root pad 3 + col-main pad 6 + right-nav (min 40) + sep (5 + 2) = 56 => 113 - 56 = 57px.
+    // safe_left stays 76 - 3 = 73px (leftmost child in stage-row).
+    assert_slot_insets(
+        &view,
+        "p1",
+        (0x0088ff, 0xff1155),
+        (73.0, 57.0),
+        "nested row reduces pane header safe_right by rightward sibling",
+        cx,
+    );
+
+    // Hide right-nav => right clearance rises to 113 - 3 - 6 = 104px.
+    view.update_in(cx, |app, window, cx| {
+        app.run("layout.hide", json!({ "id": "right-nav" }), window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "p1",
+        (0x0088ff, 0xff1155),
+        (73.0, 104.0),
+        "hiding rightward sibling restores full column-padded safe_right",
+        cx,
+    );
+
+    // Split horizontally into [p1, p2] and stack p3 onto p2 in the top-right slot.
+    view.update_in(cx, |this, window, cx| {
+        let tab = this.model.tab_mut("tab").unwrap();
+        assert!(tab.root.split(
+            "p1",
+            super::Axis::Row,
+            crate::model::pane("p2", "t2"),
+            "row".into()
+        ));
+        this.model
+            .add_pane_tab("p2", crate::model::pane("p3", "t3"), false)
+            .unwrap();
+        this.sync(window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "p1",
+        (0x0088ff, 0xff1155),
+        (73.0, 8.0),
+        "left split keeps safe_left only",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "p2",
+        (0x0088ff, 0xff1155),
+        (6.0, 104.0),
+        "active top-right pane stack tab gets full safe_right",
+        cx,
+    );
+
+    // Switch active tab in the top-right pane stack from p2 -> p3.
+    view.update_in(cx, |this, window, cx| {
+        this.run("pane.tab.next", json!({ "pane": "p2" }), window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "p1",
+        (0x0088ff, 0xff1155),
+        (73.0, 8.0),
+        "left split unaffected by right stack tab switch",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "p3",
+        (0x0088ff, 0xff1155),
+        (6.0, 104.0),
+        "newly active top-right stack tab inherits safe_right immediately",
+        cx,
+    );
+}

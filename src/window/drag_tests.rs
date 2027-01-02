@@ -1517,6 +1517,78 @@ fn only_visible_top_edge_reaches_a_pane_header() {
 }
 
 #[test]
+fn only_visible_top_right_edge_reaches_a_pane_header() {
+    use super::top_edge_right_offset_in_column;
+    use crate::layout::Node;
+    use serde_json::json;
+
+    let mut layout = json!({
+        "id": "col-main", "type": "column", "children": [
+            { "id": "workbench-header", "type": "block", "content": { "mod": "header" } },
+            { "id": "stack", "type": "stack", "active": "top-row", "children": [
+                { "id": "inactive", "type": "block", "content": { "tab": "active" } },
+                { "id": "top-row", "type": "row", "gap": 5, "divider": { "width": 2 }, "children": [
+                    { "id": "main-stage", "type": "block", "content": { "tab": "active" } },
+                    { "id": "mid-stage", "type": "block", "content": { "tab": "active" } },
+                    { "id": "hidden-right", "type": "block", "hidden": true, "content": { "mod": "hidden" } },
+                    { "id": "far-right", "type": "block", "content": { "mod": "aside" } }
+                ] }
+            ] }
+        ]
+    });
+    let root = |value| serde_json::from_value::<Node>(value).unwrap();
+    let width_of = |node: &Node| match node.id.as_str() {
+        "mid-stage" => 30.0,
+        "far-right" => 40.0,
+        _ => 50.0,
+    };
+    let offset = |node: &Node, id: &str, zoom: f32| {
+        top_edge_right_offset_in_column(node, id, zoom, &width_of)
+    };
+
+    // Visible vertical sibling above blocks the top edge.
+    assert_eq!(offset(&root(layout.clone()), "main-stage", 1.0), None);
+    assert_eq!(offset(&root(layout.clone()), "mid-stage", 1.0), None);
+
+    // Hiding the top sibling exposes the nested row; only visible rightward siblings count.
+    layout["children"][0]["hidden"] = json!(true);
+    let visible = root(layout.clone());
+    assert_eq!(offset(&visible, "far-right", 1.0), Some(0.0));
+    assert_eq!(offset(&visible, "mid-stage", 1.0), Some(47.0));
+    assert_eq!(offset(&visible, "main-stage", 1.0), Some(84.0));
+    assert_eq!(offset(&visible, "inactive", 1.0), None);
+    assert_eq!(offset(&visible, "workbench-header", 1.0), None);
+    assert_eq!(offset(&visible, "hidden-right", 1.0), None);
+
+    // Horizontal padding along the path scales with display zoom.
+    let mut padded = layout.clone();
+    padded["padding"] = json!(6);
+    padded["children"][1]["children"][1]["padding"] = json!(4);
+    padded["children"][1]["children"][1]["children"][0]["padding"] = json!(2);
+    let padded_node = root(padded);
+    assert_eq!(offset(&padded_node, "mid-stage", 1.25), Some(61.25));
+    assert_eq!(offset(&padded_node, "main-stage", 1.25), Some(102.5));
+
+    // Non-overlay top stack header covers the top edge; overlay and bottom headers do not.
+    layout["children"][1]["header"] = json!({ "content": "tabs" });
+    assert_eq!(offset(&root(layout.clone()), "main-stage", 1.0), None);
+    assert_eq!(offset(&root(layout.clone()), "mid-stage", 1.0), None);
+
+    layout["children"][1]["header"]["reveal"] = json!("hover");
+    assert_eq!(offset(&root(layout.clone()), "mid-stage", 1.0), Some(47.0));
+
+    layout["children"][1]["header"]["reveal"] = json!("focus");
+    assert_eq!(offset(&root(layout.clone()), "mid-stage", 1.0), Some(47.0));
+
+    layout["children"][1]["header"] = json!({ "content": "tabs", "position": "bottom" });
+    assert_eq!(offset(&root(layout.clone()), "mid-stage", 1.0), Some(47.0));
+
+    // Hidden root column never exposes a top-edge target.
+    layout["hidden"] = json!(true);
+    assert_eq!(offset(&root(layout), "mid-stage", 1.0), None);
+}
+
+#[test]
 fn pane_safe_left_insets_follow_the_shown_bsp_top_edge() {
     use super::compute_pane_safe_left_insets;
     use crate::layout::{Axis, Node};
@@ -1580,5 +1652,160 @@ fn pane_safe_left_insets_follow_the_shown_bsp_top_edge() {
     assert_eq!(
         insets(tab.shown(), &tab.root, &[]),
         expected(&[("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 110.0)]),
+    );
+}
+
+#[test]
+fn pane_safe_right_insets_follow_the_shown_bsp_top_edge() {
+    use super::{compute_pane_safe_right_insets, compute_tab_pane_safe_right_insets};
+    use crate::layout::{Axis, Node, PaneFrame};
+    use crate::model::{Tab, pane};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    let a = pane("a", "term-a");
+    let b = pane("b", "term-b");
+    let c = pane("c", "term-c");
+    let d = pane("d", "term-d");
+    let e = pane("e", "term-e");
+    let row = Node::container("row", Axis::Row, vec![a.clone(), b.clone()]);
+    let column = Node::container("column", Axis::Column, vec![a.clone(), c.clone()]);
+    let grid = Node::container(
+        "grid",
+        Axis::Row,
+        vec![
+            column.clone(),
+            Node::container("right", Axis::Column, vec![b.clone(), d]),
+        ],
+    );
+    let insets = |shown: &Node, root: &Node, col_inset: f32, widths: &[(&str, f32)]| {
+        let widths = widths
+            .iter()
+            .map(|(id, width)| (id.to_string(), *width))
+            .collect();
+        compute_pane_safe_right_insets(shown, &root.panes(), col_inset, 6.0, &widths)
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    };
+    let expected = |pairs: &[(&str, f32)]| {
+        pairs
+            .iter()
+            .map(|(id, width)| (id.to_string(), *width))
+            .collect::<HashMap<_, _>>()
+    };
+
+    // Single pane on top edge receives full clearance.
+    assert_eq!(insets(&a, &a, 44.0, &[]), expected(&[("a", 44.0)]));
+
+    // Wide rightmost pane absorbs full clearance; leftward pane receives zero.
+    assert_eq!(
+        insets(&row, &row, 44.0, &[("b", 200.0)]),
+        expected(&[("a", 0.0), ("b", 44.0)])
+    );
+
+    // Narrow rightmost pane (20px + 6px gap = 26px) spills 18px leftward to `a`.
+    assert_eq!(
+        insets(&row, &row, 44.0, &[("b", 20.0)]),
+        expected(&[("a", 18.0), ("b", 44.0)])
+    );
+
+    // Before first measurement, fallback width prevents premature spillover to `a`.
+    assert_eq!(
+        insets(&row, &row, 44.0, &[]),
+        expected(&[("a", 0.0), ("b", 44.0)])
+    );
+
+    // Vertical split: only the top-row pane gets clearance; lower-row pane gets zero.
+    assert_eq!(
+        insets(&column, &column, 44.0, &[]),
+        expected(&[("a", 44.0), ("c", 0.0)])
+    );
+
+    // 2x2 grid: top-rightmost `b` gets full clearance; narrow right column spills to `a` only;
+    // lower-row `c` and `d` always receive zero.
+    assert_eq!(
+        insets(&grid, &grid, 44.0, &[("right", 200.0)]),
+        expected(&[("a", 0.0), ("b", 44.0), ("c", 0.0), ("d", 0.0)])
+    );
+    assert_eq!(
+        insets(&grid, &grid, 44.0, &[("right", 20.0)]),
+        expected(&[("a", 18.0), ("b", 44.0), ("c", 0.0), ("d", 0.0)])
+    );
+
+    // Non-positive or non-finite clearance produces zero on all panes.
+    assert_eq!(
+        insets(&row, &row, 0.0, &[("b", 20.0)]),
+        expected(&[("a", 0.0), ("b", 0.0)])
+    );
+    assert_eq!(
+        insets(&row, &row, f32::NAN, &[("b", 20.0)]),
+        expected(&[("a", 0.0), ("b", 0.0)])
+    );
+
+    // Pane stack in the top-right slot routes clearance strictly to its active tab.
+    let mut stack_tab = Tab::new("tab-stack", "", "a", "term-a");
+    stack_tab.root = row.clone();
+    stack_tab
+        .root
+        .add_pane_tab("b", e, "stack-right".into(), false)
+        .expect("pane stack created on b");
+    assert_eq!(
+        insets(stack_tab.shown(), &stack_tab.root, 44.0, &[("stack-right", 200.0)]),
+        expected(&[("a", 0.0), ("b", 44.0), ("e", 0.0)])
+    );
+    stack_tab.root.activate_path("e");
+    assert_eq!(
+        insets(stack_tab.shown(), &stack_tab.root, 44.0, &[("stack-right", 200.0)]),
+        expected(&[("a", 0.0), ("b", 0.0), ("e", 44.0)])
+    );
+
+    // Zoomed lower-row pane receives full clearance while other panes receive zero.
+    let mut tab = Tab::new("tab", "", "a", "term-a");
+    tab.root = grid;
+    tab.zoomed = Some("c".into());
+    assert_eq!(
+        insets(tab.shown(), &tab.root, 44.0, &[]),
+        expected(&[("a", 0.0), ("b", 0.0), ("c", 44.0), ("d", 0.0)])
+    );
+
+    // Bottom pane headers and covered contexts receive zero clearance on every pane.
+    let top_frame: PaneFrame = serde_json::from_value(json!({
+        "lone": true,
+        "gap": 6,
+        "header": { "position": "top", "content": { "mod": "pane" } }
+    }))
+    .unwrap();
+    let bottom_frame: PaneFrame = serde_json::from_value(json!({
+        "lone": true,
+        "gap": 6,
+        "header": { "position": "bottom", "content": { "mod": "pane" } }
+    }))
+    .unwrap();
+    let empty_widths = HashMap::new();
+    let top_result: HashMap<_, _> =
+        compute_tab_pane_safe_right_insets(&tab, Some((&top_frame, 44.0)), 1.0, &empty_widths)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        top_result,
+        expected(&[("a", 0.0), ("b", 0.0), ("c", 44.0), ("d", 0.0)])
+    );
+
+    let bottom_result: HashMap<_, _> =
+        compute_tab_pane_safe_right_insets(&tab, Some((&bottom_frame, 44.0)), 1.0, &empty_widths)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        bottom_result,
+        expected(&[("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 0.0)])
+    );
+
+    let covered_result: HashMap<_, _> =
+        compute_tab_pane_safe_right_insets(&tab, None, 1.0, &empty_widths)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        covered_result,
+        expected(&[("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 0.0)])
     );
 }

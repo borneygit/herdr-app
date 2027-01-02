@@ -789,26 +789,37 @@ fn collect_top_edge_safe_right_slots(
     }
 }
 
-fn top_edge_offset_in_column(
+fn top_edge_offset_in_column_for_edge(
     col: &Node,
     target_id: &str,
     zoom: f32,
     width_px: &impl Fn(&Node) -> f32,
+    edge: SafeEdge,
 ) -> Option<f32> {
     if col.hidden {
         return None;
     }
+    let pad_x = match edge {
+        SafeEdge::Left => 0.0,
+        SafeEdge::Right => col.padding.map_or(0.0, |p| p.axes().1) * zoom,
+    };
     if col.id == target_id {
-        return Some(0.0);
+        return Some(pad_x);
     }
-    let offset = |child| top_edge_offset_in_column(child, target_id, zoom, width_px);
+    let offset = |child| top_edge_offset_in_column_for_edge(child, target_id, zoom, width_px, edge);
     match &col.kind {
-        Kind::Column { children } => children.iter().find(|child| !child.hidden).and_then(offset),
+        Kind::Column { children } => children
+            .iter()
+            .find(|child| !child.hidden)
+            .and_then(offset)
+            .map(|child_offset| pad_x + child_offset),
         Kind::Stack { header, .. } => {
             if header.as_ref().is_some_and(|h| !h.bottom() && !h.overlay()) {
                 return None;
             }
-            col.active_child().and_then(offset)
+            col.active_child()
+                .and_then(offset)
+                .map(|child_offset| pad_x + child_offset)
         }
         Kind::Row { children } => {
             let (index, child_offset) = children
@@ -816,68 +827,123 @@ fn top_edge_offset_in_column(
                 .enumerate()
                 .find_map(|(index, child)| offset(child).map(|x| (index, x)))?;
             let separator = pane_size::separator_width(col, None) * zoom;
-            let preceding_width: f32 = children[..index]
+            let siblings = match edge {
+                SafeEdge::Left => &children[..index],
+                SafeEdge::Right => &children[index + 1..],
+            };
+            let sibling_width: f32 = siblings
                 .iter()
                 .filter(|child| !child.hidden)
                 .map(|child| width_px(child) + separator)
                 .sum();
-            Some(preceding_width + child_offset)
+            Some(pad_x + sibling_width + child_offset)
         }
         Kind::Block { .. } => None,
     }
 }
 
-fn compute_pane_safe_left_insets(
+#[cfg(test)]
+fn top_edge_offset_in_column(
+    col: &Node,
+    target_id: &str,
+    zoom: f32,
+    width_px: &impl Fn(&Node) -> f32,
+) -> Option<f32> {
+    top_edge_offset_in_column_for_edge(col, target_id, zoom, width_px, SafeEdge::Left)
+}
+
+#[cfg(test)]
+fn top_edge_right_offset_in_column(
+    col: &Node,
+    target_id: &str,
+    zoom: f32,
+    width_px: &impl Fn(&Node) -> f32,
+) -> Option<f32> {
+    top_edge_offset_in_column_for_edge(col, target_id, zoom, width_px, SafeEdge::Right)
+}
+
+fn compute_pane_safe_edge_insets(
     shown: &Node,
     all_panes: &[&Node],
     col_inset: f32,
     gap_px: f32,
     pane_widths: &HashMap<String, f32>,
+    edge: SafeEdge,
 ) -> Vec<(String, f32)> {
+    if !col_inset.is_finite() || col_inset <= 0.0 {
+        return all_panes.iter().map(|p| (p.id.clone(), 0.0)).collect();
+    }
+
     fn collect_top_insets(
         node: &Node,
-        left_offset_px: f32,
+        edge_offset_px: f32,
         col_inset: f32,
         gap_px: f32,
         pane_widths: &HashMap<String, f32>,
+        edge: SafeEdge,
         top_insets: &mut HashMap<String, f32>,
     ) {
+        if node.hidden {
+            return;
+        }
         match &node.kind {
             Kind::Block { .. } => {
-                top_insets.insert(node.id.clone(), (col_inset - left_offset_px).max(0.0));
+                top_insets.insert(node.id.clone(), (col_inset - edge_offset_px).max(0.0));
             }
             Kind::Column { children } => {
                 if let Some(child) = children.iter().find(|child| !child.hidden) {
                     collect_top_insets(
                         child,
-                        left_offset_px,
+                        edge_offset_px,
                         col_inset,
                         gap_px,
                         pane_widths,
+                        edge,
                         top_insets,
                     );
                 }
             }
             Kind::Row { children } => {
-                let mut cur_x = left_offset_px;
-                for child in children.iter().filter(|child| !child.hidden) {
-                    collect_top_insets(child, cur_x, col_inset, gap_px, pane_widths, top_insets);
-                    // Before the first measurement, only the leftmost pane needs clearance.
-                    cur_x += pane_widths
+                let mut cur_offset = edge_offset_px;
+                let mut visit = |child: &Node| {
+                    collect_top_insets(
+                        child,
+                        cur_offset,
+                        col_inset,
+                        gap_px,
+                        pane_widths,
+                        edge,
+                        top_insets,
+                    );
+                    // Before the first measurement, only the edge-most pane needs clearance.
+                    cur_offset += pane_widths
                         .get(&child.id)
                         .copied()
                         .unwrap_or(col_inset.max(1.0))
                         + gap_px;
+                };
+                match edge {
+                    SafeEdge::Left => {
+                        for child in children.iter().filter(|child| !child.hidden) {
+                            visit(child);
+                        }
+                    }
+                    SafeEdge::Right => {
+                        for child in children.iter().rev().filter(|child| !child.hidden) {
+                            visit(child);
+                        }
+                    }
                 }
             }
             Kind::Stack { .. } => {
                 if let Some(child) = node.active_child() {
                     collect_top_insets(
                         child,
-                        left_offset_px,
+                        edge_offset_px,
                         col_inset,
                         gap_px,
                         pane_widths,
+                        edge,
                         top_insets,
                     );
                 }
@@ -886,11 +952,62 @@ fn compute_pane_safe_left_insets(
     }
 
     let mut top_insets = HashMap::new();
-    collect_top_insets(shown, 0.0, col_inset, gap_px, pane_widths, &mut top_insets);
+    collect_top_insets(shown, 0.0, col_inset, gap_px, pane_widths, edge, &mut top_insets);
     all_panes
         .iter()
         .map(|p| (p.id.clone(), top_insets.get(&p.id).copied().unwrap_or(0.0)))
         .collect()
+}
+
+fn compute_tab_pane_safe_edge_insets(
+    tab: &Tab,
+    top_frame: Option<(&PaneFrame, f32)>,
+    zoom: f32,
+    pane_widths: &HashMap<String, f32>,
+    edge: SafeEdge,
+) -> Vec<(String, f32)> {
+    let all_panes = tab.root.panes();
+    if let Some((frame, inset)) = top_frame
+        && frame.header.as_ref().is_some_and(|h| !h.bottom())
+        && pane_size::TabFrame::for_tab(frame, tab).is_some()
+    {
+        let gap_px = pane_size::separator_width(&tab.root, Some(frame)) * zoom;
+        compute_pane_safe_edge_insets(tab.shown(), &all_panes, inset, gap_px, pane_widths, edge)
+    } else {
+        all_panes.iter().map(|p| (p.id.clone(), 0.0)).collect()
+    }
+}
+
+#[cfg(test)]
+fn compute_pane_safe_left_insets(
+    shown: &Node,
+    all_panes: &[&Node],
+    col_inset: f32,
+    gap_px: f32,
+    pane_widths: &HashMap<String, f32>,
+) -> Vec<(String, f32)> {
+    compute_pane_safe_edge_insets(shown, all_panes, col_inset, gap_px, pane_widths, SafeEdge::Left)
+}
+
+#[cfg(test)]
+fn compute_pane_safe_right_insets(
+    shown: &Node,
+    all_panes: &[&Node],
+    col_inset: f32,
+    gap_px: f32,
+    pane_widths: &HashMap<String, f32>,
+) -> Vec<(String, f32)> {
+    compute_pane_safe_edge_insets(shown, all_panes, col_inset, gap_px, pane_widths, SafeEdge::Right)
+}
+
+#[cfg(test)]
+fn compute_tab_pane_safe_right_insets(
+    tab: &Tab,
+    top_frame: Option<(&PaneFrame, f32)>,
+    zoom: f32,
+    pane_widths: &HashMap<String, f32>,
+) -> Vec<(String, f32)> {
+    compute_tab_pane_safe_edge_insets(tab, top_frame, zoom, pane_widths, SafeEdge::Right)
 }
 
 fn snap_px_detent(val: f32, detents: &[f32], lo: f32, hi: f32, alt_held: bool) -> (f32, bool) {
@@ -7326,7 +7443,13 @@ impl AppWindow {
                 continue;
             };
             if let Some((context, frame)) = pane_context
-                && let Some(offset) = top_edge_offset_in_column(col, &context.id, zoom, &width_px)
+                && let Some(offset) = top_edge_offset_in_column_for_edge(
+                    col,
+                    &context.id,
+                    zoom,
+                    &width_px,
+                    SafeEdge::Left,
+                )
             {
                 top_frame = Some((frame, (inset - offset).max(0.0)));
             }
@@ -7348,7 +7471,7 @@ impl AppWindow {
                 }
             }
         }
-        self.sync_pane_safe_left_insets(top_frame, zoom, cx);
+        self.sync_pane_safe_edge_insets(top_frame, zoom, SafeEdge::Left, cx);
     }
 
     fn sync_safe_right_insets(&self, cx: &mut Context<Self>) {
@@ -7369,12 +7492,26 @@ impl AppWindow {
         let measurements = self.row_safe_measurements(children);
         let insets =
             compute_safe_edge_insets(root, clearance, zoom, &measurements, SafeEdge::Right);
+        let pane_context = self.pane_context();
         let width_px = |child: &Node| self.safe_col_width(child, zoom);
+        let mut top_frame = None;
         let mut slot_insets = HashMap::new();
         for (col_id, inset) in insets {
-            if let Some(col) = children.iter().find(|c| c.id == col_id) {
-                collect_top_edge_safe_right_slots(col, inset, zoom, &width_px, &mut slot_insets);
+            let Some(col) = children.iter().find(|c| c.id == col_id) else {
+                continue;
+            };
+            if let Some((context, frame)) = pane_context
+                && let Some(offset) = top_edge_offset_in_column_for_edge(
+                    col,
+                    &context.id,
+                    zoom,
+                    &width_px,
+                    SafeEdge::Right,
+                )
+            {
+                top_frame = Some((frame, (inset - offset).max(0.0)));
             }
+            collect_top_edge_safe_right_slots(col, inset, zoom, &width_px, &mut slot_insets);
         }
         for (slot, copy) in &self.copies {
             if slot.ends_with("#frame") {
@@ -7385,44 +7522,46 @@ impl AppWindow {
                 shell_root.update(cx, |r, cx| r.set_safe_right_inset(inset, cx));
             }
         }
+        self.sync_pane_safe_edge_insets(top_frame, zoom, SafeEdge::Right, cx);
     }
 
-    fn sync_pane_safe_left_insets(
+    fn sync_pane_safe_edge_insets(
         &self,
         top_frame: Option<(&PaneFrame, f32)>,
         zoom: f32,
+        edge: SafeEdge,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.model.active_tab() else {
-            return;
-        };
-        let all_panes = tab.root.panes();
-        let pane_insets = if let Some((frame, inset)) = top_frame
-            && frame.header.as_ref().is_some_and(|h| !h.bottom())
-            && pane_size::TabFrame::for_tab(frame, tab).is_some()
+        let pane_insets: HashMap<String, f32> = if let Some(tab) = self.model.active_tab()
+            && top_frame.is_some()
         {
-            let shown = tab.shown();
-            let bounds = self.bounds.borrow();
-            let pane_widths = shown
-                .walk()
+            let pane_widths = {
+                let bounds = self.bounds.borrow();
+                tab.shown()
+                    .walk()
+                    .into_iter()
+                    .filter_map(|node| {
+                        let width = bounds.get(&node.id)?.size.width;
+                        Some((node.id.clone(), f32::from(width)))
+                    })
+                    .collect()
+            };
+            compute_tab_pane_safe_edge_insets(tab, top_frame, zoom, &pane_widths, edge)
                 .into_iter()
-                .filter_map(|node| {
-                    let width = bounds.get(&node.id)?.size.width;
-                    Some((node.id.clone(), f32::from(width)))
-                })
-                .collect();
-            let gap_px = pane_size::separator_width(&tab.root, Some(frame)) * zoom;
-            compute_pane_safe_left_insets(shown, &all_panes, inset, gap_px, &pane_widths)
+                .collect()
         } else {
-            all_panes.iter().map(|p| (p.id.clone(), 0.0)).collect()
+            HashMap::new()
         };
-        for (pane_id, pane_inset) in pane_insets {
-            if let Some(shell_root) = self
-                .copies
-                .get(&format!("{pane_id}#frame"))
-                .and_then(|c| c.root.as_ref())
-            {
-                shell_root.update(cx, |r, cx| r.set_safe_left_inset(pane_inset, cx));
+        for (slot, copy) in &self.copies {
+            let Some(pane_id) = slot.strip_suffix("#frame") else {
+                continue;
+            };
+            if let Some(shell_root) = copy.root.as_ref() {
+                let pane_inset = pane_insets.get(pane_id).copied().unwrap_or(0.0);
+                shell_root.update(cx, |r, cx| match edge {
+                    SafeEdge::Left => r.set_safe_left_inset(pane_inset, cx),
+                    SafeEdge::Right => r.set_safe_right_inset(pane_inset, cx),
+                });
             }
         }
     }
