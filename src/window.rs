@@ -652,6 +652,55 @@ enum SafeEdge {
     Right,
 }
 
+impl SafeEdge {
+    fn clearance(self, root: &Node) -> f32 {
+        let inset = match self {
+            Self::Left => root.safe_left,
+            Self::Right => root.safe_right,
+        };
+        inset.map_or(0.0, |s| s.clearance(cfg!(target_os = "macos")))
+    }
+
+    fn set_inset(self, shell_root: &mut ShellRoot, inset: f32, cx: &mut Context<ShellRoot>) {
+        match self {
+            Self::Left => shell_root.set_safe_left_inset(inset, cx),
+            Self::Right => shell_root.set_safe_right_inset(inset, cx),
+        }
+    }
+
+    fn for_each_visible<'a>(self, nodes: &'a [Node], mut visit: impl FnMut(&'a Node)) {
+        match self {
+            Self::Left => {
+                for node in nodes.iter().filter(|n| !n.hidden) {
+                    visit(node);
+                }
+            }
+            Self::Right => {
+                for node in nodes.iter().rev().filter(|n| !n.hidden) {
+                    visit(node);
+                }
+            }
+        }
+    }
+
+    fn siblings_towards_edge(self, children: &[Node], index: usize) -> &[Node] {
+        match self {
+            Self::Left => &children[..index],
+            Self::Right => &children[index + 1..],
+        }
+    }
+
+    /// Horizontal padding subtracted along the column path toward `target_id`.
+    /// `SafeEdge::Left` stays `0.0` to preserve existing `safe_left` offsets;
+    /// `SafeEdge::Right` matches `collect_top_edge_safe_right_slots`.
+    fn column_pad_x(self, node: &Node, zoom: f32) -> f32 {
+        match self {
+            Self::Left => 0.0,
+            Self::Right => node.padding.map_or(0.0, |p| p.axes().1) * zoom,
+        }
+    }
+}
+
 struct RowSafeMeasurements {
     anim_widths: HashMap<String, f32>,
     effective_mins: HashMap<String, f32>,
@@ -678,7 +727,7 @@ fn compute_safe_edge_insets(
     let mut offset_px = (outer_pad_x + row.padding.map_or(0.0, |p| p.axes().1)) * zoom;
     let sep_w = pane_size::separator_width(row, None) * zoom;
     let mut out = Vec::with_capacity(visible.len());
-    let mut walk = |child: &Node| {
+    edge.for_each_visible(children, |child| {
         let inset = (clearance - offset_px).max(0.0);
         out.push((child.id.clone(), inset));
         let col_w = safe_col_width_px(
@@ -689,19 +738,9 @@ fn compute_safe_edge_insets(
             measurements.measured_widths.get(&child.id).copied(),
         );
         offset_px += col_w + sep_w;
-    };
-    match edge {
-        SafeEdge::Right => {
-            for child in visible.into_iter().rev() {
-                walk(child);
-            }
-            out.reverse();
-        }
-        SafeEdge::Left => {
-            for child in visible {
-                walk(child);
-            }
-        }
+    });
+    if matches!(edge, SafeEdge::Right) {
+        out.reverse();
     }
     out
 }
@@ -799,10 +838,7 @@ fn top_edge_offset_in_column_for_edge(
     if col.hidden {
         return None;
     }
-    let pad_x = match edge {
-        SafeEdge::Left => 0.0,
-        SafeEdge::Right => col.padding.map_or(0.0, |p| p.axes().1) * zoom,
-    };
+    let pad_x = edge.column_pad_x(col, zoom);
     if col.id == target_id {
         return Some(pad_x);
     }
@@ -827,11 +863,8 @@ fn top_edge_offset_in_column_for_edge(
                 .enumerate()
                 .find_map(|(index, child)| offset(child).map(|x| (index, x)))?;
             let separator = pane_size::separator_width(col, None) * zoom;
-            let siblings = match edge {
-                SafeEdge::Left => &children[..index],
-                SafeEdge::Right => &children[index + 1..],
-            };
-            let sibling_width: f32 = siblings
+            let sibling_width: f32 = edge
+                .siblings_towards_edge(children, index)
                 .iter()
                 .filter(|child| !child.hidden)
                 .map(|child| width_px(child) + separator)
@@ -852,16 +885,6 @@ fn top_edge_offset_in_column(
     top_edge_offset_in_column_for_edge(col, target_id, zoom, width_px, SafeEdge::Left)
 }
 
-#[cfg(test)]
-fn top_edge_right_offset_in_column(
-    col: &Node,
-    target_id: &str,
-    zoom: f32,
-    width_px: &impl Fn(&Node) -> f32,
-) -> Option<f32> {
-    top_edge_offset_in_column_for_edge(col, target_id, zoom, width_px, SafeEdge::Right)
-}
-
 fn compute_pane_safe_edge_insets(
     shown: &Node,
     all_panes: &[&Node],
@@ -874,88 +897,63 @@ fn compute_pane_safe_edge_insets(
         return all_panes.iter().map(|p| (p.id.clone(), 0.0)).collect();
     }
 
-    fn collect_top_insets(
-        node: &Node,
-        edge_offset_px: f32,
+    struct PaneInsetWalk<'a> {
         col_inset: f32,
         gap_px: f32,
-        pane_widths: &HashMap<String, f32>,
+        pane_widths: &'a HashMap<String, f32>,
         edge: SafeEdge,
-        top_insets: &mut HashMap<String, f32>,
-    ) {
-        if node.hidden {
-            return;
-        }
-        match &node.kind {
-            Kind::Block { .. } => {
-                top_insets.insert(node.id.clone(), (col_inset - edge_offset_px).max(0.0));
+        top_insets: HashMap<String, f32>,
+    }
+
+    impl PaneInsetWalk<'_> {
+        fn visit(&mut self, node: &Node, edge_offset_px: f32) {
+            if node.hidden {
+                return;
             }
-            Kind::Column { children } => {
-                if let Some(child) = children.iter().find(|child| !child.hidden) {
-                    collect_top_insets(
-                        child,
-                        edge_offset_px,
-                        col_inset,
-                        gap_px,
-                        pane_widths,
-                        edge,
-                        top_insets,
-                    );
+            match &node.kind {
+                Kind::Block { .. } => {
+                    self.top_insets
+                        .insert(node.id.clone(), (self.col_inset - edge_offset_px).max(0.0));
                 }
-            }
-            Kind::Row { children } => {
-                let mut cur_offset = edge_offset_px;
-                let mut visit = |child: &Node| {
-                    collect_top_insets(
-                        child,
-                        cur_offset,
-                        col_inset,
-                        gap_px,
-                        pane_widths,
-                        edge,
-                        top_insets,
-                    );
-                    // Before the first measurement, only the edge-most pane needs clearance.
-                    cur_offset += pane_widths
-                        .get(&child.id)
-                        .copied()
-                        .unwrap_or(col_inset.max(1.0))
-                        + gap_px;
-                };
-                match edge {
-                    SafeEdge::Left => {
-                        for child in children.iter().filter(|child| !child.hidden) {
-                            visit(child);
-                        }
-                    }
-                    SafeEdge::Right => {
-                        for child in children.iter().rev().filter(|child| !child.hidden) {
-                            visit(child);
-                        }
+                Kind::Column { children } => {
+                    if let Some(child) = children.iter().find(|child| !child.hidden) {
+                        self.visit(child, edge_offset_px);
                     }
                 }
-            }
-            Kind::Stack { .. } => {
-                if let Some(child) = node.active_child() {
-                    collect_top_insets(
-                        child,
-                        edge_offset_px,
-                        col_inset,
-                        gap_px,
-                        pane_widths,
-                        edge,
-                        top_insets,
-                    );
+                Kind::Row { children } => {
+                    let mut cur_offset = edge_offset_px;
+                    let edge = self.edge;
+                    edge.for_each_visible(children, |child| {
+                        self.visit(child, cur_offset);
+                        // Before the first measurement, only the edge-most pane needs clearance.
+                        cur_offset += self
+                            .pane_widths
+                            .get(&child.id)
+                            .copied()
+                            .unwrap_or(self.col_inset.max(1.0))
+                            + self.gap_px;
+                    });
+                }
+                Kind::Stack { .. } => {
+                    if let Some(child) = node.active_child() {
+                        self.visit(child, edge_offset_px);
+                    }
                 }
             }
         }
     }
 
-    let mut top_insets = HashMap::new();
-    collect_top_insets(shown, 0.0, col_inset, gap_px, pane_widths, edge, &mut top_insets);
+    let mut walk = PaneInsetWalk {
+        col_inset,
+        gap_px,
+        pane_widths,
+        edge,
+        top_insets: HashMap::new(),
+    };
+    walk.visit(shown, 0.0);
     all_panes
         .iter()
-        .map(|p| (p.id.clone(), top_insets.get(&p.id).copied().unwrap_or(0.0)))
+        .map(|p| (p.id.clone(), walk.top_insets.get(&p.id).copied().unwrap_or(0.0)))
         .collect()
 }
 
@@ -987,27 +985,6 @@ fn compute_pane_safe_left_insets(
     pane_widths: &HashMap<String, f32>,
 ) -> Vec<(String, f32)> {
     compute_pane_safe_edge_insets(shown, all_panes, col_inset, gap_px, pane_widths, SafeEdge::Left)
-}
-
-#[cfg(test)]
-fn compute_pane_safe_right_insets(
-    shown: &Node,
-    all_panes: &[&Node],
-    col_inset: f32,
-    gap_px: f32,
-    pane_widths: &HashMap<String, f32>,
-) -> Vec<(String, f32)> {
-    compute_pane_safe_edge_insets(shown, all_panes, col_inset, gap_px, pane_widths, SafeEdge::Right)
-}
-
-#[cfg(test)]
-fn compute_tab_pane_safe_right_insets(
-    tab: &Tab,
-    top_frame: Option<(&PaneFrame, f32)>,
-    zoom: f32,
-    pane_widths: &HashMap<String, f32>,
-) -> Vec<(String, f32)> {
-    compute_tab_pane_safe_edge_insets(tab, top_frame, zoom, pane_widths, SafeEdge::Right)
 }
 
 fn snap_px_detent(val: f32, detents: &[f32], lo: f32, hi: f32, alt_held: bool) -> (f32, bool) {
@@ -7418,70 +7395,32 @@ impl AppWindow {
         )
     }
 
-    fn sync_safe_left_insets(&self, cx: &mut Context<Self>) {
-        let root = self.shown_chrome();
-        let clearance = root
-            .safe_left
-            .map_or(0.0, |s| s.clearance(cfg!(target_os = "macos")));
-        let Some((row, _)) = top_safe_row(root) else {
-            for shell_root in self.copies.values().filter_map(|copy| copy.root.as_ref()) {
-                shell_root.update(cx, |r, cx| r.set_safe_left_inset(0.0, cx));
-            }
-            return;
-        };
-        let Kind::Row { children } = &row.kind else {
-            return;
-        };
-        let zoom = settings::zoom();
-        let measurements = self.row_safe_measurements(children);
-        let insets = compute_safe_edge_insets(root, clearance, zoom, &measurements, SafeEdge::Left);
-        let pane_context = self.pane_context();
-        let width_px = |child: &Node| self.safe_col_width(child, zoom);
-        let mut top_frame = None;
-        for (col_id, inset) in insets {
-            let Some(col) = children.iter().find(|c| c.id == col_id) else {
-                continue;
-            };
-            if let Some((context, frame)) = pane_context
-                && let Some(offset) = top_edge_offset_in_column_for_edge(
-                    col,
-                    &context.id,
-                    zoom,
-                    &width_px,
-                    SafeEdge::Left,
-                )
+    fn apply_column_safe_left_slots(&self, col: &Node, inset: f32, cx: &mut Context<Self>) {
+        for node in col.walk() {
+            if matches!(node.content(), Some(Content::Mod { .. }))
+                && let Some(shell_root) = self.copies.get(&node.id).and_then(|c| c.root.as_ref())
             {
-                top_frame = Some((frame, (inset - offset).max(0.0)));
+                shell_root.update(cx, |r, cx| r.set_safe_left_inset(inset, cx));
             }
-            for node in col.walk() {
-                if matches!(node.content(), Some(Content::Mod { .. }))
-                    && let Some(shell_root) = self.copies.get(&node.id).and_then(|c| c.root.as_ref())
-                {
+            if let Kind::Stack {
+                header: Some(crate::layout::Header { content: HeaderContent::Mod { .. }, .. }),
+                ..
+            } = &node.kind
+            {
+                let slot = format!("{}#header", node.id);
+                if let Some(shell_root) = self.copies.get(&slot).and_then(|c| c.root.as_ref()) {
                     shell_root.update(cx, |r, cx| r.set_safe_left_inset(inset, cx));
                 }
-                if let Kind::Stack {
-                    header: Some(crate::layout::Header { content: HeaderContent::Mod { .. }, .. }),
-                    ..
-                } = &node.kind
-                {
-                    let slot = format!("{}#header", node.id);
-                    if let Some(shell_root) = self.copies.get(&slot).and_then(|c| c.root.as_ref()) {
-                        shell_root.update(cx, |r, cx| r.set_safe_left_inset(inset, cx));
-                    }
-                }
             }
         }
-        self.sync_pane_safe_edge_insets(top_frame, zoom, SafeEdge::Left, cx);
     }
 
-    fn sync_safe_right_insets(&self, cx: &mut Context<Self>) {
+    fn sync_safe_edge_insets(&self, edge: SafeEdge, cx: &mut Context<Self>) {
         let root = self.shown_chrome();
-        let clearance = root
-            .safe_right
-            .map_or(0.0, |s| s.clearance(cfg!(target_os = "macos")));
+        let clearance = edge.clearance(root);
         let Some((row, _)) = top_safe_row(root) else {
             for shell_root in self.copies.values().filter_map(|copy| copy.root.as_ref()) {
-                shell_root.update(cx, |r, cx| r.set_safe_right_inset(0.0, cx));
+                shell_root.update(cx, |r, cx| edge.set_inset(r, 0.0, cx));
             }
             return;
         };
@@ -7490,39 +7429,44 @@ impl AppWindow {
         };
         let zoom = settings::zoom();
         let measurements = self.row_safe_measurements(children);
-        let insets =
-            compute_safe_edge_insets(root, clearance, zoom, &measurements, SafeEdge::Right);
+        let insets = compute_safe_edge_insets(root, clearance, zoom, &measurements, edge);
         let pane_context = self.pane_context();
         let width_px = |child: &Node| self.safe_col_width(child, zoom);
         let mut top_frame = None;
-        let mut slot_insets = HashMap::new();
+        let mut right_slot_insets = HashMap::new();
         for (col_id, inset) in insets {
             let Some(col) = children.iter().find(|c| c.id == col_id) else {
                 continue;
             };
             if let Some((context, frame)) = pane_context
-                && let Some(offset) = top_edge_offset_in_column_for_edge(
-                    col,
-                    &context.id,
-                    zoom,
-                    &width_px,
-                    SafeEdge::Right,
-                )
+                && let Some(offset) =
+                    top_edge_offset_in_column_for_edge(col, &context.id, zoom, &width_px, edge)
             {
                 top_frame = Some((frame, (inset - offset).max(0.0)));
             }
-            collect_top_edge_safe_right_slots(col, inset, zoom, &width_px, &mut slot_insets);
-        }
-        for (slot, copy) in &self.copies {
-            if slot.ends_with("#frame") {
-                continue;
+            match edge {
+                SafeEdge::Left => self.apply_column_safe_left_slots(col, inset, cx),
+                SafeEdge::Right => collect_top_edge_safe_right_slots(
+                    col,
+                    inset,
+                    zoom,
+                    &width_px,
+                    &mut right_slot_insets,
+                ),
             }
-            if let Some(shell_root) = copy.root.as_ref() {
-                let inset = slot_insets.get(slot).copied().unwrap_or(0.0);
-                shell_root.update(cx, |r, cx| r.set_safe_right_inset(inset, cx));
+        }
+        if matches!(edge, SafeEdge::Right) {
+            for (slot, copy) in &self.copies {
+                if slot.ends_with("#frame") {
+                    continue;
+                }
+                if let Some(shell_root) = copy.root.as_ref() {
+                    let inset = right_slot_insets.get(slot).copied().unwrap_or(0.0);
+                    shell_root.update(cx, |r, cx| edge.set_inset(r, inset, cx));
+                }
             }
         }
-        self.sync_pane_safe_edge_insets(top_frame, zoom, SafeEdge::Right, cx);
+        self.sync_pane_safe_edge_insets(top_frame, zoom, edge, cx);
     }
 
     fn sync_pane_safe_edge_insets(
@@ -7558,10 +7502,7 @@ impl AppWindow {
             };
             if let Some(shell_root) = copy.root.as_ref() {
                 let pane_inset = pane_insets.get(pane_id).copied().unwrap_or(0.0);
-                shell_root.update(cx, |r, cx| match edge {
-                    SafeEdge::Left => r.set_safe_left_inset(pane_inset, cx),
-                    SafeEdge::Right => r.set_safe_right_inset(pane_inset, cx),
-                });
+                shell_root.update(cx, |r, cx| edge.set_inset(r, pane_inset, cx));
             }
         }
     }
@@ -9534,8 +9475,8 @@ impl Render for AppWindow {
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
         self.tick_col_anims(window, cx);
-        self.sync_safe_left_insets(cx);
-        self.sync_safe_right_insets(cx);
+        self.sync_safe_edge_insets(SafeEdge::Left, cx);
+        self.sync_safe_edge_insets(SafeEdge::Right, cx);
         self.apply_titlebar(window);
         self.apply_blur(window);
         if mods::publish_window(self.window_json(window)) {

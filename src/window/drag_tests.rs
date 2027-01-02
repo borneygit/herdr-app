@@ -1518,7 +1518,7 @@ fn only_visible_top_edge_reaches_a_pane_header() {
 
 #[test]
 fn only_visible_top_right_edge_reaches_a_pane_header() {
-    use super::top_edge_right_offset_in_column;
+    use super::{SafeEdge, top_edge_offset_in_column_for_edge};
     use crate::layout::Node;
     use serde_json::json;
 
@@ -1543,7 +1543,7 @@ fn only_visible_top_right_edge_reaches_a_pane_header() {
         _ => 50.0,
     };
     let offset = |node: &Node, id: &str, zoom: f32| {
-        top_edge_right_offset_in_column(node, id, zoom, &width_of)
+        top_edge_offset_in_column_for_edge(node, id, zoom, &width_of, SafeEdge::Right)
     };
 
     // Visible vertical sibling above blocks the top edge.
@@ -1657,7 +1657,9 @@ fn pane_safe_left_insets_follow_the_shown_bsp_top_edge() {
 
 #[test]
 fn pane_safe_right_insets_follow_the_shown_bsp_top_edge() {
-    use super::{compute_pane_safe_right_insets, compute_tab_pane_safe_right_insets};
+    use super::{
+        SafeEdge, compute_pane_safe_edge_insets, compute_tab_pane_safe_edge_insets,
+    };
     use crate::layout::{Axis, Node, PaneFrame};
     use crate::model::{Tab, pane};
     use serde_json::json;
@@ -1683,9 +1685,16 @@ fn pane_safe_right_insets_follow_the_shown_bsp_top_edge() {
             .iter()
             .map(|(id, width)| (id.to_string(), *width))
             .collect();
-        compute_pane_safe_right_insets(shown, &root.panes(), col_inset, 6.0, &widths)
-            .into_iter()
-            .collect::<HashMap<_, _>>()
+        compute_pane_safe_edge_insets(
+            shown,
+            &root.panes(),
+            col_inset,
+            6.0,
+            &widths,
+            SafeEdge::Right,
+        )
+        .into_iter()
+        .collect::<HashMap<_, _>>()
     };
     let expected = |pairs: &[(&str, f32)]| {
         pairs
@@ -1782,30 +1791,23 @@ fn pane_safe_right_insets_follow_the_shown_bsp_top_edge() {
     }))
     .unwrap();
     let empty_widths = HashMap::new();
-    let top_result: HashMap<_, _> =
-        compute_tab_pane_safe_right_insets(&tab, Some((&top_frame, 44.0)), 1.0, &empty_widths)
+    let tab_insets = |frame: Option<(&PaneFrame, f32)>| -> HashMap<_, _> {
+        compute_tab_pane_safe_edge_insets(&tab, frame, 1.0, &empty_widths, SafeEdge::Right)
             .into_iter()
-            .collect();
+            .collect()
+    };
     assert_eq!(
-        top_result,
+        tab_insets(Some((&top_frame, 44.0))),
         expected(&[("a", 0.0), ("b", 0.0), ("c", 44.0), ("d", 0.0)])
     );
 
-    let bottom_result: HashMap<_, _> =
-        compute_tab_pane_safe_right_insets(&tab, Some((&bottom_frame, 44.0)), 1.0, &empty_widths)
-            .into_iter()
-            .collect();
     assert_eq!(
-        bottom_result,
+        tab_insets(Some((&bottom_frame, 44.0))),
         expected(&[("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 0.0)])
     );
 
-    let covered_result: HashMap<_, _> =
-        compute_tab_pane_safe_right_insets(&tab, None, 1.0, &empty_widths)
-            .into_iter()
-            .collect();
     assert_eq!(
-        covered_result,
+        tab_insets(None),
         expected(&[("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 0.0)])
     );
 }

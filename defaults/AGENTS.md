@@ -643,12 +643,12 @@ The tab block says how each pane of the shown tab is wrapped:
 - A pane header on the column's top edge can use `.safe_left_inset()` and/or
   `.safe_right_inset()` to clear pinned top-left or top-right window controls.
   Each receives the column's share of the root `safe_left` or `safe_right`
-  clearance, reduced by visible siblings on that side in nested rows and by the
-  pane's horizontal offset from that edge across the shown BSP tree
-  (left-to-right for `safe_left`, right-to-left for `safe_right`, tracking
-  active pane-stack tabs and zoomed panes). Bottom headers, contexts covered by
-  a visible header or sibling above them, and panes below the top edge get zero
-  inset.
+  clearance, reduced by visible siblings on that side in nested rows (and, for
+  `safe_right`, horizontal padding along the column path) and by the pane's
+  horizontal offset from that edge across the shown BSP tree (left-to-right for
+  `safe_left`, right-to-left for `safe_right`, tracking active pane-stack tabs
+  and zoomed panes). Bottom headers, contexts covered by a visible header or
+  sibling above them, and panes below the top edge get zero inset.
 - `lone: true` frames a tab's only pane too (default: only when split).
   Set `"focus_lone": false` in the pane frame to keep the regular border
   when the tab has one pane or a pane is zoomed. The header and the rest
