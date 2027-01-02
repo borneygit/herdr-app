@@ -270,32 +270,33 @@ impl ShellRoot {
         self.content_min_width.get()
     }
 
-    /// HERDR: updates the host-provided left clearance inset for `.safe_left_inset()`
-    /// nodes. Replays the cached snapshot with zero QuickJS execution when changed.
-    pub fn set_safe_left_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+    fn set_safe_inset(
+        cell: &Cell<f32>,
+        application: Option<&MountedApplication>,
+        inset: f32,
+        cx: &mut Context<Self>,
+    ) {
         let inset = if inset.is_finite() && inset > 0.0 { inset } else { 0.0 };
-        if (self.safe_left_inset.get() - inset).abs() <= 0.1 {
+        if (cell.get() - inset).abs() <= 0.1 {
             return;
         }
-        self.safe_left_inset.set(inset);
-        if let Some(app) = &self.application {
+        cell.set(inset);
+        if let Some(app) = application {
             app.view.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }
 
+    /// HERDR: updates the host-provided left clearance inset for `.safe_left_inset()`
+    /// nodes. Replays the cached snapshot with zero QuickJS execution when changed.
+    pub fn set_safe_left_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+        Self::set_safe_inset(&self.safe_left_inset, self.application.as_ref(), inset, cx);
+    }
+
     /// HERDR: updates the host-provided right clearance inset for `.safe_right_inset()`
     /// nodes. Replays the cached snapshot with zero QuickJS execution when changed.
     pub fn set_safe_right_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
-        let inset = if inset.is_finite() && inset > 0.0 { inset } else { 0.0 };
-        if (self.safe_right_inset.get() - inset).abs() <= 0.1 {
-            return;
-        }
-        self.safe_right_inset.set(inset);
-        if let Some(app) = &self.application {
-            app.view.update(cx, |_, cx| cx.notify());
-        }
-        cx.notify();
+        Self::set_safe_inset(&self.safe_right_inset, self.application.as_ref(), inset, cx);
     }
 
     pub(crate) fn with_application(

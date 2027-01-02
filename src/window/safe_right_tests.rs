@@ -433,3 +433,102 @@ fn safe_right_bottom_stack_header(cx: &mut gpui::TestAppContext) {
         cx,
     );
 }
+
+#[test]
+fn safe_right_nested_row_and_column_padding_distribute_right_to_left() {
+    in_own_process("safe_right_nested_row_and_padding");
+}
+
+#[gpui::test]
+fn safe_right_nested_row_and_padding(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size};
+    use serde_json::json;
+
+    if !running_alone("safe_right_nested_row_and_padding") {
+        return;
+    }
+
+    let layout = json!({
+        "id": "root",
+        "type": "row",
+        "padding": 4,
+        "titlebar": "none",
+        "safe_right": { "px": 60, "macos": 60 },
+        "children": [
+            {
+                "id": "col-main",
+                "type": "column",
+                "padding": 6,
+                "children": [
+                    {
+                        "id": "nested-row",
+                        "type": "row",
+                        "gap": 4,
+                        "children": [
+                            {
+                                "id": "nested-left",
+                                "type": "block",
+                                "content": { "mod": "sr-probe", "props": { "leftColor": "#1166aa", "rightColor": "#ee7711" } }
+                            },
+                            {
+                                "id": "nested-narrow-spacer",
+                                "type": "column",
+                                "size": { "px": 30 },
+                                "min": 30,
+                                "children": []
+                            },
+                            {
+                                "id": "nested-far-right",
+                                "type": "block",
+                                "hidden": true,
+                                "size": { "px": 120 },
+                                "min": 120,
+                                "content": { "mod": "sr-probe", "props": { "leftColor": "#22aa66", "rightColor": "#cc3399" } }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+
+    let (view, cx) = open_window(cx, "sr-probe", SAFE_RIGHT_PROBE, layout);
+    cx.simulate_resize(size(px(640.), px(360.)));
+
+    // Root pad 4 + col-main pad 6 => 50px available to nested-row.
+    // nested-narrow-spacer is 30px + 4px gap => nested-left gets 50 - 34 = 16px.
+    assert_slot_insets(
+        &view,
+        "nested-left",
+        (0x1166aa, 0xee7711),
+        (6.0, 16.0),
+        "nested left sibling receives remaining spillover after right spacer + gap",
+        cx,
+    );
+
+    // Showing a 120px right sibling absorbs the full 50px and resets nested-left to base pr(8).
+    view.update_in(cx, |app, window, cx| {
+        app.run(
+            "layout.show",
+            json!({ "id": "nested-far-right" }),
+            window,
+            cx,
+        );
+    });
+    assert_slot_insets(
+        &view,
+        "nested-far-right",
+        (0x22aa66, 0xcc3399),
+        (6.0, 50.0),
+        "wide nested right sibling receives 50px clearance after root + column padding",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "nested-left",
+        (0x1166aa, 0xee7711),
+        (6.0, 8.0),
+        "nested left sibling resets to base pr(8) once right sibling absorbs clearance",
+        cx,
+    );
+}

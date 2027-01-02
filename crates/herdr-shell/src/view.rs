@@ -320,46 +320,36 @@ impl Render for ScriptView {
 }
 
 impl ScriptView {
+    fn materialize_scoped(
+        &self,
+        snapshot: &RenderSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> crate::materialize::ContentMinScope {
+        let frame_min = Rc::new(Cell::new(0.0_f32));
+        let left_inset = self.safe_left_inset.get();
+        let right_inset = self.safe_right_inset.get();
+        let element = crate::materialize::with_safe_insets(left_inset, right_inset, || {
+            crate::materialize::with_content_min_sink(frame_min.clone(), || {
+                materialize(&self.runtime, snapshot, window, cx)
+            })
+        });
+        crate::materialize::ContentMinScope {
+            element,
+            frame_min,
+            published: self.content_min_width.clone(),
+        }
+    }
+
     fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match (self.error.as_deref(), self.current.as_ref()) {
-            (None, Some(snapshot)) => {
-                let frame_min = Rc::new(Cell::new(0.0_f32));
-                let left_inset = self.safe_left_inset.get();
-                let right_inset = self.safe_right_inset.get();
-                let element = crate::materialize::with_safe_left_inset(left_inset, || {
-                    crate::materialize::with_safe_right_inset(right_inset, || {
-                        crate::materialize::with_content_min_sink(frame_min.clone(), || {
-                            materialize(&self.runtime, snapshot, window, cx)
-                        })
-                    })
-                });
-                crate::materialize::ContentMinScope {
-                    element,
-                    frame_min,
-                    published: self.content_min_width.clone(),
-                }
-                .into_any_element()
-            }
+            (None, Some(snapshot)) => self.materialize_scoped(snapshot, window, cx).into_any_element(),
             // A build that failed left the last good snapshot in place, so the
             // interface is still there to show. Reporting over it beats
             // replacing it: the reader keeps their scroll, their focus and
             // whatever they were reading, and still learns what broke.
             (Some(message), Some(snapshot)) => {
-                let frame_min = Rc::new(Cell::new(0.0_f32));
-                let left_inset = self.safe_left_inset.get();
-                let right_inset = self.safe_right_inset.get();
-                let element = crate::materialize::with_safe_left_inset(left_inset, || {
-                    crate::materialize::with_safe_right_inset(right_inset, || {
-                        crate::materialize::with_content_min_sink(frame_min.clone(), || {
-                            materialize(&self.runtime, snapshot, window, cx)
-                        })
-                    })
-                });
-                let scoped = crate::materialize::ContentMinScope {
-                    element,
-                    frame_min,
-                    published: self.content_min_width.clone(),
-                };
+                let scoped = self.materialize_scoped(snapshot, window, cx);
                 div()
                     .relative()
                     .size_full()

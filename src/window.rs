@@ -646,14 +646,24 @@ fn safe_col_width_px(
     }
 }
 
+#[derive(Clone, Copy)]
+enum SafeEdge {
+    Left,
+    Right,
+}
+
+struct RowSafeMeasurements {
+    anim_widths: HashMap<String, f32>,
+    effective_mins: HashMap<String, f32>,
+    measured_widths: HashMap<String, f32>,
+}
+
 fn compute_safe_edge_insets(
     root: &Node,
     clearance: f32,
     zoom: f32,
-    anim_widths: &HashMap<String, f32>,
-    effective_mins: &HashMap<String, f32>,
-    measured_widths: &HashMap<String, f32>,
-    right_to_left: bool,
+    measurements: &RowSafeMeasurements,
+    edge: SafeEdge,
 ) -> Vec<(String, f32)> {
     let Some((row, outer_pad_x)) = top_safe_row(root) else {
         return Vec::new();
@@ -674,25 +684,29 @@ fn compute_safe_edge_insets(
         let col_w = safe_col_width_px(
             child,
             zoom,
-            anim_widths.get(&child.id).copied(),
-            effective_mins.get(&child.id).copied().unwrap_or(0.0),
-            measured_widths.get(&child.id).copied(),
+            measurements.anim_widths.get(&child.id).copied(),
+            measurements.effective_mins.get(&child.id).copied().unwrap_or(0.0),
+            measurements.measured_widths.get(&child.id).copied(),
         );
         offset_px += col_w + sep_w;
     };
-    if right_to_left {
-        for child in visible.into_iter().rev() {
-            walk(child);
+    match edge {
+        SafeEdge::Right => {
+            for child in visible.into_iter().rev() {
+                walk(child);
+            }
+            out.reverse();
         }
-        out.reverse();
-    } else {
-        for child in visible {
-            walk(child);
+        SafeEdge::Left => {
+            for child in visible {
+                walk(child);
+            }
         }
     }
     out
 }
 
+#[cfg(test)]
 fn compute_safe_left_insets(
     root: &Node,
     clearance: f32,
@@ -701,17 +715,15 @@ fn compute_safe_left_insets(
     effective_mins: &HashMap<String, f32>,
     measured_widths: &HashMap<String, f32>,
 ) -> Vec<(String, f32)> {
-    compute_safe_edge_insets(
-        root,
-        clearance,
-        zoom,
-        anim_widths,
-        effective_mins,
-        measured_widths,
-        false,
-    )
+    let measurements = RowSafeMeasurements {
+        anim_widths: anim_widths.clone(),
+        effective_mins: effective_mins.clone(),
+        measured_widths: measured_widths.clone(),
+    };
+    compute_safe_edge_insets(root, clearance, zoom, &measurements, SafeEdge::Left)
 }
 
+#[cfg(test)]
 fn compute_safe_right_insets(
     root: &Node,
     clearance: f32,
@@ -720,15 +732,12 @@ fn compute_safe_right_insets(
     effective_mins: &HashMap<String, f32>,
     measured_widths: &HashMap<String, f32>,
 ) -> Vec<(String, f32)> {
-    compute_safe_edge_insets(
-        root,
-        clearance,
-        zoom,
-        anim_widths,
-        effective_mins,
-        measured_widths,
-        true,
-    )
+    let measurements = RowSafeMeasurements {
+        anim_widths: anim_widths.clone(),
+        effective_mins: effective_mins.clone(),
+        measured_widths: measured_widths.clone(),
+    };
+    compute_safe_edge_insets(root, clearance, zoom, &measurements, SafeEdge::Right)
 }
 
 fn collect_top_edge_safe_right_slots(
@@ -7258,10 +7267,7 @@ impl AppWindow {
         }
     }
 
-    fn row_safe_measurements(
-        &self,
-        children: &[Node],
-    ) -> (HashMap<String, f32>, HashMap<String, f32>, HashMap<String, f32>) {
+    fn row_safe_measurements(&self, children: &[Node]) -> RowSafeMeasurements {
         let mut anim_widths = HashMap::new();
         let mut effective_mins = HashMap::new();
         let mut measured_widths = HashMap::new();
@@ -7275,7 +7281,24 @@ impl AppWindow {
                 measured_widths.insert(child.id.clone(), f32::from(b.size.width));
             }
         }
-        (anim_widths, effective_mins, measured_widths)
+        RowSafeMeasurements {
+            anim_widths,
+            effective_mins,
+            measured_widths,
+        }
+    }
+
+    fn safe_col_width(&self, node: &Node, zoom: f32) -> f32 {
+        safe_col_width_px(
+            node,
+            zoom,
+            self.col_anims.get(&node.id).map(ColAnim::current),
+            self.effective_min(node, Axis::Row),
+            self.bounds
+                .borrow()
+                .get(&node.id)
+                .map(|b| f32::from(b.size.width)),
+        )
     }
 
     fn sync_safe_left_insets(&self, cx: &mut Context<Self>) {
@@ -7293,28 +7316,10 @@ impl AppWindow {
             return;
         };
         let zoom = settings::zoom();
-        let (anim_widths, effective_mins, measured_widths) = self.row_safe_measurements(children);
-        let insets = compute_safe_left_insets(
-            root,
-            clearance,
-            zoom,
-            &anim_widths,
-            &effective_mins,
-            &measured_widths,
-        );
+        let measurements = self.row_safe_measurements(children);
+        let insets = compute_safe_edge_insets(root, clearance, zoom, &measurements, SafeEdge::Left);
         let pane_context = self.pane_context();
-        let width_px = |child: &Node| {
-            safe_col_width_px(
-                child,
-                zoom,
-                self.col_anims.get(&child.id).map(ColAnim::current),
-                self.effective_min(child, Axis::Row),
-                self.bounds
-                    .borrow()
-                    .get(&child.id)
-                    .map(|b| f32::from(b.size.width)),
-            )
-        };
+        let width_px = |child: &Node| self.safe_col_width(child, zoom);
         let mut top_frame = None;
         for (col_id, inset) in insets {
             let Some(col) = children.iter().find(|c| c.id == col_id) else {
@@ -7351,37 +7356,24 @@ impl AppWindow {
         let clearance = root
             .safe_right
             .map_or(0.0, |s| s.clearance(cfg!(target_os = "macos")));
+        let Some((row, _)) = top_safe_row(root) else {
+            for shell_root in self.copies.values().filter_map(|copy| copy.root.as_ref()) {
+                shell_root.update(cx, |r, cx| r.set_safe_right_inset(0.0, cx));
+            }
+            return;
+        };
+        let Kind::Row { children } = &row.kind else {
+            return;
+        };
+        let zoom = settings::zoom();
+        let measurements = self.row_safe_measurements(children);
+        let insets =
+            compute_safe_edge_insets(root, clearance, zoom, &measurements, SafeEdge::Right);
+        let width_px = |child: &Node| self.safe_col_width(child, zoom);
         let mut slot_insets = HashMap::new();
-        if let Some((row, _)) = top_safe_row(root)
-            && let Kind::Row { children } = &row.kind
-        {
-            let zoom = settings::zoom();
-            let (anim_widths, effective_mins, measured_widths) =
-                self.row_safe_measurements(children);
-            let insets = compute_safe_right_insets(
-                root,
-                clearance,
-                zoom,
-                &anim_widths,
-                &effective_mins,
-                &measured_widths,
-            );
-            let width_px = |child: &Node| {
-                safe_col_width_px(
-                    child,
-                    zoom,
-                    self.col_anims.get(&child.id).map(ColAnim::current),
-                    self.effective_min(child, Axis::Row),
-                    self.bounds
-                        .borrow()
-                        .get(&child.id)
-                        .map(|b| f32::from(b.size.width)),
-                )
-            };
-            for (col_id, inset) in insets {
-                if let Some(col) = children.iter().find(|c| c.id == col_id) {
-                    collect_top_edge_safe_right_slots(col, inset, zoom, &width_px, &mut slot_insets);
-                }
+        for (col_id, inset) in insets {
+            if let Some(col) = children.iter().find(|c| c.id == col_id) {
+                collect_top_edge_safe_right_slots(col, inset, zoom, &width_px, &mut slot_insets);
             }
         }
         for (slot, copy) in &self.copies {

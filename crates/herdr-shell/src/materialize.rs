@@ -69,11 +69,16 @@ use std::{
 // a deferred slot factory, a temporary build — needs the failure instead, so it
 // opens a frame here and reads back the first error recorded under it. Nothing
 // outside this file may push or pop; `with_error_frame` is the only way in.
+#[derive(Clone, Copy, Default)]
+struct SafeInsets {
+    left: f32,
+    right: f32,
+}
+
 thread_local! {
     static FACTORY_MATERIALIZE_ERRORS: RefCell<Vec<Option<anyhow::Error>>> = const { RefCell::new(Vec::new()) };
     static CONTENT_MIN_SINKS: RefCell<Vec<Rc<Cell<f32>>>> = const { RefCell::new(Vec::new()) };
-    static SAFE_LEFT_INSETS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
-    static SAFE_RIGHT_INSETS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static SAFE_INSETS: RefCell<Vec<SafeInsets>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn with_content_min_sink<R>(sink: Rc<Cell<f32>>, build: impl FnOnce() -> R) -> R {
@@ -94,12 +99,12 @@ fn current_content_min_sink() -> Option<Rc<Cell<f32>>> {
     CONTENT_MIN_SINKS.with(|sinks| sinks.borrow().last().cloned())
 }
 
-pub(crate) fn with_safe_left_inset<R>(inset: f32, build: impl FnOnce() -> R) -> R {
-    SAFE_LEFT_INSETS.with(|insets| insets.borrow_mut().push(inset));
+pub(crate) fn with_safe_insets<R>(left: f32, right: f32, build: impl FnOnce() -> R) -> R {
+    SAFE_INSETS.with(|insets| insets.borrow_mut().push(SafeInsets { left, right }));
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
-            SAFE_LEFT_INSETS.with(|insets| {
+            SAFE_INSETS.with(|insets| {
                 insets.borrow_mut().pop();
             });
         }
@@ -108,26 +113,8 @@ pub(crate) fn with_safe_left_inset<R>(inset: f32, build: impl FnOnce() -> R) -> 
     build()
 }
 
-fn current_safe_left_inset() -> f32 {
-    SAFE_LEFT_INSETS.with(|insets| insets.borrow().last().copied().unwrap_or(0.0))
-}
-
-pub(crate) fn with_safe_right_inset<R>(inset: f32, build: impl FnOnce() -> R) -> R {
-    SAFE_RIGHT_INSETS.with(|insets| insets.borrow_mut().push(inset));
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            SAFE_RIGHT_INSETS.with(|insets| {
-                insets.borrow_mut().pop();
-            });
-        }
-    }
-    let _guard = Guard;
-    build()
-}
-
-fn current_safe_right_inset() -> f32 {
-    SAFE_RIGHT_INSETS.with(|insets| insets.borrow().last().copied().unwrap_or(0.0))
+fn current_safe_insets() -> SafeInsets {
+    SAFE_INSETS.with(|insets| insets.borrow().last().copied().unwrap_or_default())
 }
 
 /// Runs `build`, turning the first registered-component failure inside it into
@@ -2805,7 +2792,7 @@ fn apply_safe_left_inset(refinement: &mut StyleRefinement, enabled: bool) {
     if !enabled || checking() {
         return;
     }
-    let inset = current_safe_left_inset();
+    let inset = current_safe_insets().left;
     if !inset.is_finite() || inset <= 0.0 {
         return;
     }
@@ -2823,7 +2810,7 @@ fn apply_safe_right_inset(refinement: &mut StyleRefinement, enabled: bool, rem_s
     if !enabled || checking() {
         return;
     }
-    let inset = current_safe_right_inset();
+    let inset = current_safe_insets().right;
     if !inset.is_finite() || inset <= 0.0 {
         return;
     }
@@ -4557,7 +4544,7 @@ mod motion_identity_tests {
 
         // Disabled leaves padding untouched.
         let mut style = StyleRefinement::default();
-        with_safe_right_inset(44.0, || apply_safe_right_inset(&mut style, false, rem));
+        with_safe_insets(0.0, 44.0, || apply_safe_right_inset(&mut style, false, rem));
         assert_eq!(style.padding.right, None);
 
         // Non-positive and non-finite insets are ignored.
@@ -4565,7 +4552,7 @@ mod motion_identity_tests {
             let mut style = StyleRefinement::default();
             style.padding.right =
                 Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(12.0))));
-            with_safe_right_inset(bad, || apply_safe_right_inset(&mut style, true, rem));
+            with_safe_insets(0.0, bad, || apply_safe_right_inset(&mut style, true, rem));
             assert_eq!(
                 style.padding.right,
                 Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(12.0))))
@@ -4578,12 +4565,12 @@ mod motion_identity_tests {
             Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(10.0))));
         px_style.padding.right =
             Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(20.0))));
-        with_safe_right_inset(14.0, || apply_safe_right_inset(&mut px_style, true, rem));
+        with_safe_insets(0.0, 14.0, || apply_safe_right_inset(&mut px_style, true, rem));
         assert_eq!(
             px_style.padding.right,
             Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(20.0))))
         );
-        with_safe_right_inset(44.0, || apply_safe_right_inset(&mut px_style, true, rem));
+        with_safe_insets(0.0, 44.0, || apply_safe_right_inset(&mut px_style, true, rem));
         assert_eq!(
             px_style.padding.right,
             Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(44.0))))
@@ -4596,12 +4583,12 @@ mod motion_identity_tests {
         let mut rem_style = StyleRefinement::default();
         rem_style.padding.right =
             Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Rems(gpui::rems(1.5))));
-        with_safe_right_inset(20.0, || apply_safe_right_inset(&mut rem_style, true, rem));
+        with_safe_insets(0.0, 20.0, || apply_safe_right_inset(&mut rem_style, true, rem));
         assert_eq!(
             rem_style.padding.right,
             Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Rems(gpui::rems(1.5))))
         );
-        with_safe_right_inset(36.0, || apply_safe_right_inset(&mut rem_style, true, rem));
+        with_safe_insets(0.0, 36.0, || apply_safe_right_inset(&mut rem_style, true, rem));
         assert_eq!(
             rem_style.padding.right,
             Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(36.0))))
@@ -4610,7 +4597,7 @@ mod motion_identity_tests {
         // Static checking mode is a no-op.
         let mut checked = StyleRefinement::default();
         CHECKING.with(|c| c.set(true));
-        with_safe_right_inset(44.0, || apply_safe_right_inset(&mut checked, true, rem));
+        with_safe_insets(0.0, 44.0, || apply_safe_right_inset(&mut checked, true, rem));
         CHECKING.with(|c| c.set(false));
         assert_eq!(checked.padding.right, None);
     }
