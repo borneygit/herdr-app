@@ -155,9 +155,10 @@ impl State {
             }
             for fl in &n.floating {
                 let Some(ff) = f.floating.iter().find(|x| x.id == fl.id) else { continue };
+                let pinned = fl.is_pinned() || ff.is_pinned();
                 let fs = FloatState {
-                    edge: (fl.edge != ff.edge).then_some(fl.edge),
-                    align: (fl.align != ff.align).then_some(fl.align),
+                    edge: (!pinned && fl.edge != ff.edge).then_some(fl.edge),
+                    align: (!pinned && fl.align != ff.align).then_some(fl.align),
                     hidden: (fl.hidden != ff.hidden).then_some(fl.hidden),
                 };
                 if !fs.is_empty() {
@@ -198,11 +199,13 @@ impl State {
         }
         for (id, fs) in &self.floats {
             let Some(f) = root.find_float_mut(id) else { continue };
-            if let Some(e) = fs.edge {
-                f.edge = e;
-            }
-            if let Some(a) = fs.align {
-                f.align = a;
+            if !f.is_pinned() {
+                if let Some(e) = fs.edge {
+                    f.edge = e;
+                }
+                if let Some(a) = fs.align {
+                    f.align = a;
+                }
             }
             if let Some(h) = fs.hidden {
                 f.hidden = h;
@@ -242,10 +245,11 @@ impl State {
         let (of, nf) = (floats(old), floats(new));
         for (id, fs) in self.floats.iter_mut() {
             let (Some(o), Some(n)) = (of.iter().find(|f| &f.id == id), nf.iter().find(|f| &f.id == id)) else { continue };
-            if o.edge != n.edge {
+            let pinned = o.is_pinned() || n.is_pinned();
+            if pinned || o.edge != n.edge {
                 fs.edge = None;
             }
-            if o.align != n.align {
+            if pinned || o.align != n.align {
                 fs.align = None;
             }
             if o.hidden != n.hidden {
@@ -278,8 +282,10 @@ pub fn without_clicks(file: &Node, now: &Node) -> Node {
         let ff = f.floating.clone();
         for fl in n.floating.iter_mut() {
             if let Some(o) = ff.iter().find(|x| x.id == fl.id) {
-                fl.edge = o.edge;
-                fl.align = o.align;
+                if !fl.is_pinned() && !o.is_pinned() {
+                    fl.edge = o.edge;
+                    fl.align = o.align;
+                }
                 fl.hidden = o.hidden;
             }
         }
@@ -417,6 +423,83 @@ mod tests {
             missing(&v, "root", &mut out);
             assert!(out.is_empty(), "{}: nodes without an id: {out:?}", path.display());
         }
+    }
+
+    #[test]
+    fn pinned_floats_are_excluded_from_persisted_float_position_state() {
+        let file = node(json!({
+            "id": "root",
+            "type": "row",
+            "children": [{ "id": "main", "type": "block", "content": { "tab": "active" } }],
+            "floating": [
+                { "id": "left-pin", "at": [13, 10], "content": { "mod": "toggle-l" } },
+                { "id": "right-pin", "at_right": [12, 6], "at_right_macos": [18, 8], "content": { "mod": "toggle-r" } },
+                { "id": "right-macos-pin", "at_right_macos": [20, 10], "content": { "mod": "toggle-m" } },
+                { "id": "drawer", "edge": "left", "align": "center", "content": { "mod": "dock" } }
+            ]
+        }));
+
+        let mut now = file.clone();
+        for id in ["left-pin", "right-pin", "right-macos-pin"] {
+            let f = now.find_float_mut(id).unwrap();
+            f.edge = Edge::Bottom;
+            f.align = Align::End;
+        }
+        now.find_float_mut("right-pin").unwrap().hidden = true;
+        let drawer = now.find_float_mut("drawer").unwrap();
+        drawer.edge = Edge::Right;
+        drawer.align = Align::Start;
+
+        let state = State::between(&file, &now);
+        assert!(!state.floats.contains_key("left-pin"));
+        assert!(!state.floats.contains_key("right-macos-pin"));
+        assert_eq!(
+            state.floats.get("right-pin"),
+            Some(&FloatState { edge: None, align: None, hidden: Some(true) })
+        );
+        assert_eq!(
+            state.floats.get("drawer"),
+            Some(&FloatState { edge: Some(Edge::Right), align: Some(Align::Start), hidden: None })
+        );
+
+        let stale = State {
+            floats: BTreeMap::from([
+                ("right-pin".into(), FloatState { edge: Some(Edge::Left), align: Some(Align::End), hidden: Some(true) }),
+                ("drawer".into(), FloatState { edge: Some(Edge::Top), align: Some(Align::End), hidden: None }),
+            ]),
+            ..State::default()
+        };
+        let mut applied = file.clone();
+        stale.apply(&mut applied);
+        let applied_right = applied.find_float_mut("right-pin").unwrap();
+        assert_eq!((applied_right.edge, applied_right.align, applied_right.hidden), (Edge::Right, Align::Center, true));
+        let applied_drawer = applied.find_float_mut("drawer").unwrap();
+        assert_eq!((applied_drawer.edge, applied_drawer.align), (Edge::Top, Align::End));
+
+        let old_unpinned = node(json!({
+            "id": "root",
+            "type": "row",
+            "children": [{ "id": "main", "type": "block", "content": { "tab": "active" } }],
+            "floating": [
+                { "id": "right-pin", "edge": "right", "align": "center", "content": { "mod": "toggle-r" } },
+                { "id": "drawer", "edge": "left", "align": "center", "content": { "mod": "dock" } }
+            ]
+        }));
+        let mut forgotten = stale.clone();
+        forgotten.forget_edited(&old_unpinned, &file);
+        assert_eq!(
+            forgotten.floats.get("right-pin"),
+            Some(&FloatState { edge: None, align: None, hidden: Some(true) })
+        );
+        assert_eq!(forgotten.floats.get("drawer"), stale.floats.get("drawer"));
+
+        let mut drawer_only_move = file.clone();
+        drawer_only_move.find_float_mut("drawer").unwrap().edge = Edge::Top;
+        assert_eq!(without_clicks(&file, &drawer_only_move), file);
+
+        let mut pinned_edge_edit = file.clone();
+        pinned_edge_edit.find_float_mut("right-pin").unwrap().edge = Edge::Left;
+        assert_ne!(without_clicks(&file, &pinned_edge_edit), file);
     }
 
 }

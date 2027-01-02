@@ -669,6 +669,21 @@ side, rows can run edge to edge. It reads `placement()`:
 `vertical` (left/right edges), horizontally otherwise; on the right edge,
 mirror rows so their edge side is on the right.
 
+For a stationary, chromeless control pinned to its owner's top corner, set
+`at` (`[x, y]` in unscaled window px from the owner's top-left) or
+`at_right` (`[x, y]` in unscaled window px inward from the owner's
+top-right), with optional macOS overrides `at_macos` / `at_right_macos`:
+
+```json
+"floating": [ { "id": "right-toggle", "content": { "mod": "my-toggle" }, "at_right": [12, 6], "at_right_macos": [12, 6] } ]
+```
+
+Pinned floats render without Orbit's dialog frame, cannot be dragged, are
+excluded from saved float positions, keep their measured bounds in
+`orbit status`, and occlude clicks and hovers beneath them. If both left-
+and right-anchored coordinates resolve on the current platform,
+left-anchored (`at` / `at_macos`) takes precedence.
+
 A small layout using the retained sidebar and tab mods:
 
 ```json

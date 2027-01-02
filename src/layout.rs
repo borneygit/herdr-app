@@ -63,7 +63,8 @@ pub enum Align {
 }
 
 /// A block floating over a node, snapped to one of its edges (or pinned to
-/// fixed coordinates from its owner's top-left when `at` / `at_macos` is set).
+/// fixed coordinates from its owner's top-left when `at` / `at_macos` is set,
+/// or top-right when `at_right` / `at_right_macos` is set).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Float {
     pub id: String,
@@ -82,17 +83,38 @@ pub struct Float {
     /// Optional macOS override for pinned position `[x, y]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_macos: Option<[f32; 2]>,
+    /// Pinned chromeless position `[x, y]` in px from the owner's top-right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_right: Option<[f32; 2]>,
+    /// Optional macOS override for right-anchored pinned position `[x, y]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_right_macos: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
 }
 
+/// Resolved pinned placement `[x, y]` in unscaled px from the owner's top corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PinnedAt {
+    Left([f32; 2]),
+    Right([f32; 2]),
+}
+
 impl Float {
-    pub fn pinned_at(&self, macos: bool) -> Option<[f32; 2]> {
-        if macos { self.at_macos.or(self.at) } else { self.at }
+    pub fn pinned_at(&self, macos: bool) -> Option<PinnedAt> {
+        let left = if macos { self.at_macos.or(self.at) } else { self.at };
+        if let Some(pos) = left {
+            return Some(PinnedAt::Left(pos));
+        }
+        let right = if macos { self.at_right_macos.or(self.at_right) } else { self.at_right };
+        right.map(PinnedAt::Right)
     }
 
     pub fn is_pinned(&self) -> bool {
-        self.at.is_some() || self.at_macos.is_some()
+        self.at.is_some()
+            || self.at_macos.is_some()
+            || self.at_right.is_some()
+            || self.at_right_macos.is_some()
     }
 }
 
@@ -1845,10 +1867,69 @@ mod tests {
         }))
         .unwrap();
         assert!(float.is_pinned());
-        assert_eq!(float.pinned_at(false), Some([13.0, 10.0]));
-        assert_eq!(float.pinned_at(true), Some([81.0, 10.0]));
+        assert_eq!(float.pinned_at(false), Some(PinnedAt::Left([13.0, 10.0])));
+        assert_eq!(float.pinned_at(true), Some(PinnedAt::Left([81.0, 10.0])));
         let round: Float = serde_json::from_value(serde_json::to_value(&float).unwrap()).unwrap();
         assert_eq!(round, float);
+        let raw = serde_json::to_value(&float).unwrap();
+        assert!(raw.get("at_right").is_none());
+        assert!(raw.get("at_right_macos").is_none());
+
+        let right_float: Float = serde_json::from_value(serde_json::json!({
+            "id": "right-toggle",
+            "at_right": [12.0, 6.0],
+            "at_right_macos": [18.0, 8.0],
+            "content": { "mod": "workbench-right", "props": { "windowToggle": true } }
+        }))
+        .unwrap();
+        assert!(right_float.is_pinned());
+        assert_eq!(right_float.pinned_at(false), Some(PinnedAt::Right([12.0, 6.0])));
+        assert_eq!(right_float.pinned_at(true), Some(PinnedAt::Right([18.0, 8.0])));
+        let right_round: Float = serde_json::from_value(serde_json::to_value(&right_float).unwrap()).unwrap();
+        assert_eq!(right_round, right_float);
+
+        let right_fallback: Float = serde_json::from_value(serde_json::json!({
+            "id": "right-fallback",
+            "at_right": [14.0, 9.0],
+            "content": { "mod": "workbench-right" }
+        }))
+        .unwrap();
+        assert!(right_fallback.is_pinned());
+        assert_eq!(right_fallback.pinned_at(false), Some(PinnedAt::Right([14.0, 9.0])));
+        assert_eq!(right_fallback.pinned_at(true), Some(PinnedAt::Right([14.0, 9.0])));
+
+        let right_macos_only: Float = serde_json::from_value(serde_json::json!({
+            "id": "right-macos-only",
+            "at_right_macos": [20.0, 10.0],
+            "content": { "mod": "workbench-right" }
+        }))
+        .unwrap();
+        assert!(right_macos_only.is_pinned());
+        assert_eq!(right_macos_only.pinned_at(false), None);
+        assert_eq!(right_macos_only.pinned_at(true), Some(PinnedAt::Right([20.0, 10.0])));
+
+        let both_anchors: Float = serde_json::from_value(serde_json::json!({
+            "id": "both",
+            "at": [13.0, 10.0],
+            "at_right": [12.0, 6.0],
+            "at_right_macos": [18.0, 8.0],
+            "content": { "mod": "toggle" }
+        }))
+        .unwrap();
+        assert!(both_anchors.is_pinned());
+        assert_eq!(both_anchors.pinned_at(false), Some(PinnedAt::Left([13.0, 10.0])));
+        assert_eq!(both_anchors.pinned_at(true), Some(PinnedAt::Left([13.0, 10.0])));
+
+        let macos_left_nonmacos_right: Float = serde_json::from_value(serde_json::json!({
+            "id": "mixed",
+            "at_macos": [81.0, 10.0],
+            "at_right": [12.0, 6.0],
+            "content": { "mod": "toggle" }
+        }))
+        .unwrap();
+        assert!(macos_left_nonmacos_right.is_pinned());
+        assert_eq!(macos_left_nonmacos_right.pinned_at(false), Some(PinnedAt::Right([12.0, 6.0])));
+        assert_eq!(macos_left_nonmacos_right.pinned_at(true), Some(PinnedAt::Left([81.0, 10.0])));
 
         let edge_float: Float = serde_json::from_value(serde_json::json!({
             "id": "dock",
@@ -1858,6 +1939,12 @@ mod tests {
         }))
         .unwrap();
         assert!(!edge_float.is_pinned());
+        assert_eq!(edge_float.pinned_at(false), None);
         assert_eq!(edge_float.pinned_at(true), None);
+        let edge_raw = serde_json::to_value(&edge_float).unwrap();
+        assert!(edge_raw.get("at").is_none());
+        assert!(edge_raw.get("at_macos").is_none());
+        assert!(edge_raw.get("at_right").is_none());
+        assert!(edge_raw.get("at_right_macos").is_none());
     }
 }

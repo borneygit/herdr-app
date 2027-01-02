@@ -8,7 +8,7 @@
 //! out on hover. Nothing inside moves; only the cut does.
 
 use super::*;
-use crate::layout::{Align, Edge, Float, snap};
+use crate::layout::{Align, Edge, Float, PinnedAt, snap};
 
 /// Space between a floating block and its node's edge, in px at zoom 1.
 const MARGIN: f32 = 12.0;
@@ -152,12 +152,13 @@ impl AppWindow {
             let bounds_map = self.bounds.clone();
             canvas(move |b, _, _| { bounds_map.borrow_mut().insert(key, b); }, |_, _, _, _| {}).absolute().size_full()
         };
-        if let Some([x, y]) = f.pinned_at(cfg!(target_os = "macos")) {
-            return div()
-                .id(SharedString::from(slot.clone()))
-                .absolute()
-                .left(px(x))
-                .top(px(y))
+        if let Some(pinned) = f.pinned_at(cfg!(target_os = "macos")) {
+            let el = div().id(SharedString::from(slot.clone())).absolute();
+            let el = match pinned {
+                PinnedAt::Left([x, y]) => el.left(px(x)).top(px(y)),
+                PinnedAt::Right([x, y]) => el.right(px(x)).top(px(y)),
+            };
+            return el
                 .flex_none()
                 .occlude()
                 .child(measure(slot))
@@ -255,10 +256,16 @@ impl AppWindow {
     }
 
     pub(super) fn float_press(&mut self, id: &str, owner: &str, at: Point<Pixels>) {
+        let Some(float) = self.chrome.walk().iter().flat_map(|n| &n.floating).find(|f| f.id == id) else {
+            return;
+        };
+        if float.is_pinned() {
+            return;
+        }
         let b = self.bounds.borrow().get(&slot(id)).copied();
         let share = |v: Pixels, start: Pixels, len: Pixels| if len > px(0.0) { f32::from(v - start) / f32::from(len) } else { 0.5 };
         let grab = b.map_or((0.5, 0.5), |b| (share(at.x, b.origin.x, b.size.width), share(at.y, b.origin.y, b.size.height)));
-        let target = self.chrome.walk().iter().flat_map(|n| &n.floating).find(|f| f.id == id).map(|f| (f.edge, f.align)).unwrap_or_default();
+        let target = (float.edge, float.align);
         self.float_drag = Some(FloatDrag { id: id.to_owned(), owner: owner.to_owned(), down: at, pointer: at, grab, moving: false, target });
     }
 
@@ -306,7 +313,9 @@ impl AppWindow {
             _ => None,
         };
         drop(bounds);
-        if let Some(f) = self.chrome_mut().find_float_mut(&d.id) {
+        if let Some(f) = self.chrome_mut().find_float_mut(&d.id)
+            && !f.is_pinned()
+        {
             (f.edge, f.align) = d.target;
         }
         self.refresh_option_projection();
