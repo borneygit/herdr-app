@@ -128,6 +128,10 @@ impl State {
 
     /// The clicks: where `now` differs from `file` in the fields clicks change.
     pub fn between(file: &Node, now: &Node) -> State {
+        Self::between_for(file, now, cfg!(target_os = "macos"))
+    }
+
+    fn between_for(file: &Node, now: &Node, macos: bool) -> State {
         let mut s = State::default();
         for n in now.walk() {
             let Some(f) = file.find(&n.id) else { continue };
@@ -155,7 +159,7 @@ impl State {
             }
             for fl in &n.floating {
                 let Some(ff) = f.floating.iter().find(|x| x.id == fl.id) else { continue };
-                let pinned = fl.is_pinned() || ff.is_pinned();
+                let pinned = fl.is_pinned_on(macos) || ff.is_pinned_on(macos);
                 let fs = FloatState {
                     edge: (!pinned && fl.edge != ff.edge).then_some(fl.edge),
                     align: (!pinned && fl.align != ff.align).then_some(fl.align),
@@ -174,6 +178,10 @@ impl State {
 
     /// Puts the clicks onto a tree (ids it doesn't have are left alone).
     pub fn apply(&self, root: &mut Node) {
+        self.apply_for(root, cfg!(target_os = "macos"));
+    }
+
+    fn apply_for(&self, root: &mut Node, macos: bool) {
         for (id, ns) in &self.nodes {
             let Some(n) = root.find_mut(id) else { continue };
             if let Some(sz) = ns.size {
@@ -199,7 +207,7 @@ impl State {
         }
         for (id, fs) in &self.floats {
             let Some(f) = root.find_float_mut(id) else { continue };
-            if !f.is_pinned() {
+            if !f.is_pinned_on(macos) {
                 if let Some(e) = fs.edge {
                     f.edge = e;
                 }
@@ -219,6 +227,10 @@ impl State {
     /// The file changed from `old` to `new`: a field it now sets on purpose
     /// wins over the click on that field.
     pub fn forget_edited(&mut self, old: &Node, new: &Node) {
+        self.forget_edited_for(old, new, cfg!(target_os = "macos"));
+    }
+
+    fn forget_edited_for(&mut self, old: &Node, new: &Node, macos: bool) {
         for (id, ns) in self.nodes.iter_mut() {
             let (Some(o), Some(n)) = (old.find(id), new.find(id)) else { continue };
             if o.size != n.size {
@@ -245,7 +257,7 @@ impl State {
         let (of, nf) = (floats(old), floats(new));
         for (id, fs) in self.floats.iter_mut() {
             let (Some(o), Some(n)) = (of.iter().find(|f| &f.id == id), nf.iter().find(|f| &f.id == id)) else { continue };
-            let pinned = o.is_pinned() || n.is_pinned();
+            let pinned = o.is_pinned_on(macos) || n.is_pinned_on(macos);
             if pinned || o.edge != n.edge {
                 fs.edge = None;
             }
@@ -266,6 +278,10 @@ impl State {
 /// `now` with the click fields put back as `file` has them: what's left
 /// differs from `file` only by deliberate changes (a mod docked, `layout.set`).
 pub fn without_clicks(file: &Node, now: &Node) -> Node {
+    without_clicks_for(file, now, cfg!(target_os = "macos"))
+}
+
+fn without_clicks_for(file: &Node, now: &Node, macos: bool) -> Node {
     let mut out = now.clone();
     let ids: Vec<String> = out.walk().iter().map(|n| n.id.clone()).collect();
     for id in ids {
@@ -282,7 +298,7 @@ pub fn without_clicks(file: &Node, now: &Node) -> Node {
         let ff = f.floating.clone();
         for fl in n.floating.iter_mut() {
             if let Some(o) = ff.iter().find(|x| x.id == fl.id) {
-                if !fl.is_pinned() && !o.is_pinned() {
+                if !fl.is_pinned_on(macos) && !o.is_pinned_on(macos) {
                     fl.edge = o.edge;
                     fl.align = o.align;
                 }
@@ -450,7 +466,7 @@ mod tests {
         drawer.edge = Edge::Right;
         drawer.align = Align::Start;
 
-        let state = State::between(&file, &now);
+        let state = State::between_for(&file, &now, true);
         assert!(!state.floats.contains_key("left-pin"));
         assert!(!state.floats.contains_key("right-macos-pin"));
         assert_eq!(
@@ -462,19 +478,40 @@ mod tests {
             Some(&FloatState { edge: Some(Edge::Right), align: Some(Align::Start), hidden: None })
         );
 
+        let non_macos_state = State::between_for(&file, &now, false);
+        assert!(!non_macos_state.floats.contains_key("left-pin"));
+        assert_eq!(
+            non_macos_state.floats.get("right-pin"),
+            Some(&FloatState { edge: None, align: None, hidden: Some(true) })
+        );
+        assert_eq!(
+            non_macos_state.floats.get("right-macos-pin"),
+            Some(&FloatState { edge: Some(Edge::Bottom), align: Some(Align::End), hidden: None })
+        );
+
         let stale = State {
             floats: BTreeMap::from([
                 ("right-pin".into(), FloatState { edge: Some(Edge::Left), align: Some(Align::End), hidden: Some(true) }),
+                ("right-macos-pin".into(), FloatState { edge: Some(Edge::Left), align: Some(Align::End), hidden: None }),
                 ("drawer".into(), FloatState { edge: Some(Edge::Top), align: Some(Align::End), hidden: None }),
             ]),
             ..State::default()
         };
-        let mut applied = file.clone();
-        stale.apply(&mut applied);
-        let applied_right = applied.find_float_mut("right-pin").unwrap();
+        let mut applied_macos = file.clone();
+        stale.apply_for(&mut applied_macos, true);
+        let applied_right = applied_macos.find_float_mut("right-pin").unwrap();
         assert_eq!((applied_right.edge, applied_right.align, applied_right.hidden), (Edge::Right, Align::Center, true));
-        let applied_drawer = applied.find_float_mut("drawer").unwrap();
+        let applied_mac_only = applied_macos.find_float_mut("right-macos-pin").unwrap();
+        assert_eq!((applied_mac_only.edge, applied_mac_only.align), (Edge::Right, Align::Center));
+        let applied_drawer = applied_macos.find_float_mut("drawer").unwrap();
         assert_eq!((applied_drawer.edge, applied_drawer.align), (Edge::Top, Align::End));
+
+        let mut applied_other = file.clone();
+        stale.apply_for(&mut applied_other, false);
+        let other_right = applied_other.find_float_mut("right-pin").unwrap();
+        assert_eq!((other_right.edge, other_right.align, other_right.hidden), (Edge::Right, Align::Center, true));
+        let other_mac_only = applied_other.find_float_mut("right-macos-pin").unwrap();
+        assert_eq!((other_mac_only.edge, other_mac_only.align), (Edge::Left, Align::End));
 
         let old_unpinned = node(json!({
             "id": "root",
@@ -482,24 +519,36 @@ mod tests {
             "children": [{ "id": "main", "type": "block", "content": { "tab": "active" } }],
             "floating": [
                 { "id": "right-pin", "edge": "right", "align": "center", "content": { "mod": "toggle-r" } },
+                { "id": "right-macos-pin", "edge": "right", "align": "center", "content": { "mod": "toggle-m" } },
                 { "id": "drawer", "edge": "left", "align": "center", "content": { "mod": "dock" } }
             ]
         }));
         let mut forgotten = stale.clone();
-        forgotten.forget_edited(&old_unpinned, &file);
+        forgotten.forget_edited_for(&old_unpinned, &file, true);
         assert_eq!(
             forgotten.floats.get("right-pin"),
             Some(&FloatState { edge: None, align: None, hidden: Some(true) })
         );
+        assert!(!forgotten.floats.contains_key("right-macos-pin"));
         assert_eq!(forgotten.floats.get("drawer"), stale.floats.get("drawer"));
 
         let mut drawer_only_move = file.clone();
         drawer_only_move.find_float_mut("drawer").unwrap().edge = Edge::Top;
-        assert_eq!(without_clicks(&file, &drawer_only_move), file);
+        assert_eq!(without_clicks_for(&file, &drawer_only_move, true), file);
+
+        let mut mac_only_move = file.clone();
+        mac_only_move.find_float_mut("right-macos-pin").unwrap().edge = Edge::Bottom;
+        assert_eq!(without_clicks_for(&file, &mac_only_move, false), file);
+        assert_ne!(without_clicks_for(&file, &mac_only_move, true), file);
+
+        let mut pinned_hidden_toggle = file.clone();
+        pinned_hidden_toggle.find_float_mut("right-pin").unwrap().hidden = true;
+        assert_eq!(without_clicks_for(&file, &pinned_hidden_toggle, true), file);
 
         let mut pinned_edge_edit = file.clone();
         pinned_edge_edit.find_float_mut("right-pin").unwrap().edge = Edge::Left;
-        assert_ne!(without_clicks(&file, &pinned_edge_edit), file);
+        assert_ne!(without_clicks_for(&file, &pinned_edge_edit, true), file);
+        assert_ne!(without_clicks_for(&file, &pinned_edge_edit, false), file);
     }
 
 }

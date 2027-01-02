@@ -31,6 +31,12 @@ fn content_slot(id: &str) -> String {
     format!("float:{id}#content")
 }
 
+/// Active-platform pinned check matching `render_float` so non-macOS hosts
+/// keep macOS-only overrides working consistently as edge-drawer floats.
+fn is_pinned_here(f: &Float) -> bool {
+    f.is_pinned_on(cfg!(target_os = "macos"))
+}
+
 /// How open a drawer is (0 shut, 1 open), easing toward where hover wants it.
 pub struct Reveal {
     from: f32,
@@ -259,7 +265,7 @@ impl AppWindow {
         let Some(float) = self.chrome.walk().iter().flat_map(|n| &n.floating).find(|f| f.id == id) else {
             return;
         };
-        if float.is_pinned() {
+        if is_pinned_here(float) {
             return;
         }
         let b = self.bounds.borrow().get(&slot(id)).copied();
@@ -313,13 +319,15 @@ impl AppWindow {
             _ => None,
         };
         drop(bounds);
+        let mut dropped_unpinned = false;
         if let Some(f) = self.chrome_mut().find_float_mut(&d.id)
-            && !f.is_pinned()
+            && !is_pinned_here(f)
         {
             (f.edge, f.align) = d.target;
+            dropped_unpinned = true;
         }
         self.refresh_option_projection();
-        if let Some(a) = anim {
+        if dropped_unpinned && let Some(a) = anim {
             self.float_anims.insert(d.id, a);
         }
         self.save();
@@ -352,7 +360,7 @@ impl AppWindow {
             .walk()
             .iter()
             .flat_map(|n| &n.floating)
-            .filter(|f| !f.is_pinned())
+            .filter(|f| !is_pinned_here(f))
             .map(|f| f.id.clone())
             .collect();
         self.float_reveal.retain(|id, _| ids.contains(id));

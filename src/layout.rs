@@ -110,6 +110,12 @@ impl Float {
         right.map(PinnedAt::Right)
     }
 
+    /// Whether this float resolves to a pinned position on the target platform.
+    pub fn is_pinned_on(&self, macos: bool) -> bool {
+        self.pinned_at(macos).is_some()
+    }
+
+    /// Whether this float declares any pinned coordinate (for any platform).
     pub fn is_pinned(&self) -> bool {
         self.at.is_some()
             || self.at_macos.is_some()
@@ -1905,6 +1911,8 @@ mod tests {
         }))
         .unwrap();
         assert!(right_macos_only.is_pinned());
+        assert!(!right_macos_only.is_pinned_on(false));
+        assert!(right_macos_only.is_pinned_on(true));
         assert_eq!(right_macos_only.pinned_at(false), None);
         assert_eq!(right_macos_only.pinned_at(true), Some(PinnedAt::Right([20.0, 10.0])));
 

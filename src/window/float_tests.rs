@@ -274,6 +274,53 @@ export default class FloatProbe extends View {
     assert_eq!(crate::mods::shared("underlay.hovered"), Some(json!(true)));
     assert_eq!(crate::mods::shared("underlay.down"), Some(json!(true)));
 
+    // Collapsing the right column keeps root's right-pinned float stationary
+    // while the nested `main` owner's right-pinned float tracks `main`.
+    view.update(cx, |this, cx| {
+        this.chrome_mut().find_mut("side").unwrap().hidden = true;
+        this.refresh_option_projection();
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    view.read_with(cx, |this, _| {
+        let bounds = this.bounds.borrow();
+        let root = bounds["root"];
+        let main = bounds["main"];
+        let right_pin = bounds[&super::floats::slot("right-pin")];
+        let main_pin = bounds[&super::floats::slot("main-pin")];
+        assert_eq!(main.right(), root.right());
+        assert_eq!(root.right() - right_pin.right(), px(expected_right.0));
+        assert_eq!(right_pin.top() - root.top(), px(expected_right.1));
+        assert_eq!(main.right() - main_pin.right(), px(10.0));
+        assert_eq!(main_pin.top() - main.top(), px(8.0));
+    });
+
+    // If a live reload pins a float mid-drag, float_release must neither mutate
+    // its edge/align nor enqueue an unused snap animation.
+    cx.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            let fb_center = this.bounds.borrow()[&super::floats::slot("right-fallback")].center();
+            let fb = this.chrome_mut().find_float_mut("right-fallback").unwrap();
+            let saved_at_right = fb.at_right.take();
+            let before = (fb.edge, fb.align);
+            this.float_press("right-fallback", "root", fb_center);
+            this.float_move(drag_target, true, cx);
+            assert!(this.float_drag.is_some());
+            this.chrome_mut()
+                .find_float_mut("right-fallback")
+                .unwrap()
+                .at_right = saved_at_right;
+            assert!(this.float_release(drag_target, window, cx));
+            let after = this.chrome_mut().find_float_mut("right-fallback").unwrap();
+            assert_eq!((after.edge, after.align), before);
+            assert!(
+                this.float_anims.is_empty(),
+                "mid-drag pinned float must not enqueue a snap animation"
+            );
+        });
+    });
+
     // No pinned float position state is persisted.
     let saved = super::read_state("test");
     for id in ["right-pin", "right-fallback", "main-pin", "left-pin"] {
