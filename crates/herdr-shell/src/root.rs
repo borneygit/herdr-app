@@ -165,6 +165,8 @@ pub struct ShellRoot {
     content_min_width: Rc<Cell<f32>>,
     /// HERDR: host-pushed left clearance inset for `.safe_left_inset()` nodes.
     safe_left_inset: Rc<Cell<f32>>,
+    /// HERDR: host-pushed right clearance inset for `.safe_right_inset()` nodes.
+    safe_right_inset: Rc<Cell<f32>>,
 }
 
 /// Where the performance HUD sits over the window and how it behaves.
@@ -246,6 +248,7 @@ impl ShellRoot {
             fit_content: false,
             content_min_width: Rc::new(Cell::new(0.0)),
             safe_left_inset: Rc::new(Cell::new(0.0)),
+            safe_right_inset: Rc::new(Cell::new(0.0)),
         }
     }
 
@@ -281,6 +284,20 @@ impl ShellRoot {
         cx.notify();
     }
 
+    /// HERDR: updates the host-provided right clearance inset for `.safe_right_inset()`
+    /// nodes. Replays the cached snapshot with zero QuickJS execution when changed.
+    pub fn set_safe_right_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+        let inset = if inset.is_finite() && inset > 0.0 { inset } else { 0.0 };
+        if (self.safe_right_inset.get() - inset).abs() <= 0.1 {
+            return;
+        }
+        self.safe_right_inset.set(inset);
+        if let Some(app) = &self.application {
+            app.view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
     pub(crate) fn with_application(
         view: gpui::Entity<ScriptView>,
         root: PathBuf,
@@ -292,6 +309,7 @@ impl ShellRoot {
         let mut shell_root = Self::new(view.clone().into(), window, cx);
         shell_root.content_min_width = view.read(cx).content_min_width_cell();
         shell_root.safe_left_inset = view.read(cx).safe_left_inset_cell();
+        shell_root.safe_right_inset = view.read(cx).safe_right_inset_cell();
         shell_root.application_generation = view.read(cx).application_generation();
         shell_root.application = Some(MountedApplication { view, root, entry });
         shell_root.application_policy = Some(policy);

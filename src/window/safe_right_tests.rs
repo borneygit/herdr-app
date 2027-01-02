@@ -1,0 +1,435 @@
+const SAFE_RIGHT_PROBE: &str = r##"
+import { View, div } from "gpui-kit";
+import { h_flex } from "gpui-base";
+import { props } from "herdr";
+
+export default class SafeRightWindowProbe extends View {
+  constructor() {
+    super();
+    this.renderCount = 0;
+  }
+
+  render() {
+    this.renderCount += 1;
+    const p = props();
+    return h_flex()
+      .size_full()
+      .justify_between()
+      .pl(6)
+      .pr(8)
+      .safe_left_inset()
+      .safe_right_inset()
+      .child(div().size(12).flex_none().bg(p.leftColor))
+      .child(div().flex_1().child(`rc:${this.renderCount}`))
+      .child(div().size(12).flex_none().bg(p.rightColor));
+  }
+}
+"##;
+
+fn assert_slot_insets(
+    view: &gpui::Entity<super::AppWindow>,
+    bounds_id: &str,
+    markers: (u32, u32),
+    expected: (f32, f32),
+    label: &str,
+    cx: &mut gpui::VisualTestContext,
+) {
+    let (left_hex, right_hex) = markers;
+    let (expected_left, expected_right) = expected;
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let app = view.read(cx);
+        let scale = window.scale_factor();
+        let owner = app.bounds.borrow()[bounds_id].scale(scale);
+        let quads = window.painted_quads();
+        let left_bg: gpui::Background = gpui::rgb(left_hex).into();
+        let right_bg: gpui::Background = gpui::rgb(right_hex).into();
+        let left_marker = quads
+            .iter()
+            .find(|q| q.background == left_bg && owner.contains(&q.bounds.center()))
+            .unwrap_or_else(|| {
+                panic!("{label}: missing left marker #{left_hex:06x} in {bounds_id}")
+            });
+        let right_marker = quads
+            .iter()
+            .find(|q| q.background == right_bg && owner.contains(&q.bounds.center()))
+            .unwrap_or_else(|| {
+                panic!("{label}: missing right marker #{right_hex:06x} in {bounds_id}")
+            });
+        let left_inset = (left_marker.bounds.left() - owner.left()).0 / scale;
+        let right_inset = (owner.right() - right_marker.bounds.right()).0 / scale;
+        assert!(
+            (left_inset - expected_left).abs() < 0.5,
+            "{label}: left inset={left_inset}, expected {expected_left}"
+        );
+        assert!(
+            (right_inset - expected_right).abs() < 0.5,
+            "{label}: right inset={right_inset}, expected {expected_right}"
+        );
+    });
+}
+
+fn slot_render_count(
+    view: &gpui::Entity<super::AppWindow>,
+    slot: &str,
+    cx: &mut gpui::VisualTestContext,
+) -> u32 {
+    cx.update(|_, cx| {
+        let app = view.read(cx);
+        let root = app.copies[slot]
+            .root
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing ShellRoot for slot {slot}"));
+        let script_view: gpui::Entity<herdr_shell::ScriptView> = root
+            .read(cx)
+            .content()
+            .clone()
+            .downcast()
+            .expect("ScriptView");
+        let tree = script_view
+            .read(cx)
+            .snapshot()
+            .expect("snapshot")
+            .debug_tree();
+        for line in tree.lines() {
+            if let Some((_, rest)) = line.split_once("\"rc:") {
+                let count = rest.split_once('"').map(|(v, _)| v).unwrap_or(rest);
+                return count.parse().expect("numeric render count");
+            }
+        }
+        panic!("missing rc text node for {slot}:\n{tree}");
+    })
+}
+
+#[test]
+fn safe_right_mod_blocks_and_stack_headers_track_right_edge_cover_and_anim() {
+    in_own_process("safe_right_window_rendering");
+}
+
+#[gpui::test]
+fn safe_right_window_rendering(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size};
+    use serde_json::json;
+
+    if !running_alone("safe_right_window_rendering") {
+        return;
+    }
+
+    let layout = json!({
+        "id": "root",
+        "type": "column",
+        "titlebar": "none",
+        "safe_left": { "px": 76, "macos": 76 },
+        "safe_right": { "px": 44, "macos": 44 },
+        "children": [
+            {
+                "id": "top-bar",
+                "type": "block",
+                "size": { "px": 28 },
+                "hidden": true,
+                "content": { "mod": "sr-probe", "props": { "leftColor": "#1010aa", "rightColor": "#10aa10" } }
+            },
+            {
+                "id": "top-row-cover",
+                "type": "row",
+                "size": { "px": 28 },
+                "hidden": true,
+                "children": [
+                    {
+                        "id": "cover-mod",
+                        "type": "block",
+                        "content": { "mod": "sr-probe", "props": { "leftColor": "#1166cc", "rightColor": "#22cc44" } }
+                    }
+                ]
+            },
+            {
+                "id": "body",
+                "type": "row",
+                "padding": 3,
+                "divider": { "width": 3 },
+                "children": [
+                    {
+                        "id": "col-center",
+                        "type": "stack",
+                        "active": "center-body",
+                        "header": {
+                            "content": { "mod": "sr-probe", "props": { "leftColor": "#06b6d4", "rightColor": "#fa06db" } }
+                        },
+                        "children": [
+                            {
+                                "id": "center-body",
+                                "type": "block",
+                                "content": { "mod": "sr-probe", "props": { "leftColor": "#336699", "rightColor": "#aa22ff" } }
+                            }
+                        ]
+                    },
+                    {
+                        "id": "col-right",
+                        "type": "column",
+                        "size": { "px": 220 },
+                        "children": [
+                            {
+                                "id": "right-head",
+                                "type": "block",
+                                "size": { "px": 32 },
+                                "content": { "mod": "sr-probe", "props": { "leftColor": "#0088ff", "rightColor": "#ff1155" } }
+                            },
+                            {
+                                "id": "right-body",
+                                "type": "block",
+                                "content": { "mod": "sr-probe", "props": { "leftColor": "#229988", "rightColor": "#ff8811" } }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+
+    let (view, cx) = open_window(cx, "sr-probe", SAFE_RIGHT_PROBE, layout);
+    cx.simulate_resize(size(px(800.), px(420.)));
+
+    // 1. Right column visible (220px): right-head gets 44 - 3 = 41px; lower right-body and
+    //    leftward col-center#header & center-body stay at base pr(8).
+    assert_slot_insets(
+        &view,
+        "right-head",
+        (0x0088ff, 0xff1155),
+        (6.0, 41.0),
+        "initial right-head",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "right-body",
+        (0x229988, 0xff8811),
+        (6.0, 8.0),
+        "initial right-body covered",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "col-center",
+        (0x06b6d4, 0xfa06db),
+        (73.0, 8.0),
+        "initial center stack header",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "center-body",
+        (0x336699, 0xaa22ff),
+        (73.0, 8.0),
+        "initial center body beneath top header",
+        cx,
+    );
+
+    let before_hide_rc = slot_render_count(&view, "col-center#header", cx);
+    assert!(before_hide_rc >= 1, "stack header rendered on mount");
+
+    // 2. Hide col-right: col-center#header now spans both top-left and top-right edges.
+    view.update_in(cx, |app, window, cx| {
+        app.run("layout.hide", json!({ "id": "col-right" }), window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "col-center",
+        (0x06b6d4, 0xfa06db),
+        (73.0, 41.0),
+        "col-right hidden center header",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "center-body",
+        (0x336699, 0xaa22ff),
+        (73.0, 8.0),
+        "col-right hidden center body stays covered",
+        cx,
+    );
+    assert_eq!(
+        slot_render_count(&view, "col-center#header", cx),
+        before_hide_rc,
+        "hiding right sibling updates inset with zero QuickJS re-execution"
+    );
+
+    // 3. Show col-right: col-center#header resets back to base pr(8); right-head regains 41px.
+    view.update_in(cx, |app, window, cx| {
+        app.run("layout.show", json!({ "id": "col-right" }), window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "col-center",
+        (0x06b6d4, 0xfa06db),
+        (73.0, 8.0),
+        "col-right restored center header",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "right-head",
+        (0x0088ff, 0xff1155),
+        (6.0, 41.0),
+        "col-right restored right-head",
+        cx,
+    );
+
+    // 4. Show top-bar (Block cover): top_safe_row becomes None and resets body columns to base pr(8).
+    view.update_in(cx, |app, window, cx| {
+        app.run("layout.show", json!({ "id": "top-bar" }), window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "right-head",
+        (0x0088ff, 0xff1155),
+        (6.0, 8.0),
+        "block-covered right-head",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "col-center",
+        (0x06b6d4, 0xfa06db),
+        (6.0, 8.0),
+        "block-covered center header",
+        cx,
+    );
+
+    view.update_in(cx, |app, window, cx| {
+        app.run("layout.hide", json!({ "id": "top-bar" }), window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "right-head",
+        (0x0088ff, 0xff1155),
+        (6.0, 41.0),
+        "block-uncovered right-head",
+        cx,
+    );
+
+    // 5. Show top-row-cover (Row cover): covering row takes 44px; lower body row resets to base pr(8).
+    view.update_in(cx, |app, window, cx| {
+        app.run("layout.show", json!({ "id": "top-row-cover" }), window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "cover-mod",
+        (0x1166cc, 0x22cc44),
+        (76.0, 44.0),
+        "covering top row receives full clearance",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "right-head",
+        (0x0088ff, 0xff1155),
+        (6.0, 8.0),
+        "row-covered right-head resets",
+        cx,
+    );
+
+    view.update_in(cx, |app, window, cx| {
+        app.run("layout.hide", json!({ "id": "top-row-cover" }), window, cx);
+    });
+    assert_slot_insets(
+        &view,
+        "right-head",
+        (0x0088ff, 0xff1155),
+        (6.0, 41.0),
+        "row-uncovered right-head",
+        cx,
+    );
+
+    // 6. Mid-animation col_anims on col-right (narrow width 14px):
+    //    col-right gets 41px and col-center#header gets 44 - (3 + 14 + 3) = 24px with zero JS re-run.
+    let before_anim_rc = slot_render_count(&view, "col-center#header", cx);
+    view.update_in(cx, |app, _window, cx| {
+        app.col_anims.insert(
+            "col-right".into(),
+            super::ColAnim {
+                from: 14.0,
+                to: 14.0,
+                target_px: 220.0,
+                start: std::time::Instant::now(),
+                duration_ms: 10_000.0,
+                hide_on_finish: false,
+            },
+        );
+        cx.notify();
+    });
+    assert_slot_insets(
+        &view,
+        "col-center",
+        (0x06b6d4, 0xfa06db),
+        (73.0, 24.0),
+        "mid-animation spillover to center header",
+        cx,
+    );
+    assert_eq!(
+        slot_render_count(&view, "col-center#header", cx),
+        before_anim_rc,
+        "mid-animation safe_right updates must not re-run QuickJS"
+    );
+}
+
+#[test]
+fn safe_right_bottom_stack_header_gets_zero_while_top_active_child_clears() {
+    in_own_process("safe_right_bottom_stack_header");
+}
+
+#[gpui::test]
+fn safe_right_bottom_stack_header(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size};
+    use serde_json::json;
+
+    if !running_alone("safe_right_bottom_stack_header") {
+        return;
+    }
+
+    let layout = json!({
+        "id": "root",
+        "type": "row",
+        "padding": 3,
+        "titlebar": "none",
+        "safe_right": { "px": 44, "macos": 44 },
+        "children": [
+            {
+                "id": "right-stack",
+                "type": "stack",
+                "active": "active-mod",
+                "header": {
+                    "position": "bottom",
+                    "content": { "mod": "sr-probe", "props": { "leftColor": "#557700", "rightColor": "#ddaa00" } }
+                },
+                "children": [
+                    {
+                        "id": "active-mod",
+                        "type": "block",
+                        "content": { "mod": "sr-probe", "props": { "leftColor": "#005577", "rightColor": "#11aaee" } }
+                    }
+                ]
+            }
+        ]
+    });
+
+    let (view, cx) = open_window(cx, "sr-probe", SAFE_RIGHT_PROBE, layout);
+    cx.simulate_resize(size(px(640.), px(360.)));
+
+    assert_slot_insets(
+        &view,
+        "right-stack",
+        (0x557700, 0xddaa00),
+        (6.0, 8.0),
+        "bottom stack header stays at base pr(8)",
+        cx,
+    );
+    assert_slot_insets(
+        &view,
+        "active-mod",
+        (0x005577, 0x11aaee),
+        (6.0, 41.0),
+        "top-right active child receives 41px clearance",
+        cx,
+    );
+}

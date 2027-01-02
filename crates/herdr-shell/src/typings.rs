@@ -1843,6 +1843,11 @@ const ELEMENT_METHODS: &str = r#"    /**
      */
     safe_left_inset<Self extends Element>(this: Self): Self;
     /**
+     * Raises this container's right padding to at least the host-provided
+     * window-level right clearance inset (for right-anchored persistent chrome).
+     */
+    safe_right_inset<Self extends Element>(this: Self): Self;
+    /**
      * How far a `resizable_panel()` may be dragged, in pixels.
      *
      * Two arguments rather than a range, which JavaScript cannot write. The
@@ -4216,6 +4221,7 @@ mod tests {
         "viewport_from_layout",
         "preserve_min_width",
         "safe_left_inset",
+        "safe_right_inset",
         "size_range",
         "on_resize",
         "set_position",

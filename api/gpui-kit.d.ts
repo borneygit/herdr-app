@@ -1157,6 +1157,21 @@ declare module "gpui-kit" {
      */
     viewport_from_layout<Self extends Element>(this: Self): Self;
     /**
+     * Marks a row or container whose intrinsic minimum width must be preserved
+     * by resizable host columns during drag.
+     */
+    preserve_min_width<Self extends Element>(this: Self): Self;
+    /**
+     * Raises this container's left padding to at least the host-provided
+     * window-level left clearance inset (for persistent titlebar chrome).
+     */
+    safe_left_inset<Self extends Element>(this: Self): Self;
+    /**
+     * Raises this container's right padding to at least the host-provided
+     * window-level right clearance inset (for right-anchored persistent chrome).
+     */
+    safe_right_inset<Self extends Element>(this: Self): Self;
+    /**
      * How far a `resizable_panel()` may be dragged, in pixels.
      *
      * Two arguments rather than a range, which JavaScript cannot write. The

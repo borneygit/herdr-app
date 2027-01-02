@@ -126,13 +126,16 @@ impl Float {
 
 /// Root-level horizontal clearance reserved for persistent pinned chrome.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SafeLeft {
+pub struct SafeInset {
     pub px: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos: Option<f32>,
 }
 
-impl SafeLeft {
+pub type SafeLeft = SafeInset;
+pub type SafeRight = SafeInset;
+
+impl SafeInset {
     pub fn clearance(self, macos: bool) -> f32 {
         let v = if macos { self.macos.unwrap_or(self.px) } else { self.px };
         if v.is_finite() && v > 0.0 { v } else { 0.0 }
@@ -682,6 +685,9 @@ pub struct Node {
     /// Root only: horizontal clearance from the window's left edge reserved for pinned chrome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_left: Option<SafeLeft>,
+    /// Root only: horizontal clearance from the window's right edge reserved for pinned chrome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_right: Option<SafeRight>,
     /// Root only: a picture of the layout for the settings screen (svg or png,
     /// relative to the app's folder: `layouts/<name>.svg`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -772,6 +778,7 @@ impl Node {
             titlebar: None,
             traffic_lights: None,
             safe_left: None,
+            safe_right: None,
             preview: None,
             terminal_menu: None,
             link_handlers: Vec::new(),
@@ -1864,6 +1871,42 @@ mod tests {
         assert_eq!(back.clearance(true), 113.0);
         assert_eq!((SafeLeft { px: 45.0, macos: None }).clearance(true), 45.0);
         assert_eq!((SafeLeft { px: -5.0, macos: Some(f32::NAN) }).clearance(true), 0.0);
+
+        let root_with_safe_right: Node = serde_json::from_value(serde_json::json!({
+            "id": "root",
+            "type": "row",
+            "safe_right": { "px": 44.0, "macos": 52.0 },
+            "children": []
+        }))
+        .unwrap();
+        let safe_right = root_with_safe_right.safe_right.expect("safe_right parsed");
+        assert_eq!(safe_right, SafeRight { px: 44.0, macos: Some(52.0) });
+        assert_eq!(safe_right.clearance(false), 44.0);
+        assert_eq!(safe_right.clearance(true), 52.0);
+        let round_root: Node =
+            serde_json::from_value(serde_json::to_value(&root_with_safe_right).unwrap()).unwrap();
+        assert_eq!(round_root.safe_right, Some(safe_right));
+
+        let fallback: SafeRight =
+            serde_json::from_value(serde_json::json!({ "px": 36.0 })).unwrap();
+        assert_eq!(fallback.clearance(false), 36.0);
+        assert_eq!(fallback.clearance(true), 36.0);
+        assert!(serde_json::to_value(fallback).unwrap().get("macos").is_none());
+
+        for bad in [
+            SafeRight { px: 0.0, macos: None },
+            SafeRight { px: -12.0, macos: None },
+            SafeRight { px: f32::NAN, macos: Some(f32::INFINITY) },
+            SafeRight { px: 44.0, macos: Some(-1.0) },
+        ] {
+            assert_eq!(bad.clearance(true), 0.0, "clamps invalid macos clearance: {bad:?}");
+        }
+        assert_eq!((SafeRight { px: 0.0, macos: Some(44.0) }).clearance(false), 0.0);
+        assert_eq!((SafeRight { px: f32::NEG_INFINITY, macos: Some(44.0) }).clearance(false), 0.0);
+
+        let plain_root = Node::container("root", Axis::Row, vec![]);
+        assert_eq!(plain_root.safe_right, None);
+        assert!(serde_json::to_value(&plain_root).unwrap().get("safe_right").is_none());
 
         let float: Float = serde_json::from_value(serde_json::json!({
             "id": "toggle",

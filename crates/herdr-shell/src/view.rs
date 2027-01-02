@@ -77,6 +77,7 @@ pub struct ScriptView {
     ownership: ViewOwnership,
     content_min_width: Rc<Cell<f32>>,
     safe_left_inset: Rc<Cell<f32>>,
+    safe_right_inset: Rc<Cell<f32>>,
     runtime: Rc<ShellRuntime>,
 }
 
@@ -131,6 +132,7 @@ impl ScriptView {
             ownership,
             content_min_width: Rc::new(Cell::new(0.0)),
             safe_left_inset: Rc::new(Cell::new(0.0)),
+            safe_right_inset: Rc::new(Cell::new(0.0)),
             runtime,
         }
     }
@@ -212,6 +214,10 @@ impl ScriptView {
 
     pub(crate) fn safe_left_inset_cell(&self) -> Rc<Cell<f32>> {
         self.safe_left_inset.clone()
+    }
+
+    pub(crate) fn safe_right_inset_cell(&self) -> Rc<Cell<f32>> {
+        self.safe_right_inset.clone()
     }
 
     pub(crate) fn application_generation(
@@ -318,10 +324,13 @@ impl ScriptView {
         match (self.error.as_deref(), self.current.as_ref()) {
             (None, Some(snapshot)) => {
                 let frame_min = Rc::new(Cell::new(0.0_f32));
-                let inset = self.safe_left_inset.get();
-                let element = crate::materialize::with_safe_left_inset(inset, || {
-                    crate::materialize::with_content_min_sink(frame_min.clone(), || {
-                        materialize(&self.runtime, snapshot, window, cx)
+                let left_inset = self.safe_left_inset.get();
+                let right_inset = self.safe_right_inset.get();
+                let element = crate::materialize::with_safe_left_inset(left_inset, || {
+                    crate::materialize::with_safe_right_inset(right_inset, || {
+                        crate::materialize::with_content_min_sink(frame_min.clone(), || {
+                            materialize(&self.runtime, snapshot, window, cx)
+                        })
                     })
                 });
                 crate::materialize::ContentMinScope {
@@ -337,10 +346,13 @@ impl ScriptView {
             // whatever they were reading, and still learns what broke.
             (Some(message), Some(snapshot)) => {
                 let frame_min = Rc::new(Cell::new(0.0_f32));
-                let inset = self.safe_left_inset.get();
-                let element = crate::materialize::with_safe_left_inset(inset, || {
-                    crate::materialize::with_content_min_sink(frame_min.clone(), || {
-                        materialize(&self.runtime, snapshot, window, cx)
+                let left_inset = self.safe_left_inset.get();
+                let right_inset = self.safe_right_inset.get();
+                let element = crate::materialize::with_safe_left_inset(left_inset, || {
+                    crate::materialize::with_safe_right_inset(right_inset, || {
+                        crate::materialize::with_content_min_sink(frame_min.clone(), || {
+                            materialize(&self.runtime, snapshot, window, cx)
+                        })
                     })
                 });
                 let scoped = crate::materialize::ContentMinScope {

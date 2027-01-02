@@ -73,6 +73,7 @@ thread_local! {
     static FACTORY_MATERIALIZE_ERRORS: RefCell<Vec<Option<anyhow::Error>>> = const { RefCell::new(Vec::new()) };
     static CONTENT_MIN_SINKS: RefCell<Vec<Rc<Cell<f32>>>> = const { RefCell::new(Vec::new()) };
     static SAFE_LEFT_INSETS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static SAFE_RIGHT_INSETS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn with_content_min_sink<R>(sink: Rc<Cell<f32>>, build: impl FnOnce() -> R) -> R {
@@ -109,6 +110,24 @@ pub(crate) fn with_safe_left_inset<R>(inset: f32, build: impl FnOnce() -> R) -> 
 
 fn current_safe_left_inset() -> f32 {
     SAFE_LEFT_INSETS.with(|insets| insets.borrow().last().copied().unwrap_or(0.0))
+}
+
+pub(crate) fn with_safe_right_inset<R>(inset: f32, build: impl FnOnce() -> R) -> R {
+    SAFE_RIGHT_INSETS.with(|insets| insets.borrow_mut().push(inset));
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SAFE_RIGHT_INSETS.with(|insets| {
+                insets.borrow_mut().pop();
+            });
+        }
+    }
+    let _guard = Guard;
+    build()
+}
+
+fn current_safe_right_inset() -> f32 {
+    SAFE_RIGHT_INSETS.with(|insets| insets.borrow().last().copied().unwrap_or(0.0))
 }
 
 /// Runs `build`, turning the first registered-component failure inside it into
@@ -479,6 +498,7 @@ struct Behavior {
     viewport_from_layout: bool,
     preserve_min_width: bool,
     safe_left_inset: bool,
+    safe_right_inset: bool,
     /// A resizable panel's initial size along its group's axis.
     ///
     /// Recorded under a name no script spells. `ResizablePanel::size` is base's
@@ -2652,6 +2672,7 @@ fn flex_element(
     cx: &mut App,
 ) -> AnyElement {
     apply_safe_left_inset(&mut refinement, behavior.safe_left_inset);
+    apply_safe_right_inset(&mut refinement, behavior.safe_right_inset, window.rem_size());
     let element = with_window_mouse(with_hover(element, &states), &behavior, runtime);
     if behavior.key.is_none()
         && !states.needs_identity()
@@ -2794,6 +2815,27 @@ fn apply_safe_left_inset(refinement: &mut StyleRefinement, enabled: bool) {
     };
     if inset > current {
         refinement.padding.left =
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(inset))));
+    }
+}
+
+fn apply_safe_right_inset(refinement: &mut StyleRefinement, enabled: bool, rem_size: Pixels) {
+    if !enabled || checking() {
+        return;
+    }
+    let inset = current_safe_right_inset();
+    if !inset.is_finite() || inset <= 0.0 {
+        return;
+    }
+    let current = match refinement.padding.right {
+        Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(p))) => f32::from(p),
+        Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Rems(r))) => {
+            f32::from(r.to_pixels(rem_size))
+        }
+        _ => 0.0,
+    };
+    if inset > current {
+        refinement.padding.right =
             Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(inset))));
     }
 }
@@ -4127,6 +4169,7 @@ fn apply_behavior(behavior: &mut Behavior, name: &str, args: &[Bridged]) {
         "viewport_from_layout" => behavior.viewport_from_layout = true,
         "preserve_min_width" => behavior.preserve_min_width = flag.unwrap_or(true),
         "safe_left_inset" => behavior.safe_left_inset = flag.unwrap_or(true),
+        "safe_right_inset" => behavior.safe_right_inset = flag.unwrap_or(true),
         "controls_right" => behavior.controls_right = true,
         "panel_visible" => behavior.visible = Some(flag.unwrap_or(true)),
         "panel_size" => {
@@ -4506,6 +4549,70 @@ mod motion_identity_tests {
         assert_eq!(sibling.opacity, None);
         assert!(svg_animation(&mut spinner, &mut sibling, false, false).is_none());
         assert!(svg_animation(&mut spinner, &mut sibling, true, true).is_some());
+    }
+
+    #[test]
+    fn apply_safe_right_inset_respects_existing_padding_and_checking_mode() {
+        let rem = gpui::px(16.0);
+
+        // Disabled leaves padding untouched.
+        let mut style = StyleRefinement::default();
+        with_safe_right_inset(44.0, || apply_safe_right_inset(&mut style, false, rem));
+        assert_eq!(style.padding.right, None);
+
+        // Non-positive and non-finite insets are ignored.
+        for bad in [0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut style = StyleRefinement::default();
+            style.padding.right =
+                Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(12.0))));
+            with_safe_right_inset(bad, || apply_safe_right_inset(&mut style, true, rem));
+            assert_eq!(
+                style.padding.right,
+                Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(12.0))))
+            );
+        }
+
+        // Keeps larger existing pixel or rem padding; raises smaller padding without touching left.
+        let mut px_style = StyleRefinement::default();
+        px_style.padding.left =
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(10.0))));
+        px_style.padding.right =
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(20.0))));
+        with_safe_right_inset(14.0, || apply_safe_right_inset(&mut px_style, true, rem));
+        assert_eq!(
+            px_style.padding.right,
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(20.0))))
+        );
+        with_safe_right_inset(44.0, || apply_safe_right_inset(&mut px_style, true, rem));
+        assert_eq!(
+            px_style.padding.right,
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(44.0))))
+        );
+        assert_eq!(
+            px_style.padding.left,
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(10.0))))
+        );
+
+        let mut rem_style = StyleRefinement::default();
+        rem_style.padding.right =
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Rems(gpui::rems(1.5))));
+        with_safe_right_inset(20.0, || apply_safe_right_inset(&mut rem_style, true, rem));
+        assert_eq!(
+            rem_style.padding.right,
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Rems(gpui::rems(1.5))))
+        );
+        with_safe_right_inset(36.0, || apply_safe_right_inset(&mut rem_style, true, rem));
+        assert_eq!(
+            rem_style.padding.right,
+            Some(gpui::DefiniteLength::Absolute(gpui::AbsoluteLength::Pixels(gpui::px(36.0))))
+        );
+
+        // Static checking mode is a no-op.
+        let mut checked = StyleRefinement::default();
+        CHECKING.with(|c| c.set(true));
+        with_safe_right_inset(44.0, || apply_safe_right_inset(&mut checked, true, rem));
+        CHECKING.with(|c| c.set(false));
+        assert_eq!(checked.padding.right, None);
     }
 }
 

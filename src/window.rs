@@ -617,7 +617,7 @@ fn rigid_anim_extent(target_px: f32, effective_min: f32, current_px: f32) -> f32
     target_px.max(effective_min).max(current_px)
 }
 
-fn top_safe_left_row(root: &Node) -> Option<(&Node, f32)> {
+fn top_safe_row(root: &Node) -> Option<(&Node, f32)> {
     let mut node = root;
     let mut outer_pad_x = 0.0;
     loop {
@@ -632,7 +632,7 @@ fn top_safe_left_row(root: &Node) -> Option<(&Node, f32)> {
     }
 }
 
-fn safe_left_width_px(
+fn safe_col_width_px(
     node: &Node,
     zoom: f32,
     anim_width: Option<f32>,
@@ -646,15 +646,16 @@ fn safe_left_width_px(
     }
 }
 
-fn compute_safe_left_insets(
+fn compute_safe_edge_insets(
     root: &Node,
     clearance: f32,
     zoom: f32,
     anim_widths: &HashMap<String, f32>,
     effective_mins: &HashMap<String, f32>,
     measured_widths: &HashMap<String, f32>,
+    right_to_left: bool,
 ) -> Vec<(String, f32)> {
-    let Some((row, outer_pad_x)) = top_safe_left_row(root) else {
+    let Some((row, outer_pad_x)) = top_safe_row(root) else {
         return Vec::new();
     };
     let Kind::Row { children } = &row.kind else {
@@ -664,22 +665,119 @@ fn compute_safe_left_insets(
     if clearance <= 0.0 || !clearance.is_finite() {
         return visible.into_iter().map(|c| (c.id.clone(), 0.0)).collect();
     }
-    let mut left_offset_px = (outer_pad_x + row.padding.map_or(0.0, |p| p.axes().1)) * zoom;
+    let mut offset_px = (outer_pad_x + row.padding.map_or(0.0, |p| p.axes().1)) * zoom;
     let sep_w = pane_size::separator_width(row, None) * zoom;
     let mut out = Vec::with_capacity(visible.len());
-    for child in visible {
-        let inset = (clearance - left_offset_px).max(0.0);
+    let mut walk = |child: &Node| {
+        let inset = (clearance - offset_px).max(0.0);
         out.push((child.id.clone(), inset));
-        let col_w = safe_left_width_px(
+        let col_w = safe_col_width_px(
             child,
             zoom,
             anim_widths.get(&child.id).copied(),
             effective_mins.get(&child.id).copied().unwrap_or(0.0),
             measured_widths.get(&child.id).copied(),
         );
-        left_offset_px += col_w + sep_w;
+        offset_px += col_w + sep_w;
+    };
+    if right_to_left {
+        for child in visible.into_iter().rev() {
+            walk(child);
+        }
+        out.reverse();
+    } else {
+        for child in visible {
+            walk(child);
+        }
     }
     out
+}
+
+fn compute_safe_left_insets(
+    root: &Node,
+    clearance: f32,
+    zoom: f32,
+    anim_widths: &HashMap<String, f32>,
+    effective_mins: &HashMap<String, f32>,
+    measured_widths: &HashMap<String, f32>,
+) -> Vec<(String, f32)> {
+    compute_safe_edge_insets(
+        root,
+        clearance,
+        zoom,
+        anim_widths,
+        effective_mins,
+        measured_widths,
+        false,
+    )
+}
+
+fn compute_safe_right_insets(
+    root: &Node,
+    clearance: f32,
+    zoom: f32,
+    anim_widths: &HashMap<String, f32>,
+    effective_mins: &HashMap<String, f32>,
+    measured_widths: &HashMap<String, f32>,
+) -> Vec<(String, f32)> {
+    compute_safe_edge_insets(
+        root,
+        clearance,
+        zoom,
+        anim_widths,
+        effective_mins,
+        measured_widths,
+        true,
+    )
+}
+
+fn collect_top_edge_safe_right_slots(
+    node: &Node,
+    inset: f32,
+    zoom: f32,
+    width_px: &impl Fn(&Node) -> f32,
+    out: &mut HashMap<String, f32>,
+) {
+    if node.hidden || !inset.is_finite() || inset <= 0.0 {
+        return;
+    }
+    let inner_inset = (inset - node.padding.map_or(0.0, |p| p.axes().1) * zoom).max(0.0);
+    match &node.kind {
+        Kind::Block { content } => {
+            if matches!(content, Content::Mod { .. }) {
+                out.insert(node.id.clone(), inner_inset);
+            }
+        }
+        Kind::Column { children } => {
+            if let Some(first) = children.iter().find(|c| !c.hidden) {
+                collect_top_edge_safe_right_slots(first, inner_inset, zoom, width_px, out);
+            }
+        }
+        Kind::Stack { header, .. } => {
+            if let Some(h) = header.as_ref()
+                && !h.bottom()
+            {
+                if matches!(h.content, HeaderContent::Mod { .. }) {
+                    out.insert(format!("{}#header", node.id), inner_inset);
+                }
+                if !h.overlay() {
+                    return;
+                }
+            }
+            if let Some(active) = node.active_child() {
+                collect_top_edge_safe_right_slots(active, inner_inset, zoom, width_px, out);
+            }
+        }
+        Kind::Row { children } => {
+            let sep = pane_size::separator_width(node, None) * zoom;
+            let mut offset_px = 0.0;
+            for child in children.iter().rev().filter(|c| !c.hidden) {
+                let child_inset = (inner_inset - offset_px).max(0.0);
+                collect_top_edge_safe_right_slots(child, child_inset, zoom, width_px, out);
+                offset_px += width_px(child) + sep;
+            }
+        }
+    }
 }
 
 fn top_edge_offset_in_column(
@@ -7160,12 +7258,32 @@ impl AppWindow {
         }
     }
 
+    fn row_safe_measurements(
+        &self,
+        children: &[Node],
+    ) -> (HashMap<String, f32>, HashMap<String, f32>, HashMap<String, f32>) {
+        let mut anim_widths = HashMap::new();
+        let mut effective_mins = HashMap::new();
+        let mut measured_widths = HashMap::new();
+        let bounds = self.bounds.borrow();
+        for child in children.iter().filter(|c| !c.hidden) {
+            if let Some(anim) = self.col_anims.get(&child.id) {
+                anim_widths.insert(child.id.clone(), anim.current());
+            }
+            effective_mins.insert(child.id.clone(), self.effective_min(child, Axis::Row));
+            if let Some(b) = bounds.get(&child.id) {
+                measured_widths.insert(child.id.clone(), f32::from(b.size.width));
+            }
+        }
+        (anim_widths, effective_mins, measured_widths)
+    }
+
     fn sync_safe_left_insets(&self, cx: &mut Context<Self>) {
         let root = self.shown_chrome();
         let clearance = root
             .safe_left
             .map_or(0.0, |s| s.clearance(cfg!(target_os = "macos")));
-        let Some((row, _)) = top_safe_left_row(root) else {
+        let Some((row, _)) = top_safe_row(root) else {
             for shell_root in self.copies.values().filter_map(|copy| copy.root.as_ref()) {
                 shell_root.update(cx, |r, cx| r.set_safe_left_inset(0.0, cx));
             }
@@ -7175,21 +7293,7 @@ impl AppWindow {
             return;
         };
         let zoom = settings::zoom();
-        let mut anim_widths = HashMap::new();
-        let mut effective_mins = HashMap::new();
-        let mut measured_widths = HashMap::new();
-        {
-            let bounds = self.bounds.borrow();
-            for child in children.iter().filter(|c| !c.hidden) {
-                if let Some(anim) = self.col_anims.get(&child.id) {
-                    anim_widths.insert(child.id.clone(), anim.current());
-                }
-                effective_mins.insert(child.id.clone(), self.effective_min(child, Axis::Row));
-                if let Some(b) = bounds.get(&child.id) {
-                    measured_widths.insert(child.id.clone(), f32::from(b.size.width));
-                }
-            }
-        }
+        let (anim_widths, effective_mins, measured_widths) = self.row_safe_measurements(children);
         let insets = compute_safe_left_insets(
             root,
             clearance,
@@ -7200,7 +7304,7 @@ impl AppWindow {
         );
         let pane_context = self.pane_context();
         let width_px = |child: &Node| {
-            safe_left_width_px(
+            safe_col_width_px(
                 child,
                 zoom,
                 self.col_anims.get(&child.id).map(ColAnim::current),
@@ -7240,6 +7344,55 @@ impl AppWindow {
             }
         }
         self.sync_pane_safe_left_insets(top_frame, zoom, cx);
+    }
+
+    fn sync_safe_right_insets(&self, cx: &mut Context<Self>) {
+        let root = self.shown_chrome();
+        let clearance = root
+            .safe_right
+            .map_or(0.0, |s| s.clearance(cfg!(target_os = "macos")));
+        let mut slot_insets = HashMap::new();
+        if let Some((row, _)) = top_safe_row(root)
+            && let Kind::Row { children } = &row.kind
+        {
+            let zoom = settings::zoom();
+            let (anim_widths, effective_mins, measured_widths) =
+                self.row_safe_measurements(children);
+            let insets = compute_safe_right_insets(
+                root,
+                clearance,
+                zoom,
+                &anim_widths,
+                &effective_mins,
+                &measured_widths,
+            );
+            let width_px = |child: &Node| {
+                safe_col_width_px(
+                    child,
+                    zoom,
+                    self.col_anims.get(&child.id).map(ColAnim::current),
+                    self.effective_min(child, Axis::Row),
+                    self.bounds
+                        .borrow()
+                        .get(&child.id)
+                        .map(|b| f32::from(b.size.width)),
+                )
+            };
+            for (col_id, inset) in insets {
+                if let Some(col) = children.iter().find(|c| c.id == col_id) {
+                    collect_top_edge_safe_right_slots(col, inset, zoom, &width_px, &mut slot_insets);
+                }
+            }
+        }
+        for (slot, copy) in &self.copies {
+            if slot.ends_with("#frame") {
+                continue;
+            }
+            if let Some(shell_root) = copy.root.as_ref() {
+                let inset = slot_insets.get(slot).copied().unwrap_or(0.0);
+                shell_root.update(cx, |r, cx| r.set_safe_right_inset(inset, cx));
+            }
+        }
     }
 
     fn sync_pane_safe_left_insets(
@@ -9251,6 +9404,7 @@ impl Render for AppWindow {
         self.tick_floats(window);
         self.tick_col_anims(window, cx);
         self.sync_safe_left_insets(cx);
+        self.sync_safe_right_insets(cx);
         self.apply_titlebar(window);
         self.apply_blur(window);
         if mods::publish_window(self.window_json(window)) {
@@ -14140,6 +14294,7 @@ export default class Probe extends View {
     include!("window/drag_tests.rs");
     include!("window/pane_frame_tests.rs");
     include!("window/float_tests.rs");
+    include!("window/safe_right_tests.rs");
 
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one

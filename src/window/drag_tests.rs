@@ -1289,6 +1289,195 @@ fn compute_safe_left_insets_follows_workbench_body_below_root_column() {
 }
 
 #[test]
+fn compute_safe_right_insets_tracks_expand_collapse_zoom_and_animation() {
+    use crate::layout::{Node, Padding, SafeRight};
+    use std::collections::HashMap;
+
+    let make_root = |hidden: &[&str]| {
+        let mut cols = Vec::new();
+        for (id, sz) in [
+            ("col-left", Some(super::Span::Px { px: 224.0 })),
+            ("col-main", None),
+            ("col-detail", Some(super::Span::Px { px: 480.0 })),
+            ("col-right", Some(super::Span::Px { px: 280.0 })),
+        ] {
+            let mut n = Node::container(id, super::Axis::Column, vec![]);
+            n.size = sz;
+            n.hidden = hidden.contains(&id);
+            cols.push(n);
+        }
+        let mut root = Node::container("root", super::Axis::Row, cols);
+        root.padding = Some(Padding::All(3.0));
+        root.gap = Some(3.0);
+        root.safe_right = Some(SafeRight { px: 44.0, macos: Some(44.0) });
+        root
+    };
+    let map_of = |pairs: Vec<(String, f32)>| pairs.into_iter().collect::<HashMap<_, _>>();
+    let empty = HashMap::new();
+
+    // Expanded (col-right = 280): col-right gets 41, col-main and col-left get 0.
+    let expanded = map_of(super::compute_safe_right_insets(
+        &make_root(&["col-detail"]),
+        44.0,
+        1.0,
+        &empty,
+        &empty,
+        &HashMap::from([("col-main".to_owned(), 500.0)]),
+    ));
+    assert_eq!(expanded["col-right"], 41.0);
+    assert_eq!(expanded["col-main"], 0.0);
+    assert_eq!(expanded["col-left"], 0.0);
+
+    // Hidden right column: col-main becomes rightmost -> gets 41; wide col-main shields col-left.
+    let hidden = map_of(super::compute_safe_right_insets(
+        &make_root(&["col-detail", "col-right"]),
+        44.0,
+        1.0,
+        &empty,
+        &empty,
+        &HashMap::from([("col-main".to_owned(), 500.0)]),
+    ));
+    assert_eq!(hidden["col-main"], 41.0);
+    assert_eq!(hidden["col-left"], 0.0);
+
+    // Narrow flexible rightmost column spills remaining clearance leftward using measured width.
+    let narrow_spill = map_of(super::compute_safe_right_insets(
+        &make_root(&["col-detail", "col-right"]),
+        44.0,
+        1.0,
+        &empty,
+        &empty,
+        &HashMap::from([("col-main".to_owned(), 20.0)]),
+    ));
+    assert_eq!(narrow_spill["col-main"], 41.0);
+    assert_eq!(narrow_spill["col-left"], 18.0);
+
+    // Mid-collapse/expand animation on col-right: col-main's right clearance stays continuous.
+    for (v, expected_main) in [(0.0, 38.0), (12.0, 26.0), (28.0, 10.0), (38.0, 0.0), (100.0, 0.0)] {
+        let anim = HashMap::from([("col-right".to_owned(), v)]);
+        let mid = map_of(super::compute_safe_right_insets(
+            &make_root(&["col-detail"]),
+            44.0,
+            1.0,
+            &anim,
+            &empty,
+            &HashMap::from([("col-main".to_owned(), 500.0)]),
+        ));
+        assert_eq!(mid["col-right"], 41.0);
+        assert_eq!(mid["col-main"], expected_main, "at anim v={v}");
+        assert_eq!(mid["col-left"], 0.0, "wide col-main keeps col-left clear at v={v}");
+        if v <= 38.0 {
+            assert_eq!(3.0 + v + 3.0 + mid["col-main"], 44.0, "continuity at v={v}");
+        }
+    }
+
+    // Zoomed single columns (only col-left or only col-detail visible) receive full right clearance.
+    let z_left = map_of(super::compute_safe_right_insets(
+        &make_root(&["col-main", "col-detail", "col-right"]),
+        44.0,
+        1.0,
+        &empty,
+        &empty,
+        &empty,
+    ));
+    assert_eq!(z_left["col-left"], 41.0);
+    let z_detail = map_of(super::compute_safe_right_insets(
+        &make_root(&["col-left", "col-main", "col-right"]),
+        44.0,
+        1.0,
+        &empty,
+        &empty,
+        &empty,
+    ));
+    assert_eq!(z_detail["col-detail"], 41.0);
+
+    // Effective minimum clamps fixed pixel width when resolving right sibling extent.
+    let mut narrow_right = make_root(&["col-left", "col-detail"]);
+    narrow_right.find_mut("col-right").unwrap().size = Some(super::Span::Px { px: 20.0 });
+    let mins = HashMap::from([("col-right".to_owned(), 32.0)]);
+    let clamped = map_of(super::compute_safe_right_insets(
+        &narrow_right,
+        44.0,
+        1.0,
+        &empty,
+        &mins,
+        &empty,
+    ));
+    assert_eq!(clamped["col-right"], 41.0);
+    assert_eq!(clamped["col-main"], 6.0);
+
+    // Display zoom 1.25: padding (3.75), gap (3.75), and fixed px (20*1.25=25) scale; clearance stays 44.
+    let zoomed = map_of(super::compute_safe_right_insets(
+        &narrow_right,
+        44.0,
+        1.25,
+        &empty,
+        &empty,
+        &empty,
+    ));
+    assert!((zoomed["col-right"] - 40.25).abs() < 1e-4);
+    assert!((zoomed["col-main"] - 11.5).abs() < 1e-4);
+
+    // Non-positive or non-finite clearance produces zero for all visible columns.
+    for bad in [0.0, -8.0, f32::NAN] {
+        let zeroed = super::compute_safe_right_insets(
+            &make_root(&["col-detail"]),
+            bad,
+            1.0,
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(
+            zeroed,
+            vec![
+                ("col-left".into(), 0.0),
+                ("col-main".into(), 0.0),
+                ("col-right".into(), 0.0),
+            ],
+            "clearance={bad}"
+        );
+    }
+}
+
+#[test]
+fn compute_safe_right_insets_follows_workbench_body_below_root_column() {
+    use crate::layout::{Node, Padding};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    let mut root: Node = serde_json::from_value(json!({
+        "id": "root", "type": "column", "padding": 0,
+        "children": [
+            { "id": "top-bar", "type": "block", "hidden": true, "content": { "mod": "bar" } },
+            { "id": "workbench-body", "type": "row", "padding": 3, "gap": 3,
+              "children": [
+                  { "id": "col-main", "type": "column", "children": [] },
+                  { "id": "col-right", "type": "column", "size": { "px": 20 }, "children": [] }
+              ] },
+            { "id": "workbench-statusbar", "type": "block", "content": { "mod": "status" } }
+        ]
+    }))
+    .unwrap();
+    let insets = |root: &Node, zoom| {
+        let empty = HashMap::new();
+        super::compute_safe_right_insets(root, 44.0, zoom, &empty, &empty, &empty)
+    };
+    let expected = |main, right| vec![("col-main".into(), main), ("col-right".into(), right)];
+    assert_eq!(insets(&root, 1.0), expected(18.0, 41.0));
+    assert_eq!(insets(&root, 1.25), expected(11.5, 40.25));
+
+    root.padding = Some(Padding::All(4.0));
+    assert_eq!(insets(&root, 1.25), expected(6.5, 35.25));
+    root.find_mut("col-right").unwrap().hidden = true;
+    assert_eq!(insets(&root, 1.0), vec![("col-main".into(), 37.0)]);
+
+    // Revealing a top block above the row covers the top edge -> no top horizontal row.
+    root.find_mut("top-bar").unwrap().hidden = false;
+    assert!(insets(&root, 1.0).is_empty());
+}
+
+#[test]
 fn only_visible_top_edge_reaches_a_pane_header() {
     use super::top_edge_offset_in_column;
     use crate::layout::Node;

@@ -339,6 +339,15 @@ Properties any node can have:
   Windows), the bar draws them with `window.minimize`, `window.maximize`, `window.close`.
   Windows' shipped tab bar and system strip use vector window icons, with a
   restore icon when maximized, rather than font glyphs.
+- Root only: `"safe_left": { "px": 45, "macos": 113 }` and
+  `"safe_right": { "px": 44, "macos": 44 }` declare horizontal clearance (px,
+  with optional macOS override; non-positive values clamp to 0) for pinned
+  top-left and top-right window controls. Orbit distributes each clearance
+  across the topmost visible horizontal row (descending through outer vertical
+  columns, tracking display zoom, hidden/zoomed columns, and column slide
+  animations). Mod blocks and top stack headers on that edge call
+  `.safe_left_inset()` or `.safe_right_inset()` to raise their corresponding
+  padding to at least the host inset without re-running QuickJS.
 - Root only: `"window_blur": true` blurs what's behind the window where the
   system can (macOS, Windows, some Wayland compositors). Colors with alpha
   then show the desktop through frosted glass: make `background` and
@@ -683,7 +692,10 @@ renders without Orbit's dialog frame, cannot be dragged, is excluded
 from saved float positions, keeps its measured bounds in `orbit status`,
 and occludes clicks and hovers beneath it. If both left- and
 right-anchored coordinates resolve on the current platform,
-left-anchored (`at` / `at_macos`) takes precedence.
+left-anchored (`at` / `at_macos`) takes precedence. Pair a root-level
+pinned float with root `safe_left` / `safe_right` and `.safe_left_inset()` /
+`.safe_right_inset()` on top-edge mod blocks and stack headers so underlying
+controls stay clear.
 
 A small layout using the retained sidebar and tab mods:
 

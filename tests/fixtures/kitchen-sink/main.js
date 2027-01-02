@@ -863,7 +863,17 @@ export default class KitchenSink extends View {
           .child(div().id("ks-ox").w(24).h(24).overflow_x_scroll().child("x"))
           .child(div().id("ks-osb").w(24).h(24).overflow_scrollbar().child("s"))
           .child(div().id("ks-oxsb").w(24).h(24).overflow_x_scrollbar().child("xs"))
-          .child(div().id("ks-oysb").w(24).h(24).overflow_y_scrollbar().child("ys")),
+          .child(div().id("ks-oysb").w(24).h(24).overflow_y_scrollbar().child("ys"))
+          .child(
+            div()
+              .id("ks-safe-insets")
+              .w(24)
+              .h(24)
+              .preserve_min_width()
+              .safe_left_inset()
+              .safe_right_inset()
+              .child("in"),
+          ),
       )
       // Controls: Link, Switch, Radio, Toggle, Tabs, Progress, Avatar, Pagination
       .child(
